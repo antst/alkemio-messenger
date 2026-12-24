@@ -4531,8 +4531,60 @@ class AlkemioStoreTest {
         assertEquals(3, gateway.acquiredRoomInterests.size)
         assertEquals(setOf(1uL, 2uL, 3uL), gateway.releasedRoomInterests.toSet())
 
-        // 5. Open a new lease and signOut() -> releases lease 4 cleanly before shutdown
+        // 5. Tab switch, Tablet section switch, selectRoom, openSpacePost, setReviewModeActive,
+        //    openWopiDocument, reloadWopiDocument all release active RoomInterest immediately!
         gateway.acquireRoomInterestGate = null
+        store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Tab switch", ownerTag = "post")
+        advanceUntilIdle()
+        store.selectCompactTab(MobileRootTab.Activity)
+        advanceUntilIdle()
+        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+
+        store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Tablet switch", ownerTag = "post")
+        advanceUntilIdle()
+        store.selectTabletSection(TabletPrimarySection.Chats)
+        advanceUntilIdle()
+        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+
+        store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Room switch", ownerTag = "post")
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+
+        val post = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == "post-callout-1" }
+        store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Post switch", ownerTag = "post")
+        advanceUntilIdle()
+        store.openSpacePost(post, enterReviewMode = false)
+        advanceUntilIdle()
+        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+
+        store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Review toggle", ownerTag = "post")
+        advanceUntilIdle()
+        store.setReviewModeActive(true)
+        advanceUntilIdle()
+        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+
+        store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "WOPI open", ownerTag = "post")
+        advanceUntilIdle()
+        store.openWopiDocument(
+            documentId = "doc-office-budget",
+            title = "Budget.xlsx",
+            docType = FfiSpaceDocumentType.OFFICE_SHEET,
+            discussionRoomId = "room-doc-discussion",
+        )
+        runCurrent()
+        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+
+        store.toggleWopiDiscussion(isCompact = false)
+        runCurrent()
+        store.reloadWopiDocument()
+        runCurrent()
+        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        store.closeWopiDocument()
+        advanceUntilIdle()
+
+        // 6. Open a new lease and signOut() -> releases cleanly before shutdown
         store.openDiscussionRoom(
             roomId = "room-post-comments",
             kind = FfiRoomKind.COMMENTS,
@@ -4546,6 +4598,72 @@ class AlkemioStoreTest {
             gateway.acquiredRoomInterests.map { it.first }.toSet(),
             gateway.releasedRoomInterests.toSet(),
         )
+    }
+
+    @Test
+    fun invitationVerbsUseServerGoAcceptRejectAndExcludeNonSpaceInvites() = runTest(testDispatcher) {
+        // Fallback verbs MUST be server-go ACCEPT / REJECT (NEVER "decline")
+        assertEquals("ACCEPT" to "REJECT", resolveMembershipRequestVerbs(emptyList()))
+        assertEquals("ACCEPT" to "CANCEL", resolveMembershipRequestVerbs(listOf("ACCEPT", "CANCEL")))
+
+        val spaceInvite = DemoFixtureFactory.notifications().first { it.id == "notif-4" }
+        val applicationNotif = spaceInvite.copy(id = "notif-app", kind = "membership_application")
+        val platformInvite = spaceInvite.copy(id = "notif-plat", targetSpaceId = null)
+        assertTrue(isNotificationSpaceInvitation(spaceInvite))
+        assertFalse("Applications must not show Space invite Accept/Decline", isNotificationSpaceInvitation(applicationNotif))
+        assertFalse("Platform invites without targetSpaceId must not show Space invite Accept/Decline", isNotificationSpaceInvitation(platformInvite))
+
+        // Responded invitation leaves Still open and Needs you
+        val readInvite = spaceInvite.copy(isRead = true)
+        val before = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = emptySet())
+        assertEquals(listOf("notif-4"), before.stillOpen.map { it.id })
+        val after = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = setOf("req-open-energy-1"))
+        assertTrue(after.stillOpen.isEmpty())
+        assertEquals(listOf("notif-4"), after.earlier.map { it.id })
+    }
+
+    @Test
+    fun unlimitedMultiSelectPollAllowsAnyCountAboveMinChoices() {
+        val basePoll = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == "post-poll-1" }.poll!!
+
+        // Case A: minChoices = 2, maxChoices = 0 (unlimited)
+        val pollMin2Unlimited = basePoll.copy(allowsMultiple = true, minChoices = 2u, maxChoices = 0u)
+        var sel = togglePollDraftOption(pollMin2Unlimited, emptySet(), "opt-1")
+        assertEquals(setOf("opt-1"), sel)
+        assertFalse("1 choice must be invalid when minChoices=2", isPollSelectionValid(pollMin2Unlimited, sel))
+        sel = togglePollDraftOption(pollMin2Unlimited, sel, "opt-2")
+        assertEquals(setOf("opt-1", "opt-2"), sel)
+        assertTrue("2 choices valid when min=2, max=0", isPollSelectionValid(pollMin2Unlimited, sel))
+        sel = togglePollDraftOption(pollMin2Unlimited, sel, "opt-3")
+        assertEquals(setOf("opt-1", "opt-2", "opt-3"), sel)
+        assertTrue("3 choices valid when min=2, max=0 (unlimited)", isPollSelectionValid(pollMin2Unlimited, sel))
+
+        // Case B: minChoices = 1, maxChoices = 0 (unlimited)
+        val pollMin1Unlimited = basePoll.copy(allowsMultiple = true, minChoices = 1u, maxChoices = 0u)
+        assertFalse(isPollSelectionValid(pollMin1Unlimited, emptySet()))
+        assertTrue(isPollSelectionValid(pollMin1Unlimited, setOf("opt-1")))
+        assertTrue(isPollSelectionValid(pollMin1Unlimited, setOf("opt-1", "opt-2", "opt-3")))
+    }
+
+    @Test
+    fun wopiOpenInBrowserUrlNeverExposesEditorUrlOrAccessToken() {
+        val editorUrl = "https://office.example.org/browser/dist/cool.html?WOPISrc=https%3A%2F%2Fexample.org%2Fwopi%2Ffiles%2Fdoc-1&access_token=secret123"
+        val canonicalWebUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget"
+
+        assertEquals(canonicalWebUrl, resolveSafeWopiBrowserUrl(canonicalWebUrl, editorUrl))
+        assertNull("Must NEVER return session.editorUrl", resolveSafeWopiBrowserUrl(editorUrl, editorUrl))
+        assertNull("Must NEVER return URL carrying access_token=", resolveSafeWopiBrowserUrl("https://example.org/doc?access_token=abc", editorUrl))
+        assertNull("Must NEVER return URL carrying WOPISrc=", resolveSafeWopiBrowserUrl("https://office.example.org/cool.html?WOPISrc=123", editorUrl))
+        assertNull("Null browserUrl hides Open in browser", resolveSafeWopiBrowserUrl(null, editorUrl))
+
+        val wopiNoBrowserUrl = ActiveWopiDocumentState(
+            documentId = "doc-1",
+            title = "Budget.xlsx",
+            docType = FfiSpaceDocumentType.OFFICE_SHEET,
+            browserUrl = null,
+            session = DemoFixtureFactory.wopiSession("doc-1"),
+        )
+        assertNull(wopiNoBrowserUrl.safeOpenInBrowserUrl)
     }
 
     @Test
@@ -4576,10 +4694,13 @@ class AlkemioStoreTest {
         store.nextActivityQueueItem()
         assertEquals("notif-4", store.uiState.value.activeActivityQueueItem?.id)
 
-        // Inline Accept on invitation passes exact verb and marks notification read
-        store.respondToMembershipRequest("req-open-energy-1", "accept", "notif-4")
+        // Inline Accept on invitation passes exact server-go verb ("ACCEPT") and marks notification read
+        val (acceptVerb, rejectVerb) = store.uiState.value.invitationVerbsFor("req-open-energy-1")
+        assertEquals("ACCEPT", acceptVerb)
+        assertEquals("REJECT", rejectVerb)
+        store.respondToMembershipRequest("req-open-energy-1", acceptVerb, "notif-4")
         advanceUntilIdle()
-        assertEquals(listOf("req-open-energy-1" to "accept"), gateway.membershipRequestResponses)
+        assertEquals(listOf("req-open-energy-1" to "ACCEPT"), gateway.membershipRequestResponses)
         assertTrue("req-open-energy-1" in store.uiState.value.respondedRequestIds)
 
         // Exact comment deep-link calls fetchRoomMessageContext(roomId, msgId, 20u) and highlights msgId

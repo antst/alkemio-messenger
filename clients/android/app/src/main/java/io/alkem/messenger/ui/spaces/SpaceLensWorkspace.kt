@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -109,7 +110,7 @@ fun SpaceLensWorkspace(
     onSelectReviewResponse: (Int) -> Unit,
     onTogglePollOption: (String, String) -> Unit,
     onSubmitPollVote: (String) -> Unit,
-    onOpenDocument: (FfiSpaceDocumentSummary, String?, String?) -> Unit,
+    onOpenDocument: (FfiSpaceDocumentSummary, String?, String?, String?) -> Unit,
     onOpenComments: (FfiPostItem) -> Unit,
     onQuoteInDiscussion: (String, FfiPostItem) -> Unit,
     onCloseDiscussion: () -> Unit,
@@ -160,19 +161,19 @@ fun SpaceLensWorkspace(
                     )
                 }
 
-                // Space Lens Top Header
+                // Space Lens Top Header (all interactive controls >= 48 dp touch targets)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = ClaritySpace.s12.dp, vertical = 10.dp),
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     if (isCompact) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .clickable {
                                     if (activePost != null) onClosePost() else onClearLens()
@@ -216,24 +217,30 @@ fun SpaceLensWorkspace(
                     }
 
                     if (!isCompact) {
-                        Text(
-                            text = ClarityStrings.spacesClearLens,
-                            style = type.caption.copy(fontWeight = FontWeight.Medium),
-                            color = colors.textSecondary,
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .clip(CircleShape)
-                                .background(colors.surfaceRaised)
-                                .border(1.dp, colors.separator, CircleShape)
-                                .clickable(onClick = onClearLens)
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clickable(onClick = onClearLens),
+                        ) {
+                            Text(
+                                text = ClarityStrings.spacesClearLens,
+                                style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                color = colors.textSecondary,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceRaised)
+                                    .border(1.dp, colors.separator, CircleShape)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
                     }
 
                     if (spaceSummary != null) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
                                 .clickable { onTogglePinSpace(spaceSummary.id) }
                                 .semantics {
@@ -252,27 +259,33 @@ fun SpaceLensWorkspace(
                         }
                     }
 
-                    // Single Outline sheet trigger
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    // Single Outline sheet trigger (>= 48 dp target)
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceRaised)
-                            .border(1.dp, colors.separator, CircleShape)
-                            .clickable { onOpenOutline(true) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable { onOpenOutline(true) },
                     ) {
-                        ClarityIconView(
-                            icon = ClarityIcon.SpacesOutline,
-                            size = 15.dp,
-                            tint = colors.textPrimary,
-                        )
-                        Text(
-                            text = ClarityStrings.spacesOutline,
-                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.textPrimary,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceRaised)
+                                .border(1.dp, colors.separator, CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            ClarityIconView(
+                                icon = ClarityIcon.SpacesOutline,
+                                size = 15.dp,
+                                tint = colors.textPrimary,
+                            )
+                            Text(
+                                text = ClarityStrings.spacesOutline,
+                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textPrimary,
+                            )
+                        }
                     }
                 }
 
@@ -287,7 +300,7 @@ fun SpaceLensWorkspace(
                         onTogglePollOption = onTogglePollOption,
                         onSubmitPollVote = onSubmitPollVote,
                         onOpenDocument = { doc ->
-                            onOpenDocument(doc, activePost.room?.id, activePost.title)
+                            onOpenDocument(doc, activePost.room?.id, activePost.title, activePost.url)
                         },
                         onOpenComments = { onOpenComments(activePost) },
                         onQuoteInDiscussion = { excerpt -> onQuoteInDiscussion(excerpt, activePost) },
@@ -296,14 +309,14 @@ fun SpaceLensWorkspace(
                         modifier = Modifier.weight(1f),
                     )
                 } else {
-                    // Scope chips + Stage selector row
+                    // Scope chips + Stage selector row (>= 48 dp touch height per chip)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = ClaritySpace.s12.dp, vertical = 10.dp),
+                            .padding(horizontal = ClaritySpace.s12.dp, vertical = 2.dp),
                     ) {
                         listOf(
                             SpaceScope.ALL to ClarityStrings.spacesScopeAll,
@@ -313,23 +326,29 @@ fun SpaceLensWorkspace(
                             SpaceScope.UPDATES to ClarityStrings.spacesScopeUpdates,
                         ).forEach { (scope, label) ->
                             val selected = uiState.activeSpaceScope == scope
-                            Text(
-                                text = label,
-                                style = type.caption.copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                ),
-                                color = if (selected) colors.textOnAccent else colors.textPrimary,
+                            Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(if (selected) colors.accent else colors.surfaceRaised)
-                                    .border(
-                                        1.dp,
-                                        if (selected) colors.accent else colors.separator,
-                                        CircleShape,
-                                    )
-                                    .clickable { onSelectScope(scope) }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                            )
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clickable { onSelectScope(scope) },
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = type.caption.copy(
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (selected) colors.textOnAccent else colors.textPrimary,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (selected) colors.accent else colors.surfaceRaised)
+                                        .border(
+                                            1.dp,
+                                            if (selected) colors.accent else colors.separator,
+                                            CircleShape,
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                )
+                            }
                         }
 
                         if (visibleStages.isNotEmpty() && uiState.activeSpaceScope != SpaceScope.UPDATES) {
@@ -337,31 +356,37 @@ fun SpaceLensWorkspace(
                             val activeStageName = visibleStages.firstOrNull { it.id == uiState.activeSpaceStageId }?.name
                                 ?: ClarityStrings.spacesAllStages
                             Box {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(colors.surfaceRaised)
-                                        .border(1.dp, colors.separator, CircleShape)
-                                        .clickable { stageMenuExpanded = true }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clickable { stageMenuExpanded = true },
                                 ) {
-                                    ClarityIconView(
-                                        icon = ClarityIcon.SpacesStage,
-                                        size = 14.dp,
-                                        tint = colors.accent,
-                                    )
-                                    Text(
-                                        text = activeStageName,
-                                        style = type.caption.copy(fontWeight = FontWeight.Medium),
-                                        color = colors.textPrimary,
-                                    )
-                                    ClarityIconView(
-                                        icon = ClarityIcon.ActionChevronDown,
-                                        size = 13.dp,
-                                        tint = colors.textSecondary,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(colors.surfaceRaised)
+                                            .border(1.dp, colors.separator, CircleShape)
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    ) {
+                                        ClarityIconView(
+                                            icon = ClarityIcon.SpacesStage,
+                                            size = 14.dp,
+                                            tint = colors.accent,
+                                        )
+                                        Text(
+                                            text = activeStageName,
+                                            style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                            color = colors.textPrimary,
+                                        )
+                                        ClarityIconView(
+                                            icon = ClarityIcon.ActionChevronDown,
+                                            size = 13.dp,
+                                            tint = colors.textSecondary,
+                                        )
+                                    }
                                 }
                                 DropdownMenu(
                                     expanded = stageMenuExpanded,
@@ -501,7 +526,7 @@ fun SpaceLensWorkspace(
                                         onTogglePollOption = { optionId -> onTogglePollOption(post.id, optionId) },
                                         onSubmitPoll = { onSubmitPollVote(post.id) },
                                         onOpenDocument = { doc ->
-                                            onOpenDocument(doc, post.room?.id, post.title)
+                                            onOpenDocument(doc, post.room?.id, post.title, post.url)
                                         },
                                         onOpenComments = { onOpenComments(post) },
                                         onQuoteInDiscussion = { excerpt -> onQuoteInDiscussion(excerpt, post) },
@@ -615,30 +640,19 @@ fun SpaceLensWorkspace(
             }
         }
 
-        // Phone 3-height bottom sheet for Post / Response Discussion
+        // Phone 3-step height bottom sheet for Post / Response Discussion (zero seam, ime/nav padded)
         val phoneDiscussion = uiState.activeDiscussion?.takeIf {
             isCompact && uiState.showPhoneDiscussionSheet && it.ownerTag != "updates" && it.ownerTag != "wopi"
         }
         if (phoneDiscussion != null) {
-            ModalBottomSheet(
-                onDismissRequest = { onSetPhoneDiscussionSheetVisible(false) },
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
-                containerColor = colors.surfaceOverlay,
-            ) {
-                DiscussionPanel(
-                    discussion = phoneDiscussion,
-                    mediaPathCache = uiState.mediaPathCache,
-                    showHeader = true,
-                    showCloseButton = true,
-                    onClose = { onSetPhoneDiscussionSheetVisible(false) },
-                    onComposerTextChanged = onDiscussionComposerChanged,
-                    onSend = onSendDiscussionMessage,
-                    onToggleReaction = onToggleDiscussionReaction,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 320.dp, max = 560.dp),
-                )
-            }
+            PhoneDiscussionBottomSheet(
+                discussion = phoneDiscussion,
+                mediaPathCache = uiState.mediaPathCache,
+                onDismiss = { onSetPhoneDiscussionSheetVisible(false) },
+                onComposerTextChanged = onDiscussionComposerChanged,
+                onSend = onSendDiscussionMessage,
+                onToggleReaction = onToggleDiscussionReaction,
+            )
         }
     }
 }
@@ -1034,6 +1048,7 @@ fun PollCardModule(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clip(shape)
                     .background(if (selected) colors.surfaceSelected else colors.surfaceRaised)
                     .border(
@@ -1042,7 +1057,7 @@ fun PollCardModule(
                         shape = shape,
                     )
                     .clickable(enabled = !isClosed && canVote) { onToggleOption(option.id) }
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
@@ -1091,8 +1106,13 @@ fun PollCardModule(
             val metaText = buildList {
                 if (hasVoted && !hasUnsavedDraft) add(ClarityStrings.spacesPollVoted)
                 if (votesText != null) add(votesText)
-                if (!isClosed && poll.allowsMultiple && poll.maxChoices > 1u) {
-                    add("${poll.minChoices}–${poll.maxChoices}")
+                if (!isClosed && poll.allowsMultiple) {
+                    val minC = poll.minChoices.coerceAtLeast(1u)
+                    if (poll.maxChoices == 0u) {
+                        add("Choose at least $minC")
+                    } else if (poll.maxChoices > 1u) {
+                        add("Choose $minC–${poll.maxChoices}")
+                    }
                 }
             }.joinToString(" · ")
 
@@ -1107,11 +1127,12 @@ fun PollCardModule(
                 Button(
                     onClick = onSubmit,
                     enabled = validToSubmit && (hasUnsavedDraft || !hasVoted),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
                         contentColor = colors.textOnAccent,
                     ),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     if (isSubmitting) {
                         CircularProgressIndicator(
@@ -1270,24 +1291,30 @@ private fun PostReaderOrReviewBody(
                     color = colors.textSecondary,
                 )
             } else {
-                // Horizontal response selector pills
+                // Horizontal response selector pills (>= 48 dp touch target)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                 ) {
                     responses.forEachIndexed { idx, resp ->
                         val selected = idx == uiState.activeResponseIndex
-                        Text(
-                            text = resp.author?.displayName ?: resp.title,
-                            style = type.caption.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
-                            color = if (selected) colors.textOnAccent else colors.textPrimary,
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (selected) colors.accent else colors.surfaceRaised)
-                                .border(1.dp, if (selected) colors.accent else colors.separator, CircleShape)
-                                .clickable { onSelectReviewResponse(idx) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clickable { onSelectReviewResponse(idx) },
+                        ) {
+                            Text(
+                                text = resp.author?.displayName ?: resp.title,
+                                style = type.caption.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+                                color = if (selected) colors.textOnAccent else colors.textPrimary,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (selected) colors.accent else colors.surfaceRaised)
+                                    .border(1.dp, if (selected) colors.accent else colors.separator, CircleShape)
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
                     }
                 }
 
@@ -1479,7 +1506,7 @@ private fun SpaceOutlineContent(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onClose)
                         .semantics { contentDescription = ClarityStrings.inspectorClose },
@@ -1768,30 +1795,36 @@ private fun ActionPill(
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .clip(CircleShape)
-            .background(if (accent) colors.surfaceSelected else colors.surfaceCanvas)
-            .border(
-                width = 1.dp,
-                color = if (accent) colors.accent else colors.separator,
-                shape = CircleShape,
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(onClick = onClick),
     ) {
-        ClarityIconView(
-            icon = icon,
-            size = 13.dp,
-            tint = if (accent) colors.accent else colors.textSecondary,
-        )
-        Text(
-            text = label,
-            style = type.caption.copy(fontWeight = FontWeight.Medium),
-            color = if (accent) colors.accent else colors.textPrimary,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(if (accent) colors.surfaceSelected else colors.surfaceCanvas)
+                .border(
+                    width = 1.dp,
+                    color = if (accent) colors.accent else colors.separator,
+                    shape = CircleShape,
+                )
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        ) {
+            ClarityIconView(
+                icon = icon,
+                size = 13.dp,
+                tint = if (accent) colors.accent else colors.textSecondary,
+            )
+            Text(
+                text = label,
+                style = type.caption.copy(fontWeight = FontWeight.Medium),
+                color = if (accent) colors.accent else colors.textPrimary,
+            )
+        }
     }
 }
 

@@ -113,6 +113,7 @@ import io.alkem.messenger.ui.sheets.NewChatBottomSheet
 import io.alkem.messenger.ui.sheets.ProfileEditorBottomSheet
 import io.alkem.messenger.ui.sheets.QuickSwitcherDialog
 import io.alkem.messenger.ui.spaces.DiscussionPanel
+import io.alkem.messenger.ui.spaces.PhoneDiscussionBottomSheet
 import io.alkem.messenger.ui.spaces.SpaceLensWorkspace
 import io.alkem.messenger.ui.spaces.SpacesSwitcherScreen
 import io.alkem.messenger.ui.timeline.ForwardMessageBottomSheet
@@ -582,12 +583,13 @@ private fun SignedInAdaptiveWorkspace(
                                         onSelectReviewResponse = { store.selectReviewResponse(it) },
                                         onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                         onSubmitPollVote = { store.submitPollVote(it) },
-                                        onOpenDocument = { doc, roomId, title ->
+                                        onOpenDocument = { doc, roomId, title, postUrl ->
                                             store.openSpaceDocument(
                                                 doc = doc,
                                                 discussionRoomId = roomId,
                                                 discussionTitle = title,
                                                 returnTitle = uiState.activeSpaceSummary?.displayName,
+                                                postBrowserUrl = postUrl,
                                                 isTablet = isTabletDevice,
                                             )
                                         },
@@ -656,6 +658,8 @@ private fun SignedInAdaptiveWorkspace(
                                         onRespondInvitation = { reqId, ev, nId ->
                                             store.respondToMembershipRequest(reqId, ev, nId)
                                         },
+                                        onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                        onSubmitPollVote = { store.submitPollVote(it) },
                                         onOpenCommentContext = { rId, mId, title, nId ->
                                             store.openNotificationCommentContext(rId, mId, title, nId)
                                         },
@@ -682,6 +686,8 @@ private fun SignedInAdaptiveWorkspace(
                                         onRespondInvitation = { reqId, ev, nId ->
                                             store.respondToMembershipRequest(reqId, ev, nId)
                                         },
+                                        onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                        onSubmitPollVote = { store.submitPollVote(it) },
                                         onStartQueue = { store.startActivityQueue() },
                                     )
                                 }
@@ -712,30 +718,19 @@ private fun SignedInAdaptiveWorkspace(
                 }
             }
 
-            // Phone Notification Comment Context bottom sheet (`fetchRoomMessageContext`)
+            // Phone Notification Comment Context 3-height bottom sheet (`fetchRoomMessageContext`)
             val notifDiscussion = uiState.activeDiscussion?.takeIf {
                 it.ownerTag == "notification" && uiState.showPhoneDiscussionSheet
             }
             if (notifDiscussion != null) {
-                ModalBottomSheet(
-                    onDismissRequest = { store.setPhoneDiscussionSheetVisible(false) },
-                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
-                    containerColor = colors.surfaceOverlay,
-                ) {
-                    DiscussionPanel(
-                        discussion = notifDiscussion,
-                        mediaPathCache = uiState.mediaPathCache,
-                        showHeader = true,
-                        showCloseButton = true,
-                        onClose = { store.setPhoneDiscussionSheetVisible(false) },
-                        onComposerTextChanged = { store.updateDiscussionComposerText(it) },
-                        onSend = { store.sendDiscussionMessage() },
-                        onToggleReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(480.dp),
-                    )
-                }
+                PhoneDiscussionBottomSheet(
+                    discussion = notifDiscussion,
+                    mediaPathCache = uiState.mediaPathCache,
+                    onDismiss = { store.setPhoneDiscussionSheetVisible(false) },
+                    onComposerTextChanged = { store.updateDiscussionComposerText(it) },
+                    onSend = { store.sendDiscussionMessage() },
+                    onToggleReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
+                )
             }
 
             // Phone Inspector (RoomInfo / Thread / Search) in full-width modal bottom sheet
@@ -921,12 +916,13 @@ private fun SignedInAdaptiveWorkspace(
                                     onSelectReviewResponse = { store.selectReviewResponse(it) },
                                     onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                     onSubmitPollVote = { store.submitPollVote(it) },
-                                    onOpenDocument = { doc, roomId, title ->
+                                    onOpenDocument = { doc, roomId, title, postUrl ->
                                         store.openSpaceDocument(
                                             doc = doc,
                                             discussionRoomId = roomId,
                                             discussionTitle = title,
                                             returnTitle = uiState.activeSpaceSummary?.displayName,
+                                            postBrowserUrl = postUrl,
                                             isTablet = isTabletDevice,
                                         )
                                     },
@@ -1015,6 +1011,8 @@ private fun SignedInAdaptiveWorkspace(
                                         onRespondInvitation = { reqId, ev, nId ->
                                             store.respondToMembershipRequest(reqId, ev, nId)
                                         },
+                                        onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                        onSubmitPollVote = { store.submitPollVote(it) },
                                         onStartQueue = { store.startActivityQueue() },
                                     )
                                 }
@@ -1042,6 +1040,8 @@ private fun SignedInAdaptiveWorkspace(
                                     onRespondInvitation = { reqId, ev, nId ->
                                         store.respondToMembershipRequest(reqId, ev, nId)
                                     },
+                                    onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                    onSubmitPollVote = { store.submitPollVote(it) },
                                     onOpenCommentContext = { rId, mId, title, nId ->
                                         store.openNotificationCommentContext(rId, mId, title, nId)
                                     },
@@ -1092,6 +1092,8 @@ private fun SignedInAdaptiveWorkspace(
                                     onRespondInvitation = { reqId, ev, nId ->
                                         store.respondToMembershipRequest(reqId, ev, nId)
                                     },
+                                    onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                    onSubmitPollVote = { store.submitPollVote(it) },
                                     onStartQueue = { store.startActivityQueue() },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
@@ -1402,6 +1404,9 @@ private fun SignedInAdaptiveWorkspace(
         // Full-screen Isolated Collabora Office (WOPI) WebView overlay (ADR-0018)
         val activeWopi = uiState.activeWopiDocument
         if (activeWopi != null) {
+            BackHandler(enabled = true) {
+                store.closeWopiDocument()
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1713,7 +1718,7 @@ private fun TabletNavigationRail(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(48.dp)
                         .clip(RoundedCornerShape(ClarityRadius.r10.dp))
                         .background(if (isLensActive) colors.surfaceSelected else Color.Transparent)
                         .border(

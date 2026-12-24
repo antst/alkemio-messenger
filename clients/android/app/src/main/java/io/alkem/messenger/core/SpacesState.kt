@@ -48,10 +48,31 @@ data class ActiveDiscussionState(
     val ownerTag: String = "post",
 )
 
+/**
+ * Resolves a safe canonical Alkemio web URL for "Open in browser" from Collabora Office.
+ * Strictly NEVER returns `session.editorUrl` or any URL carrying a WOPI `access_token` / `WOPISrc`.
+ */
+fun resolveSafeWopiBrowserUrl(
+    browserUrl: String?,
+    sessionEditorUrl: String?,
+): String? {
+    val candidate = browserUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val lower = candidate.lowercase()
+    if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
+    if (sessionEditorUrl != null && candidate.equals(sessionEditorUrl.trim(), ignoreCase = true)) {
+        return null
+    }
+    if (lower.contains("access_token=") || lower.contains("wopisrc=")) {
+        return null
+    }
+    return candidate
+}
+
 data class ActiveWopiDocumentState(
     val documentId: String,
     val title: String,
     val docType: FfiSpaceDocumentType,
+    val browserUrl: String? = null,
     val session: FfiWopiDocumentSession? = null,
     val isLoading: Boolean = true,
     val errorMessage: String? = null,
@@ -60,7 +81,11 @@ data class ActiveWopiDocumentState(
     val showDiscussion: Boolean = false,
     val returnTitle: String? = null,
     val reloadNonce: Long = 0L,
-)
+) {
+    /** Canonical Alkemio web URL safe to hand to OS browser — NEVER `session.editorUrl`. */
+    val safeOpenInBrowserUrl: String?
+        get() = resolveSafeWopiBrowserUrl(browserUrl, session?.editorUrl)
+}
 
 data class ActivityBriefingSections(
     val needsYou: List<FfiAlkemioNotificationItem>,
@@ -86,6 +111,7 @@ fun classifyActivityBriefing(
     items: List<FfiAlkemioNotificationItem>,
     respondedRequestIds: Set<String> = emptySet(),
     completedQueueIds: Set<String> = emptySet(),
+    votedPollPostIds: Set<String> = emptySet(),
 ): ActivityBriefingSections {
     val needsYou = mutableListOf<FfiAlkemioNotificationItem>()
     val moved = mutableListOf<FfiAlkemioNotificationItem>()
@@ -93,7 +119,7 @@ fun classifyActivityBriefing(
     val earlier = mutableListOf<FfiAlkemioNotificationItem>()
 
     for (item in items) {
-        val actionable = isNotificationActionable(item, respondedRequestIds)
+        val actionable = isNotificationActionable(item, respondedRequestIds, votedPollPostIds)
         val completed = item.id in completedQueueIds
         when {
             !item.isRead && actionable && !completed -> needsYou.add(item)
@@ -111,20 +137,36 @@ fun classifyActivityBriefing(
     )
 }
 
-fun isNotificationInvitation(item: FfiAlkemioNotificationItem): Boolean =
-    item.targetRequestId != null ||
-        item.kind.contains("invit", ignoreCase = true) ||
-        item.category.contains("invit", ignoreCase = true) ||
-        item.kind.contains("membership", ignoreCase = true)
+/**
+ * True ONLY for actual Space membership invitations (must carry both `targetRequestId` and
+ * `targetSpaceId`, and NOT be a membership application or platform-wide invite).
+ */
+fun isNotificationSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
+    if (item.targetRequestId.isNullOrBlank() || item.targetSpaceId.isNullOrBlank()) {
+        return false
+    }
+    val kind = item.kind.lowercase()
+    val category = item.category.lowercase()
+    if (kind.contains("apply") || kind.contains("application") || category.contains("platform")) {
+        return false
+    }
+    return kind.contains("invit") || category.contains("invit") || category == "space"
+}
 
 fun isNotificationActionable(
     item: FfiAlkemioNotificationItem,
     respondedRequestIds: Set<String> = emptySet(),
+    votedPollPostIds: Set<String> = emptySet(),
 ): Boolean {
-    if (item.targetRequestId != null && item.targetRequestId in respondedRequestIds) {
+    val reqId = item.targetRequestId?.takeIf { it.isNotBlank() }
+    if (reqId != null && reqId in respondedRequestIds) {
         return false
     }
-    if (isNotificationInvitation(item)) return true
+    val postId = item.targetPostId?.takeIf { it.isNotBlank() }
+    if (postId != null && postId in votedPollPostIds && item.kind.contains("poll", ignoreCase = true)) {
+        return false
+    }
+    if (isNotificationSpaceInvitation(item)) return true
     val kind = item.kind.lowercase()
     val category = item.category.lowercase()
     return kind.contains("mention") ||
@@ -133,28 +175,34 @@ fun isNotificationActionable(
         kind.contains("comment") ||
         kind.contains("poll") ||
         kind.contains("callout") ||
-        kind.contains("request") ||
-        kind.contains("assign")
+        kind.contains("assign") ||
+        (reqId != null && kind.contains("invit"))
 }
 
 /**
- * Resolves exact accept/decline event verbs from `requestAvailableEvents` when present,
- * falling back to standard Alkemio invitation verbs (`"accept"` / `"decline"`).
+ * Resolves exact accept/reject event verbs from `SpaceDetail.membership.requestAvailableEvents`
+ * when present, falling back to canonical `server-go` invitation verbs (`"ACCEPT"` / `"REJECT"`).
+ * Never emits `"decline"`, which does not exist on `server-go`.
  */
 fun resolveMembershipRequestVerbs(
     availableEvents: List<String>,
 ): Pair<String, String> {
     val accept = availableEvents.firstOrNull {
-        it.contains("accept", ignoreCase = true) || it.contains("approve", ignoreCase = true)
-    } ?: "accept"
-    val decline = availableEvents.firstOrNull {
-        it.contains("decline", ignoreCase = true) || it.contains("reject", ignoreCase = true)
-    } ?: "decline"
-    return accept to decline
+        it.equals("ACCEPT", ignoreCase = true) ||
+            it.contains("accept", ignoreCase = true) ||
+            it.contains("approve", ignoreCase = true)
+    } ?: "ACCEPT"
+    val reject = availableEvents.firstOrNull {
+        it.equals("REJECT", ignoreCase = true) ||
+            it.contains("reject", ignoreCase = true) ||
+            it.equals("CANCEL", ignoreCase = true)
+    } ?: "REJECT"
+    return accept to reject
 }
 
 /**
  * Pure poll selection toggle enforcing `allowsMultiple` and `maxChoices`.
+ * `maxChoices == 0u` when `allowsMultiple == true` means UNLIMITED choices.
  * Never submits a vote on tap — callers must present an explicit `Submit` button.
  */
 fun togglePollDraftOption(
@@ -166,10 +214,10 @@ fun togglePollDraftOption(
     val validIds = poll.options.mapTo(HashSet()) { it.id }
     if (optionId !in validIds) return currentSelection
 
-    val maxAllowed = if (poll.allowsMultiple) {
-        poll.maxChoices.toInt().coerceAtLeast(1)
-    } else {
-        1
+    val maxAllowed = when {
+        !poll.allowsMultiple -> 1
+        poll.maxChoices == 0u -> Int.MAX_VALUE
+        else -> poll.maxChoices.toInt().coerceAtLeast(1)
     }
 
     if (maxAllowed == 1) {
@@ -192,6 +240,7 @@ fun togglePollDraftOption(
 /**
  * Validates whether [selectedOptionIds] meets the poll's `minChoices` and `maxChoices`
  * constraints for explicit submission via `votePoll`.
+ * `maxChoices == 0u` when `allowsMultiple == true` means UNLIMITED choices.
  */
 fun isPollSelectionValid(
     poll: FfiPollContentView,
@@ -201,10 +250,10 @@ fun isPollSelectionValid(
     val validIds = poll.options.mapTo(HashSet()) { it.id }
     if (!selectedOptionIds.all { it in validIds }) return false
     val minRequired = poll.minChoices.toInt().coerceAtLeast(1)
-    val maxAllowed = if (poll.allowsMultiple) {
-        poll.maxChoices.toInt().coerceAtLeast(minRequired)
-    } else {
-        1
+    val maxAllowed = when {
+        !poll.allowsMultiple -> 1
+        poll.maxChoices == 0u -> Int.MAX_VALUE
+        else -> poll.maxChoices.toInt().coerceAtLeast(minRequired)
     }
     return selectedOptionIds.size in minRequired..maxAllowed
 }

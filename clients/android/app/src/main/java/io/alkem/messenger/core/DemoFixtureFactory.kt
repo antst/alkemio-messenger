@@ -1046,6 +1046,31 @@ object DemoFixtureFactory {
         ),
     )
 
+    /**
+     * Actionable Activity Briefing notifications including an open Poll in `Needs you`
+     * (used by Activity Briefing demo/QA scenes while keeping `notifications()` at 4 items
+     * for existing unit test fixtures).
+     */
+    fun briefingNotifications(): List<FfiAlkemioNotificationItem> = listOf(
+        FfiAlkemioNotificationItem(
+            id = "notif-poll-1",
+            category = "post",
+            kind = "poll",
+            title = "Poll · Select Q2 Pilot Review Workshop Focus",
+            body = "Sofia Lind opened a poll in Climate Lab.",
+            actorName = "Sofia Lind",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "SL",
+            actorAvatarColorIndex = 4u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 120_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/q2-workshop-slot",
+            documentTarget = null,
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-poll-1",
+        ),
+    ) + notifications()
+
     private fun emptyAttrs(
         level: UInt? = null,
         start: Int? = null,
@@ -1357,6 +1382,7 @@ object DemoFixtureFactory {
         val selectedTab = when (scene) {
             "phone-spaces-switcher",
             "phone-space-lens",
+            "phone-space-poll-selected",
             "phone-space-outline",
             "phone-space-review-comments",
             -> MobileRootTab.Spaces
@@ -1372,12 +1398,12 @@ object DemoFixtureFactory {
             scene == "tablet-activity-briefing"
         val showTabletSpaces = scene == "tablet-spaces-switcher" ||
             scene == "tablet-space-lens" ||
+            scene == "tablet-space-poll-selected" ||
             scene == "tablet-space-outline" ||
             scene == "tablet-space-review-comments"
         val selectedNotifId = when (scene) {
-            "tablet-activity-detail-memo",
-            "tablet-activity-briefing",
-            -> "notif-1"
+            "tablet-activity-detail-memo" -> "notif-1"
+            "tablet-activity-briefing" -> "notif-poll-1"
             "phone-activity-detail-space" -> "notif-3"
             else -> null
         }
@@ -1386,6 +1412,8 @@ object DemoFixtureFactory {
         val activeSpaceId = when (scene) {
             "phone-space-lens",
             "tablet-space-lens",
+            "phone-space-poll-selected",
+            "tablet-space-poll-selected",
             "phone-space-outline",
             "tablet-space-outline",
             "phone-space-review-comments",
@@ -1400,6 +1428,15 @@ object DemoFixtureFactory {
             activeSpacePosts.firstOrNull { it.id == "post-callout-1" }
         } else {
             null
+        }
+        val pollDrafts = when (scene) {
+            "phone-space-poll-selected",
+            "tablet-space-poll-selected",
+            -> mapOf("post-poll-1" to setOf("opt-1", "opt-2"))
+            "phone-activity-briefing",
+            "tablet-activity-briefing",
+            -> mapOf("post-poll-1" to setOf("opt-1"))
+            else -> emptyMap()
         }
         val demoDiscussion = when (scene) {
             "phone-space-review-comments",
@@ -1418,7 +1455,10 @@ object DemoFixtureFactory {
                 ownerTag = "post",
             )
             "phone-wopi-office",
+            "phone-wopi-office-discussion",
             "tablet-wopi-office",
+            "phone-wopi-view-only",
+            "tablet-wopi-view-only",
             -> ActiveDiscussionState(
                 roomId = "room-doc-discussion",
                 kind = FfiRoomKind.COMMENTS,
@@ -1426,6 +1466,7 @@ object DemoFixtureFactory {
                 leaseId = 2uL,
                 isConnecting = false,
                 timeline = discussionTimeline("room-post-comments"),
+                highlightedMessageId = "disc-m2",
                 canSend = true,
                 canReact = true,
                 ownerTag = "wopi",
@@ -1434,20 +1475,42 @@ object DemoFixtureFactory {
         }
         val demoWopi = when (scene) {
             "phone-wopi-office",
+            "phone-wopi-office-discussion",
             "tablet-wopi-office",
             -> ActiveWopiDocumentState(
                 documentId = "doc-office-budget",
                 title = "Q2 Regional Impact Budget.xlsx",
                 docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
                 session = wopiSession(
                     documentId = "doc-office-budget",
                     title = "Q2 Regional Impact Budget.xlsx",
                     docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    canEdit = true,
                 ),
                 isLoading = false,
                 discussionRoomId = "room-doc-discussion",
                 discussionTitle = "Q2 Regional Impact Budget.xlsx",
-                showDiscussion = scene == "tablet-wopi-office",
+                showDiscussion = scene == "tablet-wopi-office" || scene == "phone-wopi-office-discussion",
+                returnTitle = "Climate Lab",
+            )
+            "phone-wopi-view-only",
+            "tablet-wopi-view-only",
+            -> ActiveWopiDocumentState(
+                documentId = "doc-office-budget",
+                title = "Q2 Regional Impact Budget.xlsx",
+                docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+                session = wopiSession(
+                    documentId = "doc-office-budget",
+                    title = "Q2 Regional Impact Budget.xlsx",
+                    docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    canEdit = false,
+                ),
+                isLoading = false,
+                discussionRoomId = "room-doc-discussion",
+                discussionTitle = "Q2 Regional Impact Budget.xlsx",
+                showDiscussion = false,
                 returnTitle = "Climate Lab",
             )
             else -> null
@@ -1535,7 +1598,18 @@ object DemoFixtureFactory {
         } else {
             null
         }
-        val notifications = notifications()
+        val notifications = if (scene == "phone-activity-briefing" || scene == "tablet-activity-briefing") {
+            briefingNotifications()
+        } else {
+            notifications()
+        }
+        val activityPolls = if (scene == "phone-activity-briefing" || scene == "tablet-activity-briefing") {
+            spacePosts("space-climate-lab")
+                .filter { it.poll != null }
+                .associateBy { it.id }
+        } else {
+            emptyMap()
+        }
         val tl = selectedRoomId?.let { timeline(it) } ?: emptyList()
         val mediaCache = if (demoImagePath != null) mapOf(DEMO_IMAGE_MXC to demoImagePath) else emptyMap()
         val lightbox = if (scene == "phone-lightbox") {
@@ -1617,9 +1691,11 @@ object DemoFixtureFactory {
             activeSpacePost = reviewPost,
             reviewModeActive = reviewPost != null,
             reviewModeResponses = reviewPost?.let { postResponses(it.id) } ?: emptyList(),
+            pollDraftSelections = pollDrafts,
             activeDiscussion = demoDiscussion,
-            showPhoneDiscussionSheet = scene == "phone-space-review-comments",
+            showPhoneDiscussionSheet = scene == "phone-space-review-comments" || scene == "phone-wopi-office-discussion",
             activityQueueActive = scene == "tablet-activity-briefing",
+            activityPollsByPostId = activityPolls,
             activeWopiDocument = demoWopi,
             activeCall = activeCall,
             isCallChatVisible = scene == "call-stage-share-chat" || scene == "call-stage-phone-chat",

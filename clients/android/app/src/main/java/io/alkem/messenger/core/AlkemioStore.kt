@@ -610,6 +610,8 @@ data class AlkemioUiState(
     val activityQueueIndex: Int = 0,
     val respondedRequestIds: Set<String> = emptySet(),
     val respondingRequestIds: Set<String> = emptySet(),
+    val membershipRequestVerbsByRequestId: Map<String, Pair<String, String>> = emptyMap(),
+    val activityPollsByPostId: Map<String, FfiPostItem> = emptyMap(),
     val completedActivityQueueIds: Set<String> = emptySet(),
     // Isolated Collabora Office (WOPI) WebView overlay
     val activeWopiDocument: ActiveWopiDocumentState? = null,
@@ -670,7 +672,13 @@ data class AlkemioUiState(
             items = filteredAlkemioNotifications,
             respondedRequestIds = respondedRequestIds,
             completedQueueIds = completedActivityQueueIds,
+            votedPollPostIds = activityPollsByPostId
+                .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
+                .keys,
         )
+
+    fun invitationVerbsFor(requestId: String): Pair<String, String> =
+        membershipRequestVerbsByRequestId[requestId] ?: resolveMembershipRequestVerbs(emptyList())
 
     val activeActivityQueueItem: FfiAlkemioNotificationItem?
         get() = if (activityQueueActive) {
@@ -923,8 +931,8 @@ class AlkemioStore(
     private var spaceMembersJob: Job? = null
     private val wopiSeq = AtomicLong(0L)
     private var wopiRefreshJob: Job? = null
-    internal var wopiRefreshLeadMs: Long = 60_000L
-    internal var wopiMinRefreshDelayMs: Long = 10_000L
+    internal var wopiRefreshLeadMs: Long = 20L * 60_000L
+    internal var wopiMinRefreshDelayMs: Long = 60_000L
 
     init {
         if (demoScene != null) {
@@ -1085,6 +1093,7 @@ class AlkemioStore(
         callServiceController.stopCallService()
         pushTokenRegistrar.clearCachedRegistration()
         cancelSpacesAndWopiJobs()
+        clearEphemeralWopiBrowserStorage()
         val leaseToRelease = takeActiveRoomInterestLease()
 
         if (_uiState.value.isDemoMode) {
@@ -1253,11 +1262,23 @@ class AlkemioStore(
     // MARK: - Navigation & Sheets
 
     fun selectCompactTab(tab: MobileRootTab) {
+        val prevTab = _uiState.value.activeCompactTab
         if (tab != MobileRootTab.Activity) {
             notificationDwellJob?.cancel()
             notificationDwellJob = null
         }
-        _uiState.update { it.copy(activeCompactTab = tab) }
+        if (prevTab != tab && _uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+            _uiState.update {
+                it.copy(
+                    activeCompactTab = tab,
+                    activeDiscussion = null,
+                    showPhoneDiscussionSheet = false,
+                )
+            }
+        } else {
+            _uiState.update { it.copy(activeCompactTab = tab) }
+        }
         if (tab == MobileRootTab.Chats) {
             maybeMarkSelectedRoomRead()
             maybeMarkOpenThreadRead()
@@ -1277,15 +1298,28 @@ class AlkemioStore(
     }
 
     fun selectTabletSection(section: TabletPrimarySection) {
+        val prevSection = _uiState.value.tabletSection
         if (section != TabletPrimarySection.Activity) {
             notificationDwellJob?.cancel()
             notificationDwellJob = null
         }
-        _uiState.update {
-            it.copy(
-                showTabletActivityFeed = section == TabletPrimarySection.Activity,
-                showTabletSpaces = section == TabletPrimarySection.Spaces,
-            )
+        if (prevSection != section && _uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+            _uiState.update {
+                it.copy(
+                    showTabletActivityFeed = section == TabletPrimarySection.Activity,
+                    showTabletSpaces = section == TabletPrimarySection.Spaces,
+                    activeDiscussion = null,
+                    showPhoneDiscussionSheet = false,
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    showTabletActivityFeed = section == TabletPrimarySection.Activity,
+                    showTabletSpaces = section == TabletPrimarySection.Spaces,
+                )
+            }
         }
         when (section) {
             TabletPrimarySection.Chats -> {
@@ -1626,6 +1660,9 @@ class AlkemioStore(
             }
         }
 
+        if (currentState.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+        }
         val targetRoom = currentState.rooms.firstOrNull { it.id == roomId }
             ?: currentState.allNonArchivedRooms.firstOrNull { it.id == roomId }
 
@@ -1639,6 +1676,8 @@ class AlkemioStore(
                 activeCompactTab = MobileRootTab.Chats,
                 showTabletActivityFeed = false,
                 showTabletSpaces = false,
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
                 composerText = targetRoom?.draftText.orEmpty(),
                 pendingMentions = emptyList(),
                 composerMode = ComposerMode.Normal,
@@ -3127,6 +3166,7 @@ class AlkemioStore(
                         isLoadingAlkemioNotifications = false,
                     )
                 }
+                hydrateActivityBriefingTargets(page.items)
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(isLoadingAlkemioNotifications = false, alkemioNotificationsError = UserFacingError.message(e))
@@ -7054,8 +7094,13 @@ class AlkemioStore(
             val showWelcome = savedLens?.welcomedAtMs == null && detail != null
 
             _uiState.update { st ->
+                val updatedVerbs = detail?.membership?.requestId?.takeIf { it.isNotBlank() }?.let { reqId ->
+                    st.membershipRequestVerbsByRequestId +
+                        (reqId to resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents))
+                } ?: st.membershipRequestVerbsByRequestId
                 st.copy(
                     activeSpaceDetail = detail ?: st.activeSpaceDetail,
+                    membershipRequestVerbsByRequestId = updatedVerbs,
                     activeSpaceStageId = stageId,
                     spacePosts = postsPage?.items ?: emptyList(),
                     spacePostsEndCursor = postsPage?.endCursor,
@@ -7278,7 +7323,7 @@ class AlkemioStore(
     ) {
         val currentSpaceTitle = _uiState.value.activeSpaceSummary?.displayName ?: post.spaceTitle
         val prevDiscussion = _uiState.value.activeDiscussion
-        if (prevDiscussion != null && prevDiscussion.ownerTag != "updates" && prevDiscussion.roomId != post.room?.id) {
+        if (prevDiscussion != null) {
             releaseActiveRoomInterestAsync()
         }
         _uiState.update {
@@ -7287,7 +7332,7 @@ class AlkemioStore(
                 reviewModeActive = enterReviewMode,
                 reviewModeResponses = if (enterReviewMode) emptyList() else it.reviewModeResponses,
                 activeResponseIndex = 0,
-                activeDiscussion = if (prevDiscussion?.ownerTag == "updates") prevDiscussion else null,
+                activeDiscussion = null,
                 showPhoneDiscussionSheet = false,
                 spaceReturnTarget = currentSpaceTitle?.let { t ->
                     SpaceReturnTarget(title = t, spaceId = post.spaceId ?: it.activeSpaceLensId)
@@ -7380,6 +7425,10 @@ class AlkemioStore(
 
     fun setReviewModeActive(active: Boolean) {
         val post = _uiState.value.activeSpacePost ?: return
+        if (_uiState.value.reviewModeActive != active && _uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+            _uiState.update { it.copy(activeDiscussion = null, showPhoneDiscussionSheet = false) }
+        }
         if (active && _uiState.value.reviewModeResponses.isEmpty()) {
             openSpacePost(post, enterReviewMode = true)
         } else {
@@ -7408,6 +7457,7 @@ class AlkemioStore(
     fun togglePollOptionDraft(postId: String, optionId: String) {
         val post = _uiState.value.activeSpacePost?.takeIf { it.id == postId }
             ?: _uiState.value.spacePosts.firstOrNull { it.id == postId }
+            ?: _uiState.value.activityPollsByPostId[postId]
             ?: return
         val poll = post.poll ?: return
         val existing = _uiState.value.pollDraftSelections[postId] ?: poll.myVotes.toSet()
@@ -7424,6 +7474,7 @@ class AlkemioStore(
         val state = _uiState.value
         val post = state.activeSpacePost?.takeIf { it.id == postId }
             ?: state.spacePosts.firstOrNull { it.id == postId }
+            ?: state.activityPollsByPostId[postId]
             ?: return
         val poll = post.poll ?: return
         if (postId in state.submittingPollPostIds) return
@@ -7453,6 +7504,11 @@ class AlkemioStore(
                 st.copy(
                     spacePosts = st.spacePosts.map { if (it.id == postId) updatedPost else it },
                     activeSpacePost = if (st.activeSpacePost?.id == postId) updatedPost else st.activeSpacePost,
+                    activityPollsByPostId = if (postId in st.activityPollsByPostId) {
+                        st.activityPollsByPostId + (postId to updatedPost)
+                    } else {
+                        st.activityPollsByPostId
+                    },
                     pollDraftSelections = st.pollDraftSelections - postId,
                 )
             }
@@ -7472,6 +7528,11 @@ class AlkemioStore(
                     st.copy(
                         spacePosts = st.spacePosts.map { if (it.id == postId) updatedPost else it },
                         activeSpacePost = if (st.activeSpacePost?.id == postId) updatedPost else st.activeSpacePost,
+                        activityPollsByPostId = if (postId in st.activityPollsByPostId) {
+                            st.activityPollsByPostId + (postId to updatedPost)
+                        } else {
+                            st.activityPollsByPostId
+                        },
                         pollDraftSelections = st.pollDraftSelections - postId,
                         submittingPollPostIds = st.submittingPollPostIds - postId,
                     )
@@ -7775,15 +7836,17 @@ class AlkemioStore(
                 refreshActiveDiscussionTimelineFromCache(disc.roomId)
                 _uiState.update { st ->
                     val cur = st.activeDiscussion ?: return@update st
+                    if (cur.roomId != disc.roomId) return@update st
                     st.copy(activeDiscussion = cur.copy(isSending = false))
                 }
             }.onFailure { err ->
                 _uiState.update { st ->
                     val cur = st.activeDiscussion ?: return@update st
+                    if (cur.roomId != disc.roomId) return@update st
                     st.copy(
                         activeDiscussion = cur.copy(
                             isSending = false,
-                            composerText = body,
+                            composerText = if (cur.composerText.isBlank()) body else cur.composerText,
                             errorMessage = UserFacingError.message(err),
                         ),
                     )
@@ -7846,6 +7909,48 @@ class AlkemioStore(
     }
 
     // MARK: - Actionable Activity Briefing, Queue Reader & Comment Context
+
+    private fun hydrateActivityBriefingTargets(items: List<FfiAlkemioNotificationItem>) {
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+
+        val pollPostIds = items
+            .filter { it.kind.contains("poll", ignoreCase = true) && !it.targetPostId.isNullOrBlank() }
+            .mapNotNull { it.targetPostId }
+            .distinct()
+        val inviteSpaceIds = items
+            .filter { isNotificationSpaceInvitation(it) }
+            .mapNotNull { it.targetSpaceId }
+            .distinct()
+
+        if (pollPostIds.isEmpty() && inviteSpaceIds.isEmpty()) return
+
+        viewModelScope.launch {
+            for (postId in pollPostIds) {
+                val post = withContext(ioDispatcher) { runCatching { gw.getPostDetail(postId) }.getOrNull() }
+                if (sessionEpoch.get() != epoch) return@launch
+                if (post?.poll != null) {
+                    _uiState.update { st ->
+                        st.copy(activityPollsByPostId = st.activityPollsByPostId + (postId to post))
+                    }
+                }
+            }
+            for (spaceId in inviteSpaceIds) {
+                val detail = withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(spaceId) }.getOrNull() }
+                if (sessionEpoch.get() != epoch) return@launch
+                val reqId = detail?.membership?.requestId?.takeIf { it.isNotBlank() }
+                if (reqId != null) {
+                    val verbs = resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents)
+                    _uiState.update { st ->
+                        st.copy(
+                            membershipRequestVerbsByRequestId = st.membershipRequestVerbsByRequestId + (reqId to verbs),
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     fun respondToMembershipRequest(
         requestId: String,
@@ -8055,6 +8160,7 @@ class AlkemioStore(
         discussionRoomId: String? = null,
         discussionTitle: String? = null,
         returnTitle: String? = null,
+        postBrowserUrl: String? = null,
         isTablet: Boolean = false,
     ) {
         when (doc.docType) {
@@ -8079,6 +8185,8 @@ class AlkemioStore(
                 documentId = doc.id,
                 title = doc.title,
                 docType = doc.docType,
+                browserUrl = resolveSafeWopiBrowserUrl(postBrowserUrl, null)
+                    ?: resolveSafeWopiBrowserUrl(doc.url, null),
                 discussionRoomId = discussionRoomId,
                 discussionTitle = discussionTitle ?: doc.title,
                 returnTitle = returnTitle,
@@ -8098,6 +8206,7 @@ class AlkemioStore(
         documentId: String,
         title: String,
         docType: FfiSpaceDocumentType = FfiSpaceDocumentType.OFFICE_TEXT,
+        browserUrl: String? = null,
         discussionRoomId: String? = null,
         discussionTitle: String? = null,
         returnTitle: String? = null,
@@ -8105,13 +8214,20 @@ class AlkemioStore(
         val seq = wopiSeq.incrementAndGet()
         wopiRefreshJob?.cancel()
         wopiRefreshJob = null
+        // Release any active Discussion / Updates RoomInterest since WOPI opens with Discussion hidden
+        if (_uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+        }
 
         _uiState.update {
             it.copy(
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
                 activeWopiDocument = ActiveWopiDocumentState(
                     documentId = documentId,
                     title = title,
                     docType = docType,
+                    browserUrl = resolveSafeWopiBrowserUrl(browserUrl, null),
                     session = null,
                     isLoading = true,
                     errorMessage = null,
@@ -8194,18 +8310,30 @@ class AlkemioStore(
         expiresAtMs: Long,
         seq: Long,
         epoch: Long,
+        retryDelayOverrideMs: Long? = null,
     ) {
         wopiRefreshJob?.cancel()
         val nowMs = System.currentTimeMillis()
-        val rawDelay = expiresAtMs - nowMs - wopiRefreshLeadMs
-        val delayMs = rawDelay.coerceAtLeast(wopiMinRefreshDelayMs)
+        val delayMs = retryDelayOverrideMs
+            ?: (expiresAtMs - nowMs - wopiRefreshLeadMs).coerceAtLeast(wopiMinRefreshDelayMs)
         wopiRefreshJob = viewModelScope.launch {
             delay(delayMs)
             if (sessionEpoch.get() != epoch || wopiSeq.get() != seq) return@launch
             val gw = currentClient() ?: return@launch
-            val refreshed = withContext(ioDispatcher) { runCatching { gw.openWopiDocument(documentId) }.getOrNull() }
-                ?: return@launch
+            val refreshResult = withContext(ioDispatcher) { runCatching { gw.openWopiDocument(documentId) } }
             if (sessionEpoch.get() != epoch || wopiSeq.get() != seq) return@launch
+            val refreshed = refreshResult.getOrNull()
+            if (refreshed == null) {
+                // Keep the live WebView open and retry cleanly with >= wopiMinRefreshDelayMs backoff
+                scheduleWopiRefresh(
+                    documentId = documentId,
+                    expiresAtMs = expiresAtMs,
+                    seq = seq,
+                    epoch = epoch,
+                    retryDelayOverrideMs = (delayMs * 2L).coerceIn(wopiMinRefreshDelayMs, 5L * 60_000L),
+                )
+                return@launch
+            }
             _uiState.update { st ->
                 val cur = st.activeWopiDocument ?: return@update st
                 if (cur.documentId != documentId) return@update st
@@ -8226,6 +8354,7 @@ class AlkemioStore(
             documentId = current.documentId,
             title = current.title,
             docType = current.docType,
+            browserUrl = current.browserUrl,
             discussionRoomId = current.discussionRoomId,
             discussionTitle = current.discussionTitle,
             returnTitle = current.returnTitle,
@@ -8256,6 +8385,7 @@ class AlkemioStore(
         wopiSeq.incrementAndGet()
         wopiRefreshJob?.cancel()
         wopiRefreshJob = null
+        clearEphemeralWopiBrowserStorage()
         if (_uiState.value.activeDiscussion?.ownerTag == "wopi") {
             releaseActiveRoomInterestAsync()
         }
@@ -8265,6 +8395,15 @@ class AlkemioStore(
                 activeDiscussion = if (it.activeDiscussion?.ownerTag == "wopi") null else it.activeDiscussion,
                 showPhoneDiscussionSheet = if (it.activeDiscussion?.ownerTag == "wopi") false else it.showPhoneDiscussionSheet,
             )
+        }
+    }
+
+    private fun clearEphemeralWopiBrowserStorage() {
+        runCatching { android.webkit.WebStorage.getInstance().deleteAllData() }
+        runCatching {
+            val cm = android.webkit.CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
         }
     }
 

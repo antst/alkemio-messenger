@@ -11,11 +11,15 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -23,12 +27,19 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +60,73 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatMessageTime
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiTimelineItem
+
+private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.46f, 0.72f, 0.94f)
+
+/**
+ * 3-step height Phone Discussion bottom sheet (`Peek` / `Half` / `Full`) with matching
+ * `surfaceSidebar` container (zero white handle seam), `imePadding()` + `navigationBarsPadding()`
+ * so the composer is never pushed off-screen and highlighted comments never clip.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PhoneDiscussionBottomSheet(
+    discussion: ActiveDiscussionState,
+    mediaPathCache: Map<String, String>,
+    onDismiss: () -> Unit,
+    onComposerTextChanged: (String) -> Unit,
+    onSend: () -> Unit,
+    onToggleReaction: (FfiTimelineItem, String) -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    var detentIndex by remember(discussion.roomId) { mutableIntStateOf(1) }
+    val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)]
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surfaceSidebar,
+        dragHandle = {
+            // Tapping the drag handle steps cleanly across all 3 sheet heights (Peek -> Half -> Full)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceSidebar)
+                    .sizeIn(minHeight = 48.dp)
+                    .clickable {
+                        detentIndex = (detentIndex + 1) % PHONE_SHEET_HEIGHT_DETENTS.size
+                    }
+                    .semantics { contentDescription = "Resize discussion sheet" },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(colors.textTertiary.copy(alpha = 0.45f)),
+                )
+            }
+        },
+    ) {
+        DiscussionPanel(
+            discussion = discussion,
+            mediaPathCache = mediaPathCache,
+            showHeader = true,
+            showCloseButton = true,
+            onClose = onDismiss,
+            onComposerTextChanged = onComposerTextChanged,
+            onSend = onSend,
+            onToggleReaction = onToggleReaction,
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(heightFraction)
+                .navigationBarsPadding()
+                .imePadding(),
+        )
+    }
+}
 
 /**
  * Reusable on-demand Discussion surface (Post Comments, Space Updates, Document Discussion,
@@ -96,7 +174,7 @@ fun DiscussionPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 12.dp),
+                    .padding(start = ClaritySpace.s16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             ) {
                 ClarityIconView(
                     icon = ClarityIcon.SpacesDiscussion,
@@ -127,7 +205,7 @@ fun DiscussionPanel(
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .clickable(onClick = onClose)
                             .semantics { contentDescription = ClarityStrings.inspectorClose },
@@ -268,7 +346,7 @@ fun DiscussionPanel(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(if (canSubmit) colors.accent else colors.surfaceRaised)
                         .border(1.dp, if (canSubmit) colors.accent else colors.separator, CircleShape)
@@ -386,46 +464,59 @@ private fun DiscussionMessageCard(
         if (item.reactions.isNotEmpty() || canReact) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 item.reactions.forEach { reaction ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (reaction.reactedByMe) colors.surfaceSelected else colors.surfaceCanvas)
-                            .border(
-                                width = 1.dp,
-                                color = if (reaction.reactedByMe) colors.accent else colors.separator,
-                                shape = CircleShape,
-                            )
-                            .clickable(enabled = canReact) { onToggleReaction(reaction.key) }
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(enabled = canReact) { onToggleReaction(reaction.key) },
                     ) {
-                        Text(text = reaction.key, style = type.caption)
-                        Text(
-                            text = reaction.count.toString(),
-                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (reaction.reactedByMe) colors.accent else colors.textSecondary,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (reaction.reactedByMe) colors.surfaceSelected else colors.surfaceCanvas)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (reaction.reactedByMe) colors.accent else colors.separator,
+                                    shape = CircleShape,
+                                )
+                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                        ) {
+                            Text(text = reaction.key, style = type.caption)
+                            Text(
+                                text = reaction.count.toString(),
+                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (reaction.reactedByMe) colors.accent else colors.textSecondary,
+                            )
+                        }
                     }
                 }
                 if (canReact) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceCanvas)
-                            .border(1.dp, colors.separator, CircleShape)
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .clickable { onToggleReaction("👍") }
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                            .semantics { contentDescription = "Add reaction" },
                     ) {
-                        ClarityIconView(
-                            icon = ClarityIcon.MessageReact,
-                            size = 13.dp,
-                            tint = colors.textSecondary,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceCanvas)
+                                .border(1.dp, colors.separator, CircleShape)
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            ClarityIconView(
+                                icon = ClarityIcon.MessageReact,
+                                size = 14.dp,
+                                tint = colors.textSecondary,
+                            )
+                        }
                     }
                 }
             }

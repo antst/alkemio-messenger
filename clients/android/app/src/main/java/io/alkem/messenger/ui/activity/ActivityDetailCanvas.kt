@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -47,7 +48,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
+import io.alkem.messenger.core.isNotificationSpaceInvitation
 import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityLayout
@@ -62,6 +65,7 @@ import java.net.URI
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
+import uniffi.alkemio_ffi.FfiPostItem
 
 /**
  * ADR-0016 Activity Detail Canvas:
@@ -81,6 +85,8 @@ fun ActivityDetailCanvas(
     onToggleRead: (String) -> Unit,
     onMarkAllRead: () -> Unit,
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit = { _, _, _ -> },
+    onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
+    onSubmitPollVote: (postId: String) -> Unit = {},
     onOpenCommentContext: (roomId: String, messageId: String, title: String, notificationId: String) -> Unit = { _, _, _, _ -> },
     onOpenSpaceTarget: (spaceId: String, postId: String?, notificationId: String) -> Unit = { _, _, _ -> },
     onQueueNext: () -> Unit = {},
@@ -123,7 +129,7 @@ fun ActivityDetailCanvas(
                     )
                 }
                 Text(
-                    text = "Alkemio Activity",
+                    text = ClarityStrings.navActivity,
                     style = type.rowTitle,
                     color = colors.textPrimary,
                     maxLines = 1,
@@ -137,11 +143,11 @@ fun ActivityDetailCanvas(
         if (uiState.activityQueueActive && queueItems.isNotEmpty()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceSidebar)
-                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
+                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 4.dp),
             ) {
                 Text(
                     text = "${ClarityStrings.activityNeedsYou} · ${(uiState.activityQueueIndex + 1).coerceAtMost(queueItems.size)}/${queueItems.size}",
@@ -149,36 +155,48 @@ fun ActivityDetailCanvas(
                     color = colors.accent,
                     modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = ClarityStrings.activityQueueDone,
-                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.textOnAccent,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(colors.accent)
-                        .clickable(onClick = onQueueDone)
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
-                )
-                Text(
-                    text = ClarityStrings.activityQueueNext,
-                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.textPrimary,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(colors.surfaceRaised)
-                        .border(1.dp, colors.separator, CircleShape)
-                        .clickable(onClick = onQueueNext)
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
-                )
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(28.dp)
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(onClick = onQueueDone),
+                ) {
+                    Text(
+                        text = ClarityStrings.activityQueueDone,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textOnAccent,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.accent)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(onClick = onQueueNext),
+                ) {
+                    Text(
+                        text = ClarityStrings.activityQueueNext,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textPrimary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surfaceRaised)
+                            .border(1.dp, colors.separator, CircleShape)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onExitQueue)
                         .semantics { contentDescription = ClarityStrings.inspectorClose },
                 ) {
-                    ClarityIconView(icon = ClarityIcon.ActionClose, size = 14.dp, tint = colors.textSecondary)
+                    ClarityIconView(icon = ClarityIcon.ActionClose, size = 15.dp, tint = colors.textSecondary)
                 }
             }
             HorizontalDivider(color = colors.separator)
@@ -203,21 +221,40 @@ fun ActivityDetailCanvas(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = ClaritySpace.s20.dp, vertical = ClaritySpace.s24.dp),
             ) {
+                val selectedRequestId = selected.targetRequestId?.takeIf { it.isNotBlank() }
+                val (acceptVerb, rejectVerb) = if (selectedRequestId != null) {
+                    uiState.invitationVerbsFor(selectedRequestId)
+                } else {
+                    "ACCEPT" to "REJECT"
+                }
+                val detailPollPost = selected.targetPostId?.let { uiState.activityPollsByPostId[it] }
+                    ?.takeIf { it.poll != null }
                 ActivityDetailCard(
                     item = selected,
                     chatRoomId = chatRoomId,
                     avatarPath = selected.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
-                    hasRespondedInvitation = selected.targetRequestId != null && selected.targetRequestId in uiState.respondedRequestIds,
-                    isRespondingInvitation = selected.targetRequestId != null && selected.targetRequestId in uiState.respondingRequestIds,
+                    showSpaceInviteActions = selectedRequestId != null &&
+                        selectedRequestId !in uiState.respondedRequestIds &&
+                        isNotificationSpaceInvitation(selected),
+                    isRespondingInvitation = selectedRequestId != null && selectedRequestId in uiState.respondingRequestIds,
                     onAcceptInvitation = {
-                        selected.targetRequestId?.let { reqId ->
-                            onRespondInvitation(reqId, "accept", selected.id)
+                        selectedRequestId?.let { reqId ->
+                            onRespondInvitation(reqId, acceptVerb, selected.id)
                         }
                     },
                     onDeclineInvitation = {
-                        selected.targetRequestId?.let { reqId ->
-                            onRespondInvitation(reqId, "decline", selected.id)
+                        selectedRequestId?.let { reqId ->
+                            onRespondInvitation(reqId, rejectVerb, selected.id)
                         }
+                    },
+                    inlinePollPost = detailPollPost,
+                    inlinePollDraft = detailPollPost?.let { uiState.pollDraftSelections[it.id] },
+                    isSubmittingPoll = detailPollPost?.let { it.id in uiState.submittingPollPostIds } == true,
+                    onTogglePollOption = { optId ->
+                        if (detailPollPost != null) onTogglePollOption(detailPollPost.id, optId)
+                    },
+                    onSubmitPollVote = {
+                        if (detailPollPost != null) onSubmitPollVote(detailPollPost.id)
                     },
                     onOpenCommentContext = { roomId, msgId ->
                         onOpenCommentContext(roomId, msgId, selected.title, selected.id)
@@ -332,10 +369,15 @@ private fun ActivityDetailCard(
     item: FfiAlkemioNotificationItem,
     chatRoomId: String?,
     avatarPath: String?,
-    hasRespondedInvitation: Boolean = false,
+    showSpaceInviteActions: Boolean = false,
     isRespondingInvitation: Boolean = false,
     onAcceptInvitation: () -> Unit = {},
     onDeclineInvitation: () -> Unit = {},
+    inlinePollPost: FfiPostItem? = null,
+    inlinePollDraft: Set<String>? = null,
+    isSubmittingPoll: Boolean = false,
+    onTogglePollOption: (String) -> Unit = {},
+    onSubmitPollVote: () -> Unit = {},
     onOpenCommentContext: (roomId: String, messageId: String) -> Unit = { _, _ -> },
     onOpenSpaceTarget: (spaceId: String, postId: String?) -> Unit = { _, _ -> },
     onOpenDocument: (FfiNotificationDocumentTarget) -> Unit,
@@ -503,13 +545,25 @@ private fun ActivityDetailCard(
             }
         }
 
+        // Inline Poll card when notification targets an open Poll
+        if (inlinePollPost?.poll != null) {
+            PollCardModule(
+                poll = inlinePollPost.poll!!,
+                draftSelection = inlinePollDraft,
+                isSubmitting = isSubmittingPoll,
+                canVote = inlinePollPost.can.vote,
+                onToggleOption = onTogglePollOption,
+                onSubmit = onSubmitPollVote,
+            )
+        }
+
         // Primary & Secondary Target Actions
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            if (targetRequestId != null && !hasRespondedInvitation) {
+            if (showSpaceInviteActions) {
                 Button(
                     onClick = onAcceptInvitation,
                     enabled = !isRespondingInvitation,
@@ -518,6 +572,7 @@ private fun ActivityDetailCard(
                         contentColor = colors.textOnAccent,
                     ),
                     shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize(),
                 ) {
                     ClarityIconView(icon = ClarityIcon.ActionCheck, size = 15.dp, tint = colors.textOnAccent)
                     Spacer(Modifier.width(6.dp))
@@ -527,6 +582,7 @@ private fun ActivityDetailCard(
                     onClick = onDeclineInvitation,
                     enabled = !isRespondingInvitation,
                     shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize(),
                 ) {
                     ClarityIconView(icon = ClarityIcon.ActionClose, size = 15.dp, tint = colors.textPrimary)
                     Spacer(Modifier.width(6.dp))

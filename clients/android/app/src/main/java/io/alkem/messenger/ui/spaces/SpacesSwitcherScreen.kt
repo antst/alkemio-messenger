@@ -93,7 +93,7 @@ fun SpacesSwitcherScreen(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable(onClick = onRefresh)
                     .semantics { contentDescription = "Refresh" },
@@ -400,7 +400,7 @@ private fun SpaceSwitcherRow(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(34.dp)
+                .size(48.dp)
                 .clip(CircleShape)
                 .clickable(onClick = onTogglePin)
                 .semantics {

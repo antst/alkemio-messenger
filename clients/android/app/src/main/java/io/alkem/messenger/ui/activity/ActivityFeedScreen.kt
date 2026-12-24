@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -41,8 +42,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.ActivityFeedFilter
 import io.alkem.messenger.core.AlkemioUiState
-import io.alkem.messenger.core.isNotificationInvitation
+import io.alkem.messenger.core.isNotificationSpaceInvitation
 import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.design.ClarityCountBadge
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -53,6 +55,7 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
+import uniffi.alkemio_ffi.FfiPostItem
 
 /**
  * ADR-0016 Activity List Pane:
@@ -78,6 +81,8 @@ fun ActivityFeedScreen(
     onOpenNotification: (FfiAlkemioNotificationItem) -> Unit,
     onMarkAllRead: () -> Unit,
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit = { _, _, _ -> },
+    onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
+    onSubmitPollVote: (postId: String) -> Unit = {},
     onStartQueue: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -91,7 +96,7 @@ fun ActivityFeedScreen(
             .fillMaxSize()
             .background(colors.surfaceSidebar),
     ) {
-        // Header: 56 dp height matching Chats header — "Alkemio Activity" + Mark all read + Refresh
+        // Header: 56 dp height matching Chats header — Activity + Mark all read + Refresh
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -101,7 +106,7 @@ fun ActivityFeedScreen(
                 .padding(start = ClaritySpace.s16.dp, end = 6.dp),
         ) {
             Text(
-                text = "Alkemio Activity",
+                text = ClarityStrings.navActivity,
                 style = if (isCompact) type.display else type.title,
                 color = colors.textPrimary,
                 maxLines = 1,
@@ -302,16 +307,22 @@ fun ActivityFeedScreen(
                                     color = colors.accent,
                                     modifier = Modifier.weight(1f),
                                 )
-                                Text(
-                                    text = "${ClarityStrings.activityQueueNext} (${briefing.needsYou.size})",
-                                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.textOnAccent,
+                                Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(colors.accent)
-                                        .clickable(onClick = onStartQueue)
-                                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clickable(onClick = onStartQueue),
+                                ) {
+                                    Text(
+                                        text = "${ClarityStrings.activityQueueNext} (${briefing.needsYou.size})",
+                                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.textOnAccent,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(colors.accent)
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    )
+                                }
                             }
                         }
                         items(items = briefing.needsYou, key = { "ny-${it.id}" }) { item ->
@@ -319,10 +330,13 @@ fun ActivityFeedScreen(
                                 item = item,
                                 uiState = uiState,
                                 isCompact = isCompact,
+                                allowInlinePoll = true,
                                 resolveChatRoomId = resolveChatRoomId,
                                 onSelectNotification = onSelectNotification,
                                 onOpenNotification = onOpenNotification,
                                 onRespondInvitation = onRespondInvitation,
+                                onTogglePollOption = onTogglePollOption,
+                                onSubmitPollVote = onSubmitPollVote,
                             )
                         }
                     }
@@ -454,31 +468,37 @@ private fun ActivityFilterChip(
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(32.dp)
-            .clip(CircleShape)
-            .background(if (isSelected) colors.surfaceSelected else colors.surfaceRaised)
-            .border(
-                width = 1.dp,
-                color = if (isSelected) colors.accent.copy(alpha = 0.55f) else colors.separator,
-                shape = CircleShape,
-            )
-            .clickable(onClick = onClick)
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .semantics { selected = isSelected }
-            .padding(horizontal = 10.dp),
+            .clickable(onClick = onClick),
     ) {
-        Text(
-            text = label,
-            style = type.caption.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
-            // High-contrast textPrimary on surfaceSelected (>= 7.9:1 Dark, >= 12.4:1 Light)
-            color = if (isSelected) colors.textPrimary else colors.textSecondary,
-            maxLines = 1,
-        )
-        if (badgeCount > 0) {
-            ClarityCountBadge(count = badgeCount, isMuted = false)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .height(34.dp)
+                .clip(CircleShape)
+                .background(if (isSelected) colors.surfaceSelected else colors.surfaceRaised)
+                .border(
+                    width = 1.dp,
+                    color = if (isSelected) colors.accent.copy(alpha = 0.55f) else colors.separator,
+                    shape = CircleShape,
+                )
+                .padding(horizontal = 10.dp),
+        ) {
+            Text(
+                text = label,
+                style = type.caption.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
+                // High-contrast textPrimary on surfaceSelected (>= 7.9:1 Dark, >= 12.4:1 Light)
+                color = if (isSelected) colors.textPrimary else colors.textSecondary,
+                maxLines = 1,
+            )
+            if (badgeCount > 0) {
+                ClarityCountBadge(count = badgeCount, isMuted = false)
+            }
         }
     }
 }
@@ -500,18 +520,31 @@ private fun BriefingNotificationRow(
     item: FfiAlkemioNotificationItem,
     uiState: AlkemioUiState,
     isCompact: Boolean,
+    allowInlinePoll: Boolean = false,
     resolveChatRoomId: (FfiAlkemioNotificationItem) -> String?,
     onSelectNotification: (String) -> Unit,
     onOpenNotification: (FfiAlkemioNotificationItem) -> Unit,
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit,
+    onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
+    onSubmitPollVote: (postId: String) -> Unit = {},
 ) {
     val chatRoomId = resolveChatRoomId(item)
     val isSelectedRow = !isCompact && uiState.selectedNotificationId == item.id
     val requestId = item.targetRequestId?.takeIf { it.isNotBlank() }
     val showInviteActions = requestId != null &&
         requestId !in uiState.respondedRequestIds &&
-        isNotificationInvitation(item)
+        isNotificationSpaceInvitation(item)
     val isResponding = requestId != null && requestId in uiState.respondingRequestIds
+    val (acceptVerb, rejectVerb) = if (requestId != null) {
+        uiState.invitationVerbsFor(requestId)
+    } else {
+        "ACCEPT" to "REJECT"
+    }
+    val inlinePollPost = if (allowInlinePoll) {
+        item.targetPostId?.let { uiState.activityPollsByPostId[it] }?.takeIf { it.poll != null }
+    } else {
+        null
+    }
 
     NotificationCard(
         item = item,
@@ -521,10 +554,19 @@ private fun BriefingNotificationRow(
         showInlineInviteActions = showInviteActions,
         isRespondingInvite = isResponding,
         onAcceptInvite = {
-            if (requestId != null) onRespondInvitation(requestId, "accept", item.id)
+            if (requestId != null) onRespondInvitation(requestId, acceptVerb, item.id)
         },
         onDeclineInvite = {
-            if (requestId != null) onRespondInvitation(requestId, "decline", item.id)
+            if (requestId != null) onRespondInvitation(requestId, rejectVerb, item.id)
+        },
+        inlinePollPost = inlinePollPost,
+        inlinePollDraft = inlinePollPost?.let { uiState.pollDraftSelections[it.id] },
+        isSubmittingPoll = inlinePollPost?.let { it.id in uiState.submittingPollPostIds } == true,
+        onTogglePollOption = { optId ->
+            if (inlinePollPost != null) onTogglePollOption(inlinePollPost.id, optId)
+        },
+        onSubmitPollVote = {
+            if (inlinePollPost != null) onSubmitPollVote(inlinePollPost.id)
         },
         onClick = {
             if (isCompact) {
@@ -555,6 +597,11 @@ private fun NotificationCard(
     isRespondingInvite: Boolean = false,
     onAcceptInvite: () -> Unit = {},
     onDeclineInvite: () -> Unit = {},
+    inlinePollPost: FfiPostItem? = null,
+    inlinePollDraft: Set<String>? = null,
+    isSubmittingPoll: Boolean = false,
+    onTogglePollOption: (String) -> Unit = {},
+    onSubmitPollVote: () -> Unit = {},
     onClick: () -> Unit,
     onDoubleClick: () -> Unit,
 ) {
@@ -694,30 +741,54 @@ private fun NotificationCard(
             if (showInlineInviteActions) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(top = 6.dp),
+                    modifier = Modifier.padding(top = 4.dp),
                 ) {
-                    Text(
-                        text = ClarityStrings.activityAcceptInvite,
-                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.textOnAccent,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.accent)
-                            .clickable(enabled = !isRespondingInvite, onClick = onAcceptInvite)
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                    )
-                    Text(
-                        text = ClarityStrings.activityDeclineInvite,
-                        style = type.badge.copy(fontWeight = FontWeight.Medium),
-                        color = colors.textPrimary,
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(enabled = !isRespondingInvite, onClick = onAcceptInvite),
+                    ) {
+                        Text(
+                            text = ClarityStrings.activityAcceptInvite,
+                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textOnAccent,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.accent)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceRaised)
-                            .border(1.dp, colors.separator, CircleShape)
-                            .clickable(enabled = !isRespondingInvite, onClick = onDeclineInvite)
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                    )
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(enabled = !isRespondingInvite, onClick = onDeclineInvite),
+                    ) {
+                        Text(
+                            text = ClarityStrings.activityDeclineInvite,
+                            style = type.badge.copy(fontWeight = FontWeight.Medium),
+                            color = colors.textPrimary,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceRaised)
+                                .border(1.dp, colors.separator, CircleShape)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
                 }
+            }
+
+            if (inlinePollPost?.poll != null) {
+                Spacer(Modifier.height(6.dp))
+                PollCardModule(
+                    poll = inlinePollPost.poll!!,
+                    draftSelection = inlinePollDraft,
+                    isSubmitting = isSubmittingPoll,
+                    canVote = inlinePollPost.can.vote,
+                    onToggleOption = onTogglePollOption,
+                    onSubmit = onSubmitPollVote,
+                )
             }
         }
     }
