@@ -836,5 +836,12 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
         XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 100, lineWidth: 80, align: .center), 60, accuracy: 0.001)
         // Right: anchor at w = 200, lineWidth = 80 -> drawX = 120 (flush right inside 0..200)
         XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 200, lineWidth: 80, align: .right), 120, accuracy: 0.001)
+        // Placeholder centered on rect.midX (rect x: 40..300 -> midX = 170, lineWidth = 100 -> drawX = 120, centered)
+        let placeholderRect = CGRect(x: 40, y: 240, width: 260, height: 110)
+        XCTAssertEqual(
+            AKDLRenderer.textLineDrawX(anchorX: placeholderRect.midX, lineWidth: 100, align: .center),
+            120,
+            accuracy: 0.001
+        )
     }
 }

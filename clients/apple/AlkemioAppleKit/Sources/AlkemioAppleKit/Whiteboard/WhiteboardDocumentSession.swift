@@ -464,7 +464,11 @@ public final class WhiteboardDocumentSession {
         }
         sceneBounds = frame.sceneBounds
         frames = frame.frames
-        overlay = frame.overlay
+        if let nextOverlay = frame.overlay {
+            overlay = nextOverlay
+        } else if frame.full {
+            overlay = nil
+        }
         if let nextUi = frame.ui {
             ui = nextUi
         }

@@ -536,4 +536,96 @@ final class WPCollab3bWhiteboardEditTests: XCTestCase {
         )
         #endif
     }
+
+    func testDeltaFrameNilOverlayPreservesSelectionBoxWhileFullFrameNilOverlayClearsIt() {
+        let selBox = BoardSelectionBox(
+            bounds: BoardRect(x: 100, y: 80, width: 200, height: 120),
+            angle: 0,
+            handles: [
+                BoardHandle(kind: .northWest, position: BoardPoint(x: 100, y: 80)),
+                BoardHandle(kind: .southEast, position: BoardPoint(x: 300, y: 200)),
+            ]
+        )
+        let initialOverlay = BoardOverlay(
+            cursors: [],
+            laserTrails: [],
+            timer: nil,
+            frameLabels: [],
+            presenter: nil,
+            selectionBox: selBox,
+            marquee: nil,
+            snapGuides: [],
+            bindingHalo: nil,
+            eraserTrail: [],
+            gridSpacing: 20.0
+        )
+        let fullWithSelection = BoardFrame(
+            rev: 1,
+            full: true,
+            upserts: [],
+            removes: [],
+            order: [],
+            backgroundColor: "#ffffff",
+            sceneBounds: BoardRect(x: 0, y: 0, width: 800, height: 600),
+            frames: [],
+            overlay: initialOverlay,
+            cameraRequest: nil,
+            effects: [],
+            assetRequests: [],
+            ui: Self.makeEditableUiState(tool: .select, selectionCount: 1),
+            textEdit: nil
+        )
+        let mock = EditableBoardSessionMock(status: Self.makeEditableStatus(), frame: fullWithSelection)
+        let session = WhiteboardDocumentSession(
+            documentId: mock.docId,
+            requestedIntent: .edit,
+            initialStatus: mock.currentStatus,
+            ffiSession: mock,
+            openHandler: { _, _, _ in mock },
+            infoHandler: { _ in nil },
+            identityProvider: { CollabIdentity(name: "Alex Rivera", color: "#0B7285") }
+        )
+        session.refreshFromSession(full: true)
+        XCTAssertEqual(session.overlay?.selectionBox, selBox)
+
+        // Delta frame with overlay == nil (e.g., mouseUp leaving selection unchanged) MUST preserve selectionBox.
+        mock.currentFrame = BoardFrame(
+            rev: 2,
+            full: false,
+            upserts: [],
+            removes: [],
+            order: nil,
+            backgroundColor: "#ffffff",
+            sceneBounds: BoardRect(x: 0, y: 0, width: 800, height: 600),
+            frames: [],
+            overlay: nil,
+            cameraRequest: nil,
+            effects: [],
+            assetRequests: [],
+            ui: nil,
+            textEdit: nil
+        )
+        session.refreshFromSession()
+        XCTAssertEqual(session.overlay?.selectionBox, selBox, "Delta frame with nil overlay must preserve existing selectionBox")
+
+        // Full frame with overlay == nil MUST clear overlay.
+        mock.currentFrame = BoardFrame(
+            rev: 3,
+            full: true,
+            upserts: [],
+            removes: [],
+            order: [],
+            backgroundColor: "#ffffff",
+            sceneBounds: BoardRect(x: 0, y: 0, width: 800, height: 600),
+            frames: [],
+            overlay: nil,
+            cameraRequest: nil,
+            effects: [],
+            assetRequests: [],
+            ui: Self.makeEditableUiState(tool: .select, selectionCount: 0),
+            textEdit: nil
+        )
+        session.refreshFromSession(full: true)
+        XCTAssertNil(session.overlay, "Full frame with nil overlay must clear overlay")
+    }
 }

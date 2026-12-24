@@ -555,7 +555,7 @@ public enum AKDLRenderer {
                 }
                 ctx.strokePath()
                 ctx.restoreGState()
-            case let .textLine(fontId, size, color, x, baselineY, width, align, text):
+            case let .textLine(fontId, size, color, x, baselineY, _, align, text):
                 drawTextLine(
                     text: text,
                     fontId: fontId,
@@ -563,7 +563,6 @@ public enum AKDLRenderer {
                     color: color,
                     x: x,
                     baselineY: baselineY,
-                    width: width,
                     align: align,
                     in: ctx
                 )
@@ -760,7 +759,6 @@ public enum AKDLRenderer {
         color: AKDLColor,
         x: Double,
         baselineY: Double,
-        width: Double,
         align: AKDLTextAlign,
         in ctx: CGContext
     ) {
@@ -864,9 +862,8 @@ public enum AKDLRenderer {
             fontId: 2,
             size: 13,
             color: textColor,
-            x: rect.minX + 8,
+            x: rect.midX,
             baselineY: rect.midY + 4,
-            width: max(0, rect.width - 16),
             align: .center,
             in: ctx
         )
