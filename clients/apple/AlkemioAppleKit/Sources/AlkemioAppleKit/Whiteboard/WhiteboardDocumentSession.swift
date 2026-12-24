@@ -5,7 +5,9 @@ import ImageIO
 import Observation
 import SwiftUI
 
-#if os(iOS)
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
 import UIKit
 #endif
 
@@ -836,8 +838,20 @@ public final class WhiteboardDocumentSession {
 
     private nonisolated static func decodeImage(atPath path: String) -> CGImage? {
         let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        {
+            return image
+        }
+        #if os(macOS)
+        // Fallback for vector assets (e.g. `.svg`) not decoded directly by ImageIO.
+        if let nsImage = NSImage(contentsOf: url),
+           let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        {
+            return cgImage
+        }
+        #endif
+        return nil
     }
 
     // MARK: - Local Camera & Viewport Throttling
@@ -895,10 +909,11 @@ public final class WhiteboardDocumentSession {
         var maxX = -Double.infinity
         var maxY = -Double.infinity
         for item in itemsById.values {
-            let x1 = item.x
-            let y1 = item.y
-            let x2 = item.x + max(1.0, item.width)
-            let y2 = item.y + max(1.0, item.height)
+            let b = item.bounds
+            let x1 = b.x
+            let y1 = b.y
+            let x2 = b.x + max(1.0, b.width)
+            let y2 = b.y + max(1.0, b.height)
             minX = min(minX, x1)
             minY = min(minY, y1)
             maxX = max(maxX, x2)

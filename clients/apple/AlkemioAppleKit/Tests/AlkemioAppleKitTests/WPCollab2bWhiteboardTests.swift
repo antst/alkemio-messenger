@@ -828,4 +828,13 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
         XCTAssertEqual(centerInView.x, 400, accuracy: 2.0)
         XCTAssertEqual(centerInView.y, 300, accuracy: 2.0)
     }
+
+    func testTextLineDrawXAnchorsLeftCenterAndRight() {
+        // Left: anchor at x = 0
+        XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 0, lineWidth: 80, align: .left), 0, accuracy: 0.001)
+        // Center: anchor at w/2 = 100, lineWidth = 80 -> drawX = 60 (centered in 0..200, NOT shifted right!)
+        XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 100, lineWidth: 80, align: .center), 60, accuracy: 0.001)
+        // Right: anchor at w = 200, lineWidth = 80 -> drawX = 120 (flush right inside 0..200)
+        XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 200, lineWidth: 80, align: .right), 120, accuracy: 0.001)
+    }
 }

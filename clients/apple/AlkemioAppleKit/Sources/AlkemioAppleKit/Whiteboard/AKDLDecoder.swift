@@ -736,6 +736,23 @@ public enum AKDLRenderer {
         }
     }
 
+    /// Resolves horizontal draw origin from Rust `Op::TextLine.x` anchor point
+    /// (`0.0` for `.left`, `w / 2.0` for `.center`, `w` for `.right`).
+    public static func textLineDrawX(
+        anchorX: Double,
+        lineWidth: Double,
+        align: AKDLTextAlign
+    ) -> Double {
+        switch align {
+        case .left:
+            return anchorX
+        case .center:
+            return anchorX - lineWidth * 0.5
+        case .right:
+            return anchorX - lineWidth
+        }
+    }
+
     private static func drawTextLine(
         text: String,
         fontId: UInt16,
@@ -758,15 +775,7 @@ public enum AKDLRenderer {
         }
         let line = CTLineCreateWithAttributedString(attrStr)
         let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
-        let drawX: Double
-        switch align {
-        case .left:
-            drawX = x
-        case .center:
-            drawX = x + max(0, (width - lineWidth) * 0.5)
-        case .right:
-            drawX = x + max(0, width - lineWidth)
-        }
+        let drawX = textLineDrawX(anchorX: x, lineWidth: lineWidth, align: align)
 
         ctx.saveGState()
         defer { ctx.restoreGState() }
