@@ -451,6 +451,10 @@ public struct WhiteboardCanvasView: View {
         viewSize: CGSize,
         isDark: Bool
     ) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.clip(to: CGRect(origin: .zero, size: viewSize))
+
         let canvasIsDark = AKDLRenderer.isDarkBackground(fromHex: session.backgroundColor, fallbackIsDark: isDark)
 
         // Fill background
@@ -544,6 +548,9 @@ private final class MacWhiteboardNSView: NSView {
         self.session = session
         self.isDark = isDark
         super.init(frame: .zero)
+        // Clip Core Graphics drawing strictly to the canvas bounds so shapes never bleed over header chrome.
+        wantsLayer = true
+        layer?.masksToBounds = true
         // Redraw cleanly during live window resize so Core Graphics content never stretches.
         layerContentsRedrawPolicy = .duringViewResize
         appResignObserver = NotificationCenter.default.addObserver(
@@ -837,6 +844,7 @@ private final class IOSWhiteboardUIView: UIView {
         self.isDark = isDark
         super.init(frame: .zero)
         isOpaque = true
+        clipsToBounds = true
         isMultipleTouchEnabled = true
         // Redraw cleanly on rotation / Split View resize instead of UIKit's default `.scaleToFill` bitmap stretch.
         contentMode = .redraw
