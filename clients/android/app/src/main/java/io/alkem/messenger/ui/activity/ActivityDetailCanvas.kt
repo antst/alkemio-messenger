@@ -80,11 +80,18 @@ fun ActivityDetailCanvas(
     onOpenInBrowser: (url: String, notificationId: String) -> Unit,
     onToggleRead: (String) -> Unit,
     onMarkAllRead: () -> Unit,
+    onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit = { _, _, _ -> },
+    onOpenCommentContext: (roomId: String, messageId: String, title: String, notificationId: String) -> Unit = { _, _, _, _ -> },
+    onOpenSpaceTarget: (spaceId: String, postId: String?, notificationId: String) -> Unit = { _, _, _ -> },
+    onQueueNext: () -> Unit = {},
+    onQueueDone: () -> Unit = {},
+    onExitQueue: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val selected = uiState.selectedNotification
+    val queueItems = uiState.activityBriefing.needsYouQueue
 
     Column(
         modifier = modifier
@@ -127,6 +134,56 @@ fun ActivityDetailCanvas(
             HorizontalDivider(color = colors.separator)
         }
 
+        if (uiState.activityQueueActive && queueItems.isNotEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceSidebar)
+                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = "${ClarityStrings.activityNeedsYou} · ${(uiState.activityQueueIndex + 1).coerceAtMost(queueItems.size)}/${queueItems.size}",
+                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.accent,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = ClarityStrings.activityQueueDone,
+                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textOnAccent,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.accent)
+                        .clickable(onClick = onQueueDone)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+                Text(
+                    text = ClarityStrings.activityQueueNext,
+                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textPrimary,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.surfaceRaised)
+                        .border(1.dp, colors.separator, CircleShape)
+                        .clickable(onClick = onQueueNext)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onExitQueue)
+                        .semantics { contentDescription = ClarityStrings.inspectorClose },
+                ) {
+                    ClarityIconView(icon = ClarityIcon.ActionClose, size = 14.dp, tint = colors.textSecondary)
+                }
+            }
+            HorizontalDivider(color = colors.separator)
+        }
+
         if (selected == null) {
             ActivityEmptyDetailState(
                 hasAnyNotifications = uiState.alkemioNotifications.isNotEmpty(),
@@ -150,6 +207,24 @@ fun ActivityDetailCanvas(
                     item = selected,
                     chatRoomId = chatRoomId,
                     avatarPath = selected.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
+                    hasRespondedInvitation = selected.targetRequestId != null && selected.targetRequestId in uiState.respondedRequestIds,
+                    isRespondingInvitation = selected.targetRequestId != null && selected.targetRequestId in uiState.respondingRequestIds,
+                    onAcceptInvitation = {
+                        selected.targetRequestId?.let { reqId ->
+                            onRespondInvitation(reqId, "accept", selected.id)
+                        }
+                    },
+                    onDeclineInvitation = {
+                        selected.targetRequestId?.let { reqId ->
+                            onRespondInvitation(reqId, "decline", selected.id)
+                        }
+                    },
+                    onOpenCommentContext = { roomId, msgId ->
+                        onOpenCommentContext(roomId, msgId, selected.title, selected.id)
+                    },
+                    onOpenSpaceTarget = { spaceId, postId ->
+                        onOpenSpaceTarget(spaceId, postId, selected.id)
+                    },
                     onOpenDocument = { target -> onOpenDocument(target, selected.id) },
                     onOpenChat = { roomId -> onOpenChat(roomId, selected.id) },
                     onOpenInBrowser = { url -> onOpenInBrowser(url, selected.id) },
@@ -257,6 +332,12 @@ private fun ActivityDetailCard(
     item: FfiAlkemioNotificationItem,
     chatRoomId: String?,
     avatarPath: String?,
+    hasRespondedInvitation: Boolean = false,
+    isRespondingInvitation: Boolean = false,
+    onAcceptInvitation: () -> Unit = {},
+    onDeclineInvitation: () -> Unit = {},
+    onOpenCommentContext: (roomId: String, messageId: String) -> Unit = { _, _ -> },
+    onOpenSpaceTarget: (spaceId: String, postId: String?) -> Unit = { _, _ -> },
     onOpenDocument: (FfiNotificationDocumentTarget) -> Unit,
     onOpenChat: (String) -> Unit,
     onOpenInBrowser: (String) -> Unit,
@@ -384,9 +465,18 @@ private fun ActivityDetailCard(
             }
         }
 
-        // Contextual hint for browser-routed Space targets (until WP-M7)
+        val commentRoomId = item.targetRoomId?.takeIf { it.isNotBlank() }
+        val commentMsgId = item.targetMessageId?.takeIf { it.isNotBlank() }
+        val targetSpaceId = item.targetSpaceId?.takeIf { it.isNotBlank() }
+        val targetRequestId = item.targetRequestId?.takeIf { it.isNotBlank() }
+
+        // Contextual hint ONLY when no native Space/Comment/Document/Chat target is available
         val hintText = when {
-            docTarget == null && chatRoomId == null && externalUrl != null -> ClarityStrings.feedSpaceBrowserHint
+            docTarget == null &&
+                chatRoomId == null &&
+                commentRoomId == null &&
+                targetSpaceId == null &&
+                externalUrl != null -> ClarityStrings.feedSpaceBrowserHint
             else -> null
         }
         if (hintText != null) {
@@ -419,6 +509,57 @@ private fun ActivityDetailCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
+            if (targetRequestId != null && !hasRespondedInvitation) {
+                Button(
+                    onClick = onAcceptInvitation,
+                    enabled = !isRespondingInvitation,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.textOnAccent,
+                    ),
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.ActionCheck, size = 15.dp, tint = colors.textOnAccent)
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = ClarityStrings.activityAcceptInvite, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                }
+                OutlinedButton(
+                    onClick = onDeclineInvitation,
+                    enabled = !isRespondingInvitation,
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.ActionClose, size = 15.dp, tint = colors.textPrimary)
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = ClarityStrings.activityDeclineInvite, style = type.bodySmall, color = colors.textPrimary)
+                }
+            }
+
+            if (commentRoomId != null && commentMsgId != null) {
+                Button(
+                    onClick = { onOpenCommentContext(commentRoomId, commentMsgId) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.textOnAccent,
+                    ),
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.SpacesDiscussion, size = 16.dp, tint = colors.textOnAccent)
+                    Spacer(Modifier.width(8.dp))
+                    Text(text = ClarityStrings.spacesComments, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                }
+            }
+
+            if (targetSpaceId != null && docTarget == null) {
+                OutlinedButton(
+                    onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.accent)
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = ClarityStrings.spacesTitle, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+            }
+
             when {
                 docTarget != null && docTarget.kind == DocumentKind.MEMO -> {
                     Button(

@@ -162,6 +162,16 @@ enum class ClarityIcon(@DrawableRes val drawableRes: Int) {
     BoardArrowStraight(R.drawable.ic_clarity_minus),
     BoardArrowCurved(R.drawable.ic_clarity_spline),
     BoardArrowElbow(R.drawable.ic_clarity_corner_down_right),
+
+    DocOfficeText(R.drawable.ic_clarity_file_text),
+    DocOfficeSheet(R.drawable.ic_clarity_table),
+    DocOfficeSlides(R.drawable.ic_clarity_presentation),
+    DocOfficeDrawing(R.drawable.ic_clarity_frame),
+    SpacesOutline(R.drawable.ic_clarity_list),
+    SpacesQuote(R.drawable.ic_clarity_text_quote),
+    SpacesDiscussion(R.drawable.ic_clarity_message_square_text),
+    SpacesPoll(R.drawable.ic_clarity_sliders_horizontal),
+    SpacesStage(R.drawable.ic_clarity_gallery_vertical),
 }
 
 @Composable
