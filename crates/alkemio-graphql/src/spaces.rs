@@ -3,14 +3,13 @@
 use std::collections::{HashMap, HashSet};
 
 use alkemio_domain::{
-    DocumentId, DomainError, DomainResult, EventContentView, GalleryImageView, JoiningSpacePreview,
-    LinkContentView, PollContentView, PollOptionItem, PollStatus, PostCan, PostContentKind,
-    PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, RoomId, RoomKind, SpaceActivityItem,
-    SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
-    SpaceDocumentSummary, SpaceDocumentType, SpaceKind, SpaceMemberItem, SpaceMemberPage,
-    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
-    WopiDocumentSession, compute_avatar_color_index, compute_avatar_monogram,
-    resolve_same_origin_url,
+    DocumentId, DocumentKind, DomainError, DomainResult, EventContentView, GalleryImageView,
+    JoiningSpacePreview, LinkContentView, PollContentView, PollOptionItem, PollStatus, PostCan,
+    PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, RoomId, RoomKind,
+    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
+    SpaceDocumentSummary, SpaceKind, SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus,
+    SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary, WopiDocumentSession,
+    compute_avatar_color_index, compute_avatar_monogram, resolve_same_origin_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -746,7 +745,7 @@ impl WirePost {
                         .unwrap_or_else(|| title.clone());
                     document = Some(SpaceDocumentSummary {
                         id: DocumentId(doc.id),
-                        doc_type: SpaceDocumentType::from_wire(&doc.doc_type),
+                        doc_type: DocumentKind::from_wire(&doc.doc_type),
                         engine: doc.engine,
                         title: doc_title,
                         url: doc
@@ -1515,7 +1514,7 @@ impl AlkemioGraphqlClient {
                     Some(sub) => (
                         Some(sub.id),
                         Some(sub.entity_type),
-                        sub.doc_type.as_deref().map(SpaceDocumentType::from_wire),
+                        sub.doc_type.as_deref().map(DocumentKind::from_wire),
                         sub.about
                             .or(sub.document_about)
                             .and_then(|a| a.display_name)
@@ -1710,7 +1709,7 @@ impl AlkemioGraphqlClient {
         if !doc.can.read {
             return Err(DomainError::Forbidden("document access denied".into()));
         }
-        let doc_type = SpaceDocumentType::from_wire(&doc.doc_type);
+        let doc_type = DocumentKind::from_wire(&doc.doc_type);
         if !doc_type.is_office_wopi() {
             return Err(DomainError::InvalidConfig(format!(
                 "document {} ({}) is not a Collabora WOPI Office document",
@@ -1961,7 +1960,7 @@ mod tests {
         assert!(spaces[0].last_participated_at_ms.is_some());
 
         let wopi = client.open_wopi_document(DocumentId(doc_id)).await.unwrap();
-        assert_eq!(wopi.doc_type, SpaceDocumentType::OfficeSheet);
+        assert_eq!(wopi.doc_type, DocumentKind::OfficeSheet);
         assert_eq!(wopi.title, "Budget 2027.xlsx");
         assert!(wopi.can_edit);
         assert!(wopi.editor_url.starts_with("https://collabora.alkem.io/"));
@@ -2112,7 +2111,7 @@ mod tests {
         assert_eq!(act.items[0].subject_title.as_deref(), Some("Budget.xlsx"));
         assert_eq!(
             act.items[0].subject_doc_type,
-            Some(SpaceDocumentType::OfficeSheet)
+            Some(DocumentKind::OfficeSheet)
         );
     }
 

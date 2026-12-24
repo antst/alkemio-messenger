@@ -543,6 +543,18 @@
     "spaces.poll_submit": "Submit",
     "spaces.poll_closed": "Poll closed",
     "spaces.poll_votes_count": "{count} votes",
+    "spaces.poll_votes_one": "1 vote",
+    "spaces.poll_votes_many": "{count} votes",
+    "spaces.poll_choose_one": "Choose 1",
+    "spaces.poll_choose_exact": "Choose {count}",
+    "spaces.poll_choose_range": "Choose {min}–{max}",
+    "spaces.poll_choose_at_least": "Choose at least {min}",
+    "spaces.responses_one": "1 response",
+    "spaces.responses_many": "{count} responses",
+    "spaces.members_one": "1 member",
+    "spaces.members_many": "{count} members",
+    "spaces.open_in_space": "Open in Space",
+    "spaces.back_to_post": "Back to post",
     "spaces.poll_voted": "Vote recorded",
     "spaces.empty_list": "Nothing here yet",
     "spaces.empty_needs_you": "Nothing needs your attention in this Space",
@@ -567,6 +579,13 @@
     "office.type_text": "Document",
     "office.type_sheet": "Spreadsheet",
     "office.type_slides": "Presentation",
-    "office.type_drawing": "Drawing"
+    "office.type_drawing": "Drawing",
+    "pdf.open_document": "Open PDF",
+    "pdf.kind_label": "PDF",
+    "pdf.loading": "Opening PDF…",
+    "pdf.load_failed": "Couldn't open this PDF.",
+    "pdf.page_of": "Page {current} of {total}",
+    "pdf.download": "Save PDF…",
+    "pdf.share": "Share PDF"
   }
 }

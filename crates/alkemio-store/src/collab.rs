@@ -37,12 +37,6 @@ pub struct PendingCollabDocument {
     /// Legacy journals predate the type column and need a metadata lookup.
     pub kind: Option<DocumentKind>,
 }
-fn kind_name(kind: DocumentKind) -> &'static str {
-    match kind {
-        DocumentKind::Memo => "memo",
-        DocumentKind::Whiteboard => "whiteboard",
-    }
-}
 fn metadata_error(error: impl std::fmt::Display) -> DomainError {
     DomainError::Storage(format!("invalid collaboration metadata: {error}"))
 }
@@ -126,10 +120,11 @@ impl LocalStore {
             let (id, kind) = row.map_err(sql_err)?;
             let id = DocumentId(uuid::Uuid::parse_str(&id).map_err(metadata_error)?);
             let kind = match kind.as_deref() {
-                Some("memo") => Some(DocumentKind::Memo),
-                Some("whiteboard") => Some(DocumentKind::Whiteboard),
                 None => None,
-                Some(other) => return Err(metadata_error(other)),
+                Some(raw) => match DocumentKind::from_wire_str(raw) {
+                    Some(k) if k.is_yjs_collab() => Some(k),
+                    _ => return Err(metadata_error(raw)),
+                },
             };
             Ok(PendingCollabDocument { id, kind })
         })
@@ -259,7 +254,7 @@ fn store_kind(conn: &Connection, id: DocumentId, kind: DocumentKind) -> DomainRe
     conn.execute(
         "INSERT INTO collab_documents(document_id,kind) VALUES (?1,?2)
          ON CONFLICT(document_id) DO UPDATE SET kind=excluded.kind WHERE collab_documents.kind IS NULL",
-        params![id.0.to_string(),kind_name(kind)],
+        params![id.0.to_string(), kind.as_wire_str()],
     ).map_err(sql_err)?;
     let recorded = conn
         .query_row(
@@ -268,7 +263,7 @@ fn store_kind(conn: &Connection, id: DocumentId, kind: DocumentKind) -> DomainRe
             |row| row.get::<_, String>(0),
         )
         .map_err(sql_err)?;
-    if recorded != kind_name(kind) {
+    if recorded != kind.as_wire_str() {
         return Err(DomainError::Storage(
             "collaboration journal has a different document type".into(),
         ));

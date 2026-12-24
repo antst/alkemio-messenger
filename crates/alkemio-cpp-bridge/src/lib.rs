@@ -12,21 +12,27 @@ use collab::{CppDocumentEvents, CppMemoSession};
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
-    AccountPrivacySettings, ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem,
-    AlkemioNotificationsPage, AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary,
-    CallConnectionState, CallLayoutMode, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId,
-    ChatFolderKind, ChatFolderSummary, ContinueWorkingItem, DocumentId, DomainError, DomainResult,
-    Draft, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId, MessageReader,
-    NotificationDecision, NotificationPolicyInput, NotificationScope, NotificationSound, PostOrder,
+    AccountPrivacySettings, ActivityBriefingSection, ActorId, ActorKind, ActorLink, ActorProfile,
+    AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
+    AppearancePreference, BadgeSummary, CallConnectionState, CallLayoutMode, CallSurfaceMode,
+    ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary, ContinueWorkingItem,
+    DocumentId, DomainError, DomainResult, Draft, InvitationAction, MediaKind, MediaVariant,
+    MessageBody, MessageContent, MessageId, MessageReader, NotificationDecision,
+    NotificationPolicyInput, NotificationScope, NotificationSound, PollChoiceHintKind, PostOrder,
     PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind,
     ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
     ScreenShareOptimization, SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem,
-    SharedContentKind, SpaceDocumentType, SpaceLensState, SyncStatus, TimelineItem,
-    UpdateActorProfileInput, UserContactPolicy, UserDirectoryEntry, WopiDocumentSession,
-    can_start_call_in_room as domain_can_start_call_in_room, classify_push_url,
-    compute_call_grid_columns as domain_compute_call_grid_columns, compute_effective_badge_count,
-    compute_timeline_presentation, emoji_categories as domain_emoji_categories,
-    emojis_in_category as domain_emojis_in_category, evaluate_message_notification,
+    SharedContentKind, SpaceLensState, SyncStatus, TimelineItem, UpdateActorProfileInput,
+    UserContactPolicy, UserDirectoryEntry, WopiDocumentSession, WopiNavigationDecision,
+    can_start_call_in_room as domain_can_start_call_in_room,
+    classify_activity_briefing_section as domain_classify_activity_briefing_section,
+    classify_push_url, compute_call_grid_columns as domain_compute_call_grid_columns,
+    compute_effective_badge_count, compute_timeline_presentation,
+    compute_wopi_refresh_delay_ms as domain_compute_wopi_refresh_delay_ms,
+    compute_wopi_retry_delay_ms as domain_compute_wopi_retry_delay_ms,
+    emoji_categories as domain_emoji_categories, emojis_in_category as domain_emojis_in_category,
+    evaluate_message_notification, evaluate_poll_selection as domain_evaluate_poll_selection,
+    evaluate_wopi_navigation as domain_evaluate_wopi_navigation,
     format_call_elapsed_duration as domain_format_call_elapsed_duration,
     format_file_size_label as domain_format_file_size_label,
     infer_mime_type_from_filename as domain_infer_mime_type,
@@ -35,7 +41,8 @@ use alkemio_domain::{
     normalize_call_participant_name as domain_normalize_call_participant_name,
     rank_mention_candidates as domain_rank_mention_candidates,
     reconcile_call_layout_for_screen_share as domain_reconcile_call_layout_for_screen_share,
-    resolve_call_surface as domain_resolve_call_surface, search_emojis as domain_search_emojis,
+    resolve_call_surface as domain_resolve_call_surface,
+    safe_wopi_browser_url as domain_safe_wopi_browser_url, search_emojis as domain_search_emojis,
     strip_leading_reply_quote_plain,
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
     trailing_mention_query as domain_trailing_mention_query,
@@ -441,6 +448,37 @@ pub mod ffi {
         pub banner_body: String,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppActivityBriefingSection {
+        NeedsYou,
+        Moved,
+        StillOpen,
+        Earlier,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppPollChoiceHintKind {
+        ExactOne,
+        ExactCount,
+        Range,
+        AtLeast,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CppPollSelectionEvaluation {
+        pub can_submit: bool,
+        pub effective_min: u32,
+        pub effective_max: u32,
+        pub hint_kind: CppPollChoiceHintKind,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppWopiNavigationDecision {
+        AllowInFrame,
+        OpenExternalBrowser,
+        Block,
+    }
+
     #[derive(Debug, Clone)]
     pub struct CppAlkemioNotificationItem {
         pub id: String,
@@ -461,11 +499,18 @@ pub mod ffi {
         pub document_kind: CppDocumentKind,
         pub document_title: String,
         pub document_url: String,
+        pub document_discussion_room_id: String,
         pub target_room_id: String,
         pub target_message_id: String,
         pub target_space_id: String,
         pub target_post_id: String,
         pub target_request_id: String,
+        pub has_invitation_action: bool,
+        pub invitation_request_id: String,
+        pub invitation_space_id: String,
+        pub invitation_accept_event: String,
+        pub invitation_reject_event: String,
+        pub briefing_section: CppActivityBriefingSection,
     }
 
     #[derive(Debug, Clone)]
@@ -1021,6 +1066,12 @@ pub mod ffi {
     pub enum CppDocumentKind {
         Memo,
         Whiteboard,
+        OfficeText,
+        OfficeSheet,
+        OfficeSlides,
+        OfficeDrawing,
+        Pdf,
+        Other,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2303,6 +2354,13 @@ pub mod ffi {
             kind: CppRoomKind,
         ) -> CppU64Result;
         fn release_room_interest(self: &CppAlkemioClient, lease_id: u64) -> CppUnitResult;
+        fn set_room_interest_slot(
+            self: &CppAlkemioClient,
+            slot: &str,
+            room_id: &str,
+            kind: CppRoomKind,
+        ) -> CppUnitResult;
+        fn clear_all_room_interest_slots(self: &CppAlkemioClient) -> CppUnitResult;
         fn fetch_room_message_context(
             self: &CppAlkemioClient,
             room_id: &str,
@@ -2364,6 +2422,12 @@ pub mod ffi {
             self: &CppAlkemioClient,
             document_id: &str,
         ) -> CppWopiDocumentSessionResult;
+        fn resolve_alkemio_link_json(self: &CppAlkemioClient, url: &str) -> CppStringResult;
+        fn resolve_document_target_json(
+            self: &CppAlkemioClient,
+            document_id: &str,
+        ) -> CppStringResult;
+        fn fetch_document_pdf_json(self: &CppAlkemioClient, document_id: &str) -> CppStringResult;
 
         // WP-M6: MatrixRTC call signaling
         fn join_call(self: &CppAlkemioClient, room_id: &str, call_id: &str)
@@ -2477,6 +2541,28 @@ pub mod ffi {
         fn infer_mime_type_from_filename(filename: &str) -> String;
         fn media_kind_for_mime(mime: &str) -> String;
         fn format_file_size_label(bytes: u64) -> String;
+
+        fn classify_activity_briefing_section(
+            item: &CppAlkemioNotificationItem,
+            answered_request_ids: &[String],
+            voted_poll_post_ids: &[String],
+            completed_queue_item_ids: &[String],
+        ) -> CppActivityBriefingSection;
+        fn evaluate_poll_selection(
+            min_choices: u32,
+            max_choices: u32,
+            allows_multiple: bool,
+            selected_count: u32,
+        ) -> CppPollSelectionEvaluation;
+        fn evaluate_wopi_navigation(
+            editor_url: &str,
+            target_url: &str,
+            is_main_frame: bool,
+            is_user_initiated: bool,
+        ) -> CppWopiNavigationDecision;
+        fn compute_wopi_refresh_delay_ms(expires_at_ms: i64, now_ms: i64) -> i64;
+        fn compute_wopi_retry_delay_ms(expires_at_ms: i64, now_ms: i64) -> i64;
+        fn safe_wopi_browser_url(canonical_web_url: &str, editor_url: &str) -> String;
     }
 }
 
@@ -2837,20 +2923,6 @@ fn try_parse_post_order(raw: &str) -> DomainResult<PostOrder> {
     }
 }
 
-fn space_doc_type_wire(doc_type: SpaceDocumentType) -> String {
-    match doc_type {
-        SpaceDocumentType::Memo => "memo",
-        SpaceDocumentType::Whiteboard => "whiteboard",
-        SpaceDocumentType::OfficeText => "office_text",
-        SpaceDocumentType::OfficeSheet => "office_sheet",
-        SpaceDocumentType::OfficeSlides => "office_slides",
-        SpaceDocumentType::OfficeDrawing => "office_drawing",
-        SpaceDocumentType::Pdf => "pdf",
-        SpaceDocumentType::Other => "other",
-    }
-    .to_string()
-}
-
 fn empty_wopi_session() -> ffi::CppWopiDocumentSession {
     ffi::CppWopiDocumentSession {
         document_id: String::new(),
@@ -2868,7 +2940,7 @@ fn empty_wopi_session() -> ffi::CppWopiDocumentSession {
 fn map_wopi_session(s: WopiDocumentSession) -> ffi::CppWopiDocumentSession {
     ffi::CppWopiDocumentSession {
         document_id: s.document_id.0.to_string(),
-        doc_type: space_doc_type_wire(s.doc_type),
+        doc_type: s.doc_type.as_wire_str().to_string(),
         title: s.title,
         editor_url: s.editor_url,
         token: s.token,
@@ -3420,24 +3492,66 @@ fn map_notification_decision(d: NotificationDecision) -> ffi::CppNotificationDec
     }
 }
 
+fn map_briefing_section(s: ActivityBriefingSection) -> ffi::CppActivityBriefingSection {
+    match s {
+        ActivityBriefingSection::NeedsYou => ffi::CppActivityBriefingSection::NeedsYou,
+        ActivityBriefingSection::Moved => ffi::CppActivityBriefingSection::Moved,
+        ActivityBriefingSection::StillOpen => ffi::CppActivityBriefingSection::StillOpen,
+        ActivityBriefingSection::Earlier => ffi::CppActivityBriefingSection::Earlier,
+    }
+}
+
 fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioNotificationItem {
-    let (has_document_target, document_id, document_kind, document_title, document_url) =
-        match n.document_target {
-            Some(target) => (
-                true,
-                target.id.0.to_string(),
-                target.kind.into(),
-                target.title,
-                target.url.unwrap_or_default(),
-            ),
-            None => (
-                false,
-                String::new(),
-                ffi::CppDocumentKind::Memo,
-                String::new(),
-                String::new(),
-            ),
-        };
+    let (
+        has_document_target,
+        document_id,
+        document_kind,
+        document_title,
+        document_url,
+        document_discussion_room_id,
+    ) = match n.document_target {
+        Some(target) => (
+            true,
+            target.id.0.to_string(),
+            target.kind.into(),
+            target.title,
+            target.url.unwrap_or_default(),
+            target
+                .discussion_room_id
+                .map(|r| r.0.to_string())
+                .unwrap_or_default(),
+        ),
+        None => (
+            false,
+            String::new(),
+            ffi::CppDocumentKind::Memo,
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    let (
+        has_invitation_action,
+        invitation_request_id,
+        invitation_space_id,
+        invitation_accept_event,
+        invitation_reject_event,
+    ) = match n.invitation_action {
+        Some(act) => (
+            true,
+            act.request_id.to_string(),
+            act.space_id.map(|id| id.to_string()).unwrap_or_default(),
+            act.accept_event,
+            act.reject_event,
+        ),
+        None => (
+            false,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    };
     ffi::CppAlkemioNotificationItem {
         id: n.id.to_string(),
         category: n.category,
@@ -3456,6 +3570,7 @@ fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioN
         document_kind,
         document_title,
         document_url,
+        document_discussion_room_id,
         target_room_id: n
             .referenced_room_ids
             .first()
@@ -3477,6 +3592,12 @@ fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioN
             .target_request_id
             .map(|id| id.to_string())
             .unwrap_or_default(),
+        has_invitation_action,
+        invitation_request_id,
+        invitation_space_id,
+        invitation_accept_event,
+        invitation_reject_event,
+        briefing_section: map_briefing_section(n.briefing_section),
     }
 }
 
@@ -3991,6 +4112,118 @@ pub fn media_kind_for_mime(mime: &str) -> String {
 
 pub fn format_file_size_label(bytes: u64) -> String {
     domain_format_file_size_label(bytes)
+}
+
+pub fn classify_activity_briefing_section(
+    item: &ffi::CppAlkemioNotificationItem,
+    answered_request_ids: &[String],
+    voted_poll_post_ids: &[String],
+    completed_queue_item_ids: &[String],
+) -> ffi::CppActivityBriefingSection {
+    let parse_set = |ids: &[String]| -> std::collections::HashSet<Uuid> {
+        ids.iter()
+            .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+            .collect()
+    };
+    let answered = parse_set(answered_request_ids);
+    let voted = parse_set(voted_poll_post_ids);
+    let completed = parse_set(completed_queue_item_ids);
+    let invitation_action = if item.has_invitation_action {
+        Uuid::parse_str(item.invitation_request_id.trim())
+            .ok()
+            .map(|request_id| InvitationAction {
+                request_id,
+                space_id: Uuid::parse_str(item.invitation_space_id.trim()).ok(),
+                accept_event: item.invitation_accept_event.clone(),
+                reject_event: item.invitation_reject_event.clone(),
+            })
+    } else {
+        None
+    };
+    let domain_item = AlkemioNotificationItem {
+        id: Uuid::parse_str(item.id.trim()).unwrap_or_else(|_| Uuid::nil()),
+        category: item.category.clone(),
+        kind: item.kind.clone(),
+        title: item.title.clone(),
+        body: item.body.clone(),
+        actor_name: (!item.actor_name.is_empty()).then(|| item.actor_name.clone()),
+        actor_avatar_mxc: (!item.actor_avatar_mxc.is_empty())
+            .then(|| item.actor_avatar_mxc.clone()),
+        actor_avatar_monogram: item.actor_avatar_monogram.clone(),
+        actor_avatar_color_index: item.actor_avatar_color_index,
+        is_read: item.is_read,
+        created_at_ms: item.created_at_ms,
+        browser_url: (!item.browser_url.is_empty()).then(|| item.browser_url.clone()),
+        document_target: None,
+        referenced_room_ids: Vec::new(),
+        target_message_id: None,
+        target_space_id: Uuid::parse_str(item.target_space_id.trim()).ok(),
+        target_post_id: Uuid::parse_str(item.target_post_id.trim()).ok(),
+        target_request_id: Uuid::parse_str(item.target_request_id.trim()).ok(),
+        invitation_action,
+        briefing_section: ActivityBriefingSection::Earlier,
+    };
+    map_briefing_section(domain_classify_activity_briefing_section(
+        &domain_item,
+        &answered,
+        &voted,
+        &completed,
+    ))
+}
+
+pub fn evaluate_poll_selection(
+    min_choices: u32,
+    max_choices: u32,
+    allows_multiple: bool,
+    selected_count: u32,
+) -> ffi::CppPollSelectionEvaluation {
+    let e =
+        domain_evaluate_poll_selection(min_choices, max_choices, allows_multiple, selected_count);
+    let hint_kind = match e.hint_kind {
+        PollChoiceHintKind::ExactOne => ffi::CppPollChoiceHintKind::ExactOne,
+        PollChoiceHintKind::ExactCount => ffi::CppPollChoiceHintKind::ExactCount,
+        PollChoiceHintKind::Range => ffi::CppPollChoiceHintKind::Range,
+        PollChoiceHintKind::AtLeast => ffi::CppPollChoiceHintKind::AtLeast,
+    };
+    ffi::CppPollSelectionEvaluation {
+        can_submit: e.can_submit,
+        effective_min: e.effective_min,
+        effective_max: e.effective_max,
+        hint_kind,
+    }
+}
+
+pub fn evaluate_wopi_navigation(
+    editor_url: &str,
+    target_url: &str,
+    is_main_frame: bool,
+    is_user_initiated: bool,
+) -> ffi::CppWopiNavigationDecision {
+    match domain_evaluate_wopi_navigation(editor_url, target_url, is_main_frame, is_user_initiated)
+    {
+        WopiNavigationDecision::AllowInFrame => ffi::CppWopiNavigationDecision::AllowInFrame,
+        WopiNavigationDecision::OpenExternalBrowser => {
+            ffi::CppWopiNavigationDecision::OpenExternalBrowser
+        }
+        WopiNavigationDecision::Block => ffi::CppWopiNavigationDecision::Block,
+    }
+}
+
+pub fn compute_wopi_refresh_delay_ms(expires_at_ms: i64, now_ms: i64) -> i64 {
+    domain_compute_wopi_refresh_delay_ms(expires_at_ms, now_ms)
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(-1)
+}
+
+pub fn compute_wopi_retry_delay_ms(expires_at_ms: i64, now_ms: i64) -> i64 {
+    domain_compute_wopi_retry_delay_ms(expires_at_ms, now_ms)
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(-1)
+}
+
+pub fn safe_wopi_browser_url(canonical_web_url: &str, editor_url: &str) -> String {
+    let opt = (!canonical_web_url.trim().is_empty()).then_some(canonical_web_url);
+    domain_safe_wopi_browser_url(opt, editor_url).unwrap_or_default()
 }
 
 fn base_cpp_core_event(kind: ffi::CppCoreEventKind) -> ffi::CppCoreEvent {
@@ -6217,6 +6450,55 @@ impl CppAlkemioClient {
         }
     }
 
+    pub fn set_room_interest_slot(
+        &self,
+        slot: &str,
+        room_id: &str,
+        kind: ffi::CppRoomKind,
+    ) -> ffi::CppUnitResult {
+        let parsed_room = if room_id.trim().is_empty() {
+            None
+        } else {
+            match parse_uuid(room_id, "room_id") {
+                Ok(u) => Some(RoomId(u)),
+                Err(err) => {
+                    return ffi::CppUnitResult {
+                        error: map_error(err),
+                    };
+                }
+            }
+        };
+        let domain_kind = match try_unmap_room_kind(kind) {
+            Ok(k) => k,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(
+            self.engine
+                .set_room_interest_slot(slot, parsed_room, domain_kind),
+        ) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn clear_all_room_interest_slots(&self) -> ffi::CppUnitResult {
+        match self
+            .rt
+            .block_on(self.engine.clear_all_room_interest_slots())
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
     pub fn fetch_room_message_context(
         &self,
         room_id: &str,
@@ -6630,6 +6912,39 @@ impl CppAlkemioClient {
                 error: map_error(err),
             },
         }
+    }
+
+    pub fn resolve_alkemio_link_json(&self, url: &str) -> ffi::CppStringResult {
+        json_string_result(self.rt.block_on(self.engine.resolve_alkemio_link(url)))
+    }
+
+    pub fn resolve_document_target_json(&self, document_id: &str) -> ffi::CppStringResult {
+        let doc_id = match parse_uuid(document_id, "document_id") {
+            Ok(u) => DocumentId(u),
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(
+            self.rt
+                .block_on(self.engine.resolve_document_target(doc_id)),
+        )
+    }
+
+    pub fn fetch_document_pdf_json(&self, document_id: &str) -> ffi::CppStringResult {
+        let doc_id = match parse_uuid(document_id, "document_id") {
+            Ok(u) => DocumentId(u),
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.fetch_document_pdf(doc_id)))
     }
 }
 

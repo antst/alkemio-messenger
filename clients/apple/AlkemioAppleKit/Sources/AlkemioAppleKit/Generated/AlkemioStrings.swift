@@ -547,6 +547,18 @@ public enum ClarityStrings {
     public static let spacesPollSubmit = "Submit"
     public static let spacesPollClosed = "Poll closed"
     public static let spacesPollVotesCount = "{count} votes"
+    public static let spacesPollVotesOne = "1 vote"
+    public static let spacesPollVotesMany = "{count} votes"
+    public static let spacesPollChooseOne = "Choose 1"
+    public static let spacesPollChooseExact = "Choose {count}"
+    public static let spacesPollChooseRange = "Choose {min}–{max}"
+    public static let spacesPollChooseAtLeast = "Choose at least {min}"
+    public static let spacesResponsesOne = "1 response"
+    public static let spacesResponsesMany = "{count} responses"
+    public static let spacesMembersOne = "1 member"
+    public static let spacesMembersMany = "{count} members"
+    public static let spacesOpenInSpace = "Open in Space"
+    public static let spacesBackToPost = "Back to post"
     public static let spacesPollVoted = "Vote recorded"
     public static let spacesEmptyList = "Nothing here yet"
     public static let spacesEmptyNeedsYou = "Nothing needs your attention in this Space"
@@ -572,6 +584,13 @@ public enum ClarityStrings {
     public static let officeTypeSheet = "Spreadsheet"
     public static let officeTypeSlides = "Presentation"
     public static let officeTypeDrawing = "Drawing"
+    public static let pdfOpenDocument = "Open PDF"
+    public static let pdfKindLabel = "PDF"
+    public static let pdfLoading = "Opening PDF…"
+    public static let pdfLoadFailed = "Couldn't open this PDF."
+    public static let pdfPageOf = "Page {current} of {total}"
+    public static let pdfDownload = "Save PDF…"
+    public static let pdfShare = "Share PDF"
 
     public static let allByKey: [String: String] = [
         "app.name": "Alkemio",
@@ -1115,6 +1134,18 @@ public enum ClarityStrings {
         "spaces.poll_submit": "Submit",
         "spaces.poll_closed": "Poll closed",
         "spaces.poll_votes_count": "{count} votes",
+        "spaces.poll_votes_one": "1 vote",
+        "spaces.poll_votes_many": "{count} votes",
+        "spaces.poll_choose_one": "Choose 1",
+        "spaces.poll_choose_exact": "Choose {count}",
+        "spaces.poll_choose_range": "Choose {min}–{max}",
+        "spaces.poll_choose_at_least": "Choose at least {min}",
+        "spaces.responses_one": "1 response",
+        "spaces.responses_many": "{count} responses",
+        "spaces.members_one": "1 member",
+        "spaces.members_many": "{count} members",
+        "spaces.open_in_space": "Open in Space",
+        "spaces.back_to_post": "Back to post",
         "spaces.poll_voted": "Vote recorded",
         "spaces.empty_list": "Nothing here yet",
         "spaces.empty_needs_you": "Nothing needs your attention in this Space",
@@ -1140,6 +1171,13 @@ public enum ClarityStrings {
         "office.type_sheet": "Spreadsheet",
         "office.type_slides": "Presentation",
         "office.type_drawing": "Drawing",
+        "pdf.open_document": "Open PDF",
+        "pdf.kind_label": "PDF",
+        "pdf.loading": "Opening PDF…",
+        "pdf.load_failed": "Couldn't open this PDF.",
+        "pdf.page_of": "Page {current} of {total}",
+        "pdf.download": "Save PDF…",
+        "pdf.share": "Share PDF",
     ]
 
     public static func format(_ template: String, _ values: [String: String]) -> String {

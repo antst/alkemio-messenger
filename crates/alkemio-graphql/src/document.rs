@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 use alkemio_domain::{
-    DocumentCan, DocumentCard, DocumentId, DocumentInfo, DocumentKind, DocumentRef, DomainError,
-    DomainResult, resolve_same_origin_url,
+    AlkemioLinkTarget, DocumentCan, DocumentCard, DocumentId, DocumentInfo, DocumentKind,
+    DocumentRef, DomainError, DomainResult, ResolvedDocumentTarget, RoomId,
+    resolve_same_origin_url,
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
+use url::Url;
+use uuid::Uuid;
 
 use crate::AlkemioGraphqlClient;
 
@@ -15,6 +18,7 @@ fragment NativeDocument on Document {
     id url docType engine updatedAt draftExpiresAt
     about { displayName }
     preview { url }
+    contentFile { id url mime size }
     can { read edit rename delete share sign }
 }
 ";
@@ -22,12 +26,28 @@ fragment NativeDocument on Document {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct About {
-    display_name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+impl About {
+    fn non_empty_name(self) -> Option<String> {
+        self.display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
 struct Preview {
     url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ContentFile {
+    url: Option<String>,
+    mime: Option<String>,
+    size: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -39,9 +59,62 @@ struct Document {
     engine: String,
     about: Option<About>,
     preview: Option<Preview>,
+    content_file: Option<ContentFile>,
     updated_at: String,
     draft_expires_at: Option<String>,
     can: DocumentCan,
+}
+
+impl Document {
+    fn into_resolved_target(
+        self,
+        endpoint: &Url,
+        context: Option<String>,
+        fallback_title: Option<String>,
+        fallback_url: Option<String>,
+        discussion_room_id: Option<RoomId>,
+    ) -> Option<ResolvedDocumentTarget> {
+        if !self.can.read {
+            return None;
+        }
+        let kind = DocumentKind::from_engine_and_type(&self.engine, &self.doc_type)?;
+        let title = self
+            .about
+            .and_then(About::non_empty_name)
+            .or_else(|| fallback_title.filter(|t| !t.trim().is_empty()))
+            .unwrap_or_else(|| kind.default_title().to_string());
+        let url = self
+            .url
+            .or(fallback_url)
+            .and_then(|u| resolve_same_origin_url(&u, endpoint.as_str()));
+        let preview_url = self
+            .preview
+            .and_then(|p| p.url)
+            .and_then(|u| resolve_same_origin_url(&u, endpoint.as_str()));
+        let (content_file_url, content_file_mime, content_file_size) = match self.content_file {
+            Some(cf) => (
+                cf.url
+                    .and_then(|u| resolve_same_origin_url(&u, endpoint.as_str())),
+                cf.mime,
+                cf.size.and_then(|s| u64::try_from(s).ok()),
+            ),
+            None => (None, None, None),
+        };
+        Some(ResolvedDocumentTarget {
+            id: self.id,
+            kind,
+            title,
+            url,
+            preview_url,
+            context,
+            discussion_room_id,
+            can_read: self.can.read,
+            can_edit: self.can.edit,
+            content_file_url,
+            content_file_mime,
+            content_file_size,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,23 +199,20 @@ impl AlkemioGraphqlClient {
                     .flatten();
                 (
                     node.and_then(Node::document),
-                    resolve.space.map(|space| space.about.display_name),
+                    resolve.space.and_then(|space| space.about.non_empty_name()),
                 )
             }
         };
         Ok(doc.and_then(|doc| {
-            let kind = match (doc.engine.as_str(), doc.doc_type.as_str()) {
-                ("yjs", "RICHTEXT") => DocumentKind::Memo,
-                ("yjs", "EXCALIDRAW") => DocumentKind::Whiteboard,
-                _ => return None,
-            };
+            let kind = DocumentKind::from_engine_and_type(&doc.engine, &doc.doc_type)
+                .filter(|k| k.is_yjs_collab())?;
             doc.can.read.then(|| DocumentInfo {
                 card: DocumentCard {
                     id: doc.id,
                     kind,
                     title: doc
                         .about
-                        .map(|about| about.display_name)
+                        .and_then(About::non_empty_name)
                         .unwrap_or_default(),
                     url: doc
                         .url
@@ -158,6 +228,174 @@ impl AlkemioGraphqlClient {
                 draft_expires_at: doc.draft_expires_at,
             })
         }))
+    }
+
+    /// Resolves any readable Alkemio document (Memo, Whiteboard, Collabora Office, or PDF) by UUID
+    /// into a unified [`ResolvedDocumentTarget`], including `contentFile` for native PDF download.
+    pub async fn resolve_document_target(
+        &self,
+        id: DocumentId,
+    ) -> DomainResult<Option<ResolvedDocumentTarget>> {
+        let query = format!(
+            "query NativeResolveDocumentTarget($id: UUID!) {{
+                node(id: $id) {{ __typename ...NativeDocument }}
+            }} {DOCUMENT_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        struct Data {
+            node: Option<Node>,
+        }
+        let data: Data = self.execute(&query, json!({"id": id})).await?;
+        let Some(doc) = data.node.and_then(Node::document) else {
+            return Ok(None);
+        };
+        Ok(doc.into_resolved_target(&self.endpoint, None, None, None, None))
+    }
+
+    /// Resolves any same-origin Alkemio path (Space, Post, standalone Document, or DocumentContent Post)
+    /// via `Query.resolve(url:)` in a single GraphQL request.
+    pub async fn resolve_alkemio_link(
+        &self,
+        path: &str,
+    ) -> DomainResult<Option<AlkemioLinkTarget>> {
+        let query = format!(
+            "query NativeResolveAlkemioLink($url: String!) {{
+                resolve(url: $url) {{
+                    remainder
+                    state
+                    space {{ id about {{ displayName }} }}
+                    node {{
+                        __typename
+                        ...NativeDocument
+                        ... on Post {{
+                            id
+                            url
+                            postAbout: about {{ displayName }}
+                            room {{ id }}
+                            content {{
+                                __typename
+                                ... on DocumentContent {{
+                                    document {{ ...NativeDocument }}
+                                }}
+                            }}
+                        }}
+                        ... on Space {{
+                            id
+                            url
+                            spaceAbout: about {{ displayName }}
+                        }}
+                    }}
+                }}
+            }} {DOCUMENT_FIELDS}"
+        );
+
+        #[derive(Deserialize)]
+        struct RoomIdOnly {
+            id: Uuid,
+        }
+        #[derive(Deserialize)]
+        struct SpaceBrief {
+            id: Uuid,
+            about: Option<About>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum LinkNode {
+            Document(Box<Document>),
+            Post {
+                id: Uuid,
+                url: Option<String>,
+                #[serde(rename = "postAbout")]
+                about: Option<About>,
+                room: Option<RoomIdOnly>,
+                content: Option<Content>,
+            },
+            Space {
+                id: Uuid,
+                url: Option<String>,
+                #[serde(rename = "spaceAbout")]
+                about: Option<About>,
+            },
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct Resolve {
+            #[serde(default)]
+            remainder: Vec<String>,
+            state: Option<String>,
+            node: Option<LinkNode>,
+            space: Option<SpaceBrief>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            resolve: Option<Resolve>,
+        }
+
+        let data: Data = self.execute(&query, json!({ "url": path })).await?;
+        let Some(resolve) = data.resolve else {
+            return Ok(None);
+        };
+        if !resolve.remainder.is_empty()
+            || resolve
+                .state
+                .as_deref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("OK"))
+        {
+            return Ok(None);
+        }
+        let space_id = resolve.space.as_ref().map(|s| s.id);
+        let space_context = resolve
+            .space
+            .and_then(|s| s.about)
+            .and_then(About::non_empty_name);
+
+        let Some(node) = resolve.node else {
+            return Ok(None);
+        };
+        match node {
+            LinkNode::Document(doc) => Ok(doc
+                .into_resolved_target(&self.endpoint, space_context, None, None, None)
+                .map(|target| AlkemioLinkTarget::Document { target })),
+            LinkNode::Post {
+                id,
+                url,
+                about,
+                room,
+                content,
+            } => {
+                let post_title = about.and_then(About::non_empty_name);
+                let post_url = url
+                    .as_deref()
+                    .and_then(|u| resolve_same_origin_url(u, self.endpoint.as_str()));
+                let discussion_room_id = room.map(|r| RoomId(r.id));
+                if let Some(Content::DocumentContent { document }) = content
+                    && let Some(target) = document.into_resolved_target(
+                        &self.endpoint,
+                        space_context,
+                        post_title.clone(),
+                        post_url.clone(),
+                        discussion_room_id,
+                    )
+                {
+                    return Ok(Some(AlkemioLinkTarget::Document { target }));
+                }
+                Ok(Some(AlkemioLinkTarget::Post {
+                    space_id,
+                    post_id: id,
+                    title: post_title,
+                    url: post_url,
+                }))
+            }
+            LinkNode::Space { id, url, about } => Ok(Some(AlkemioLinkTarget::Space {
+                space_id: id,
+                title: about.and_then(About::non_empty_name),
+                url: url
+                    .as_deref()
+                    .and_then(|u| resolve_same_origin_url(u, self.endpoint.as_str())),
+            })),
+            LinkNode::Other => Ok(None),
+        }
     }
 
     pub async fn rename_collab_document(&self, id: DocumentId, title: &str) -> DomainResult<()> {
@@ -239,6 +477,31 @@ impl AlkemioGraphqlClient {
             .endpoint
             .join(&format!("/api/private/rest/document/{}/pdf", id.0))
             .map_err(|_| DomainError::InvalidConfig("invalid PDF endpoint".into()))?;
+        self.fetch_verified_pdf_from_url(url, true).await
+    }
+
+    /// Downloads an uploaded PDF `Document.contentFile.url` over same-origin authenticated HTTP
+    /// (`Authorization: Bearer`, never `?access_token=`), validating `application/pdf` & `%PDF-`.
+    pub async fn download_document_pdf_file(
+        &self,
+        content_file_url: &str,
+    ) -> DomainResult<Vec<u8>> {
+        let Some(resolved) = resolve_same_origin_url(content_file_url, self.endpoint.as_str())
+        else {
+            return Err(DomainError::Protocol(
+                "PDF contentFile URL failed same-origin validation".into(),
+            ));
+        };
+        let url = Url::parse(&resolved)
+            .map_err(|_| DomainError::InvalidConfig("invalid PDF file URL".into()))?;
+        self.fetch_verified_pdf_from_url(url, false).await
+    }
+
+    async fn fetch_verified_pdf_from_url(
+        &self,
+        url: Url,
+        is_generated_export: bool,
+    ) -> DomainResult<Vec<u8>> {
         let token = self.tokens.access_token().await?;
         let send = |token: String| self.http.get(url.clone()).bearer_auth(token).send();
         let network =
@@ -274,7 +537,9 @@ impl AlkemioGraphqlClient {
                 }
                 Ok(bytes.to_vec())
             }
-            StatusCode::UNPROCESSABLE_ENTITY => Err(DomainError::MemoPdfTooLarge),
+            StatusCode::UNPROCESSABLE_ENTITY if is_generated_export => {
+                Err(DomainError::MemoPdfTooLarge)
+            }
             status
                 if status.is_server_error()
                     || matches!(

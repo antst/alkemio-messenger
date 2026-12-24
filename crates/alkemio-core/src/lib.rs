@@ -21,18 +21,18 @@ use alkemio_auth::{
 use alkemio_domain::{
     AccountPrivacySettings, ActorId, ActorKind, ActorProfile, AgentKind, AlkemioNotificationItem,
     AlkemioNotificationsPage, AppPreferences, AuthSession, BadgeSummary, ChatFilter, ChatFolder,
-    ChatFolderId, ChatFolderSummary, DeviceId, DocumentKind, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
-    MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MatrixIdCodec, MediaAttachment, MediaVariant,
-    MentionRangeTarget, MentionSpan, Mentions, MessageBody, MessageContent, MessageId,
-    MessageReader, NotificationDocumentTarget, ObservedActorProfile, ObservedReactionSender,
-    OutboxItem, OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
-    PushTransport, QuickSwitcherItem, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
-    RoomSummary, SearchResults, SendState, SharedContentCounts, SharedContentItem,
-    SharedContentKind, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview,
-    UserDirectoryEntry, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
-    compute_effective_badge_count, format_message_markdown,
-    format_message_markdown_with_mention_ranges, rank_quick_switcher_items,
+    ChatFolderId, ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
+    HierarchyScope, IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE,
+    MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
+    MessageBody, MessageContent, MessageId, MessageReader, NotificationDocumentTarget,
+    ObservedActorProfile, ObservedReactionSender, OutboxItem, OutboxPayload, OutboxState,
+    PresenceState, PreservedLinkSpan, PushSubscriptionInfo, PushTransport, QuickSwitcherItem,
+    ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults,
+    SendState, SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
+    TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
+    compute_avatar_color_index, compute_avatar_monogram, compute_effective_badge_count,
+    format_message_markdown, format_message_markdown_with_mention_ranges,
+    rank_quick_switcher_items,
 };
 
 mod url_preview;
@@ -1139,6 +1139,9 @@ struct ActiveRuntime {
     unresolvable_actor_kinds: Arc<StdMutex<HashSet<ActorId>>>,
     /// Active opaque `RoomInterest` leases owned by UI screens viewing Space Updates/Comments rooms.
     room_interest_leases: Arc<StdMutex<HashMap<u64, RoomId>>>,
+    /// Named `RoomInterest` lease slots (`slot_key -> (room_id, lease_id)`) so UI surfaces
+    /// (`main`, `wopi:<docId>`, `memo:<docId>`, etc.) atomically replace/release leases without leaks.
+    room_interest_slots: Arc<StdMutex<HashMap<String, (RoomId, u64)>>>,
     #[cfg(test)]
     archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
@@ -2942,6 +2945,7 @@ impl MessengerEngine {
                 in_flight_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 unresolvable_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 room_interest_leases: Arc::new(StdMutex::new(HashMap::new())),
+                room_interest_slots: Arc::new(StdMutex::new(HashMap::new())),
                 #[cfg(test)]
                 archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
@@ -4397,6 +4401,24 @@ impl MessengerEngine {
             .await
             .unwrap_or_default();
 
+        let pending_invitations: HashMap<Uuid, alkemio_domain::InvitationAction> = raw_page
+            .pending_invitations
+            .into_iter()
+            .filter_map(|inv| {
+                let (accept_event, reject_event) =
+                    alkemio_domain::resolve_invitation_verbs_from_events(&inv.available_events)?;
+                Some((
+                    inv.id,
+                    alkemio_domain::InvitationAction {
+                        request_id: inv.id,
+                        space_id: inv.space_id,
+                        accept_event,
+                        reject_event,
+                    },
+                ))
+            })
+            .collect();
+
         let mut items = Vec::with_capacity(kept.len());
         let mut unread_count = 0u32;
         for entry in kept {
@@ -4404,6 +4426,7 @@ impl MessengerEngine {
                 entry.node,
                 entry.refs,
                 &resolved,
+                &pending_invitations,
                 &self.config.homeserver_url,
             );
             if !item.is_read {
@@ -11511,17 +11534,11 @@ fn extract_notification_payload_refs(payload: &serde_json::Value) -> Notificatio
     out
 }
 
-fn default_document_kind_title(kind: DocumentKind) -> &'static str {
-    match kind {
-        DocumentKind::Memo => "Memo",
-        DocumentKind::Whiteboard => "Whiteboard",
-    }
-}
-
 fn assemble_alkemio_notification_item(
     node: alkemio_graphql::RawNotificationNode,
     refs: NotificationPayloadRefs,
     resolved: &HashMap<Uuid, alkemio_graphql::ResolvedNotificationRef>,
+    pending_invitations: &HashMap<Uuid, alkemio_domain::InvitationAction>,
     homeserver_url: &Url,
 ) -> AlkemioNotificationItem {
     let is_read = node.state != "UNREAD";
@@ -11547,7 +11564,7 @@ fn assemble_alkemio_notification_item(
                 .title
                 .clone()
                 .or_else(|| resolved_ref.display_name.clone())
-                .unwrap_or_else(|| default_document_kind_title(doc.kind).to_string());
+                .unwrap_or_else(|| doc.kind.default_title().to_string());
             let url = doc
                 .url
                 .as_deref()
@@ -11558,6 +11575,7 @@ fn assemble_alkemio_notification_item(
                 kind: doc.kind,
                 title,
                 url,
+                discussion_room_id: doc.discussion_room_id,
             })
         });
 
@@ -11588,8 +11606,16 @@ fn assemble_alkemio_notification_item(
     let target_space_id = refs.spaces.first().copied();
     let target_post_id = refs.posts.first().copied();
     let target_request_id = refs.requests.first().copied();
+    let invitation_action = target_request_id
+        .and_then(|rid| pending_invitations.get(&rid).cloned())
+        .map(|mut act| {
+            if act.space_id.is_none() {
+                act.space_id = target_space_id;
+            }
+            act
+        });
 
-    AlkemioNotificationItem {
+    let mut item = AlkemioNotificationItem {
         id: node.id,
         category: node.category,
         kind: node.kind,
@@ -11608,7 +11634,14 @@ fn assemble_alkemio_notification_item(
         target_space_id,
         target_post_id,
         target_request_id,
-    }
+        invitation_action,
+        briefing_section: alkemio_domain::ActivityBriefingSection::Earlier,
+    };
+    let empty_set = HashSet::new();
+    item.briefing_section = alkemio_domain::classify_activity_briefing_section(
+        &item, &empty_set, &empty_set, &empty_set,
+    );
+    item
 }
 
 fn resolve_notification_browser_url(raw_url: &str, homeserver_url: &Url) -> Option<String> {
@@ -11917,6 +11950,7 @@ fn apply_wire_chat_folders_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alkemio_domain::DocumentKind;
 
     #[test]
     fn notification_payload_refs_browser_url_and_rfc3339_parse_cleanly() {
@@ -12020,6 +12054,7 @@ mod tests {
                     kind: DocumentKind::Memo,
                     title: None,
                     url: None,
+                    discussion_room_id: Some(RoomId(comment_room_id)),
                 }),
             },
         );
@@ -12035,19 +12070,28 @@ mod tests {
                     kind: DocumentKind::Whiteboard,
                     title: None,
                     url: Some("/hub/climate-lab/collaboration/arch-board".into()),
+                    discussion_room_id: None,
                 }),
             },
         );
-        // WOPI / non-Yjs Post -> document: None, browser_url preserved.
+        // WOPI Office sheet Post now resolves directly as a native OfficeSheet target.
+        let wopi_doc_id = Uuid::new_v4();
         resolved.insert(
             wopi_post_id,
             ResolvedNotificationRef {
                 display_name: Some("Budget Sheet".into()),
                 url: Some("/hub/climate-lab/collaboration/budget".into()),
                 type_name: Some("Post".into()),
-                document: None,
+                document: Some(ResolvedNotificationDocument {
+                    id: DocumentId(wopi_doc_id),
+                    kind: DocumentKind::OfficeSheet,
+                    title: Some("Budget Sheet".into()),
+                    url: Some("/hub/climate-lab/collaboration/budget".into()),
+                    discussion_room_id: Some(RoomId(comment_room_id)),
+                }),
             },
         );
+        let empty_pending = HashMap::new();
 
         // 1) Comment mention on a Memo callout (unsynced Post comments room + messages + posts + spaces)
         let memo_payload = serde_json::json!({
@@ -12075,6 +12119,7 @@ mod tests {
             },
             memo_refs,
             &resolved,
+            &empty_pending,
             &base,
         );
         assert_eq!(
@@ -12084,7 +12129,12 @@ mod tests {
                 kind: DocumentKind::Memo,
                 title: "Q4 Roadmap Memo".into(),
                 url: Some("https://alkem.io/hub/climate-lab/collaboration/q4-roadmap".into()),
+                discussion_room_id: Some(RoomId(comment_room_id)),
             })
+        );
+        assert_eq!(
+            memo_item.briefing_section,
+            alkemio_domain::ActivityBriefingSection::NeedsYou
         );
         assert_eq!(
             memo_item.browser_url.as_deref(),
@@ -12118,6 +12168,7 @@ mod tests {
             },
             extract_notification_payload_refs(&board_payload),
             &resolved,
+            &empty_pending,
             &base,
         );
         assert_eq!(
@@ -12127,10 +12178,11 @@ mod tests {
                 kind: DocumentKind::Whiteboard,
                 title: "Whiteboard".into(),
                 url: Some("https://alkem.io/hub/climate-lab/collaboration/arch-board".into()),
+                discussion_room_id: None,
             })
         );
 
-        // 3) Non-Yjs / WOPI notification keeps document_target = None and preserves browser_url
+        // 3) Collabora Office sheet notification resolves natively AND preserves browser_url
         let wopi_payload = serde_json::json!({
             "refs": {
                 "actors": [actor_id.to_string()],
@@ -12152,12 +12204,88 @@ mod tests {
             },
             extract_notification_payload_refs(&wopi_payload),
             &resolved,
+            &empty_pending,
             &base,
         );
-        assert!(wopi_item.document_target.is_none());
+        assert_eq!(
+            wopi_item.document_target,
+            Some(NotificationDocumentTarget {
+                id: DocumentId(wopi_doc_id),
+                kind: DocumentKind::OfficeSheet,
+                title: "Budget Sheet".into(),
+                url: Some("https://alkem.io/hub/climate-lab/collaboration/budget".into()),
+                discussion_room_id: Some(RoomId(comment_room_id)),
+            })
+        );
         assert_eq!(
             wopi_item.browser_url.as_deref(),
             Some("https://alkem.io/hub/climate-lab/collaboration/budget")
+        );
+
+        // 4) Pending invitation from viewer.pendingInvitations attaches server-authoritative
+        // invitation_action (even when read -> StillOpen), while settled invitations get None!
+        let open_req_id = Uuid::new_v4();
+        let settled_req_id = Uuid::new_v4();
+        let mut pending = HashMap::new();
+        pending.insert(
+            open_req_id,
+            alkemio_domain::InvitationAction {
+                request_id: open_req_id,
+                space_id: Some(space_id),
+                accept_event: "ACCEPT".into(),
+                reject_event: "REJECT".into(),
+            },
+        );
+        let open_inv_payload = serde_json::json!({
+            "refs": { "requests": [open_req_id.to_string()], "spaces": [space_id.to_string()] }
+        });
+        let open_inv = assemble_alkemio_notification_item(
+            RawNotificationNode {
+                id: Uuid::new_v4(),
+                kind: "invitation_received".into(),
+                category: "SPACE_MEMBER".into(),
+                payload: open_inv_payload.clone(),
+                state: "READ".into(),
+                created_at: "2026-12-21T02:15:00Z".into(),
+                read_at: Some("2026-12-21T02:16:00Z".into()),
+                message_text: None,
+                message_media_kind: None,
+            },
+            extract_notification_payload_refs(&open_inv_payload),
+            &resolved,
+            &pending,
+            &base,
+        );
+        assert!(open_inv.invitation_action.is_some());
+        assert_eq!(
+            open_inv.briefing_section,
+            alkemio_domain::ActivityBriefingSection::StillOpen
+        );
+
+        let settled_inv_payload = serde_json::json!({
+            "refs": { "requests": [settled_req_id.to_string()], "spaces": [space_id.to_string()] }
+        });
+        let settled_inv = assemble_alkemio_notification_item(
+            RawNotificationNode {
+                id: Uuid::new_v4(),
+                kind: "invitation_received".into(),
+                category: "SPACE_MEMBER".into(),
+                payload: settled_inv_payload.clone(),
+                state: "READ".into(),
+                created_at: "2026-12-21T02:15:00Z".into(),
+                read_at: Some("2026-12-21T02:16:00Z".into()),
+                message_text: None,
+                message_media_kind: None,
+            },
+            extract_notification_payload_refs(&settled_inv_payload),
+            &resolved,
+            &pending,
+            &base,
+        );
+        assert!(settled_inv.invitation_action.is_none());
+        assert_eq!(
+            settled_inv.briefing_section,
+            alkemio_domain::ActivityBriefingSection::Earlier
         );
     }
 

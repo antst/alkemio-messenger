@@ -292,10 +292,7 @@ impl Scene {
                 let file = entry.element.raw.string("fileId")?;
                 let storage_id = entry.storage_id.as_ref()?;
                 if entry.element.kind != Kind::Image
-                    || matches!(
-                        entry.element.raw.string("status"),
-                        Some("pending" | "error")
-                    )
+                    || entry.element.raw.string("status") == Some("error")
                 {
                     return None;
                 }

@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use alkemio_domain::{
-    ContinueWorkingItem, DocumentId, EventContentView, GalleryImageView, JoiningSpacePreview,
-    LinkContentView, MessageId, PollContentView, PollOptionItem, PollStatus, PostCan,
-    PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, RoomId, RoomKind,
-    RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience,
-    SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceDocumentType, SpaceKind, SpaceLensState,
-    SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage,
-    SpaceStatus, SpaceSummary, WopiDocumentSession, WorkObjectKind,
-};
+use std::collections::HashSet;
 
-use crate::{AlkemioClient, FfiError, FfiRoomKind, FfiTimelineItem, parse_uuid};
+use alkemio_domain::{
+    AlkemioLinkTarget, AlkemioNotificationItem, CachedPdfDocument, ContinueWorkingItem, DocumentId,
+    DocumentKind, EventContentView, GalleryImageView, InvitationAction, JoiningSpacePreview,
+    LinkContentView, MessageId, PollChoiceHintKind, PollContentView, PollOptionItem,
+    PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage,
+    PostRoomRef, PostStatus, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
+    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
+    SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceMemberItem, SpaceMemberPage,
+    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
+    WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
+    classify_activity_briefing_section as domain_classify_activity_briefing_section,
+    compute_wopi_refresh_delay_ms as domain_compute_wopi_refresh_delay_ms,
+    compute_wopi_retry_delay_ms as domain_compute_wopi_retry_delay_ms,
+    evaluate_poll_selection as domain_evaluate_poll_selection,
+    evaluate_wopi_navigation as domain_evaluate_wopi_navigation,
+    safe_wopi_browser_url as domain_safe_wopi_browser_url,
+};
+use uuid::Uuid;
+
+use crate::{
+    AlkemioClient, FfiActivityBriefingSection, FfiAlkemioNotificationItem, FfiError, FfiRoomKind,
+    FfiTimelineItem, parse_uuid,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiSpaceKind {
@@ -352,37 +366,10 @@ impl From<PostContentKind> for FfiPostContentKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum FfiSpaceDocumentType {
-    Memo,
-    Whiteboard,
-    OfficeText,
-    OfficeSheet,
-    OfficeSlides,
-    OfficeDrawing,
-    Pdf,
-    Other,
-}
-
-impl From<SpaceDocumentType> for FfiSpaceDocumentType {
-    fn from(t: SpaceDocumentType) -> Self {
-        match t {
-            SpaceDocumentType::Memo => Self::Memo,
-            SpaceDocumentType::Whiteboard => Self::Whiteboard,
-            SpaceDocumentType::OfficeText => Self::OfficeText,
-            SpaceDocumentType::OfficeSheet => Self::OfficeSheet,
-            SpaceDocumentType::OfficeSlides => Self::OfficeSlides,
-            SpaceDocumentType::OfficeDrawing => Self::OfficeDrawing,
-            SpaceDocumentType::Pdf => Self::Pdf,
-            SpaceDocumentType::Other => Self::Other,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiSpaceDocumentSummary {
     pub id: String,
-    pub doc_type: FfiSpaceDocumentType,
+    pub doc_type: DocumentKind,
     pub engine: String,
     pub title: String,
     pub url: Option<String>,
@@ -396,7 +383,7 @@ impl From<SpaceDocumentSummary> for FfiSpaceDocumentSummary {
     fn from(d: SpaceDocumentSummary) -> Self {
         Self {
             id: d.id.0.to_string(),
-            doc_type: d.doc_type.into(),
+            doc_type: d.doc_type,
             engine: d.engine,
             title: d.title,
             url: d.url,
@@ -411,7 +398,7 @@ impl From<SpaceDocumentSummary> for FfiSpaceDocumentSummary {
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiWopiDocumentSession {
     pub document_id: String,
-    pub doc_type: FfiSpaceDocumentType,
+    pub doc_type: DocumentKind,
     pub title: String,
     pub editor_url: String,
     pub token: String,
@@ -441,7 +428,7 @@ impl From<WopiDocumentSession> for FfiWopiDocumentSession {
     fn from(s: WopiDocumentSession) -> Self {
         Self {
             document_id: s.document_id.0.to_string(),
-            doc_type: s.doc_type.into(),
+            doc_type: s.doc_type,
             title: s.title,
             editor_url: s.editor_url,
             token: s.token,
@@ -751,7 +738,7 @@ pub struct FfiSpaceActivityItem {
     pub space_title: Option<String>,
     pub subject_id: Option<String>,
     pub subject_type: Option<String>,
-    pub subject_doc_type: Option<FfiSpaceDocumentType>,
+    pub subject_doc_type: Option<DocumentKind>,
     pub subject_title: Option<String>,
     pub created_at_ms: i64,
 }
@@ -766,7 +753,7 @@ impl From<SpaceActivityItem> for FfiSpaceActivityItem {
             space_title: a.space_title,
             subject_id: a.subject_id.map(|id| id.to_string()),
             subject_type: a.subject_type,
-            subject_doc_type: a.subject_doc_type.map(Into::into),
+            subject_doc_type: a.subject_doc_type,
             subject_title: a.subject_title,
             created_at_ms: a.created_at_ms,
         }
@@ -833,6 +820,7 @@ pub enum FfiWorkObjectKind {
     Memo,
     Whiteboard,
     OfficeDoc,
+    Pdf,
     Space,
 }
 
@@ -844,6 +832,7 @@ impl From<WorkObjectKind> for FfiWorkObjectKind {
             WorkObjectKind::Memo => Self::Memo,
             WorkObjectKind::Whiteboard => Self::Whiteboard,
             WorkObjectKind::OfficeDoc => Self::OfficeDoc,
+            WorkObjectKind::Pdf => Self::Pdf,
             WorkObjectKind::Space => Self::Space,
         }
     }
@@ -857,9 +846,286 @@ impl From<FfiWorkObjectKind> for WorkObjectKind {
             FfiWorkObjectKind::Memo => Self::Memo,
             FfiWorkObjectKind::Whiteboard => Self::Whiteboard,
             FfiWorkObjectKind::OfficeDoc => Self::OfficeDoc,
+            FfiWorkObjectKind::Pdf => Self::Pdf,
             FfiWorkObjectKind::Space => Self::Space,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiResolvedDocumentTarget {
+    pub id: String,
+    pub kind: DocumentKind,
+    pub title: String,
+    pub url: Option<String>,
+    pub preview_url: Option<String>,
+    pub context: Option<String>,
+    pub discussion_room_id: Option<String>,
+    pub can_read: bool,
+    pub can_edit: bool,
+    pub content_file_url: Option<String>,
+    pub content_file_mime: Option<String>,
+    pub content_file_size: Option<u64>,
+}
+
+impl From<ResolvedDocumentTarget> for FfiResolvedDocumentTarget {
+    fn from(t: ResolvedDocumentTarget) -> Self {
+        Self {
+            id: t.id.0.to_string(),
+            kind: t.kind,
+            title: t.title,
+            url: t.url,
+            preview_url: t.preview_url,
+            context: t.context,
+            discussion_room_id: t.discussion_room_id.map(|r| r.0.to_string()),
+            can_read: t.can_read,
+            can_edit: t.can_edit,
+            content_file_url: t.content_file_url,
+            content_file_mime: t.content_file_mime,
+            content_file_size: t.content_file_size,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCachedPdfDocument {
+    pub document_id: String,
+    pub title: String,
+    pub local_path: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub url: Option<String>,
+    pub discussion_room_id: Option<String>,
+}
+
+impl From<CachedPdfDocument> for FfiCachedPdfDocument {
+    fn from(p: CachedPdfDocument) -> Self {
+        Self {
+            document_id: p.document_id.0.to_string(),
+            title: p.title,
+            local_path: p.local_path,
+            filename: p.filename,
+            size_bytes: p.size_bytes,
+            url: p.url,
+            discussion_room_id: p.discussion_room_id.map(|r| r.0.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAlkemioLinkTarget {
+    Chat {
+        room_id: String,
+    },
+    Document {
+        target: FfiResolvedDocumentTarget,
+    },
+    Post {
+        space_id: Option<String>,
+        post_id: String,
+        title: Option<String>,
+        url: Option<String>,
+    },
+    Space {
+        space_id: String,
+        title: Option<String>,
+        url: Option<String>,
+    },
+    ExternalUrl {
+        url: String,
+    },
+}
+
+impl From<AlkemioLinkTarget> for FfiAlkemioLinkTarget {
+    fn from(t: AlkemioLinkTarget) -> Self {
+        match t {
+            AlkemioLinkTarget::Chat { room_id } => Self::Chat {
+                room_id: room_id.0.to_string(),
+            },
+            AlkemioLinkTarget::Document { target } => Self::Document {
+                target: target.into(),
+            },
+            AlkemioLinkTarget::Post {
+                space_id,
+                post_id,
+                title,
+                url,
+            } => Self::Post {
+                space_id: space_id.map(|id| id.to_string()),
+                post_id: post_id.to_string(),
+                title,
+                url,
+            },
+            AlkemioLinkTarget::Space {
+                space_id,
+                title,
+                url,
+            } => Self::Space {
+                space_id: space_id.to_string(),
+                title,
+                url,
+            },
+            AlkemioLinkTarget::ExternalUrl { url } => Self::ExternalUrl { url },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPollChoiceHintKind {
+    ExactOne,
+    ExactCount,
+    Range,
+    AtLeast,
+}
+
+impl From<PollChoiceHintKind> for FfiPollChoiceHintKind {
+    fn from(k: PollChoiceHintKind) -> Self {
+        match k {
+            PollChoiceHintKind::ExactOne => Self::ExactOne,
+            PollChoiceHintKind::ExactCount => Self::ExactCount,
+            PollChoiceHintKind::Range => Self::Range,
+            PollChoiceHintKind::AtLeast => Self::AtLeast,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPollSelectionEvaluation {
+    pub can_submit: bool,
+    pub effective_min: u32,
+    pub effective_max: u32,
+    pub hint_kind: FfiPollChoiceHintKind,
+}
+
+impl From<PollSelectionEvaluation> for FfiPollSelectionEvaluation {
+    fn from(e: PollSelectionEvaluation) -> Self {
+        Self {
+            can_submit: e.can_submit,
+            effective_min: e.effective_min,
+            effective_max: e.effective_max,
+            hint_kind: e.hint_kind.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiWopiNavigationDecision {
+    AllowInFrame,
+    OpenExternalBrowser,
+    Block,
+}
+
+impl From<WopiNavigationDecision> for FfiWopiNavigationDecision {
+    fn from(d: WopiNavigationDecision) -> Self {
+        match d {
+            WopiNavigationDecision::AllowInFrame => Self::AllowInFrame,
+            WopiNavigationDecision::OpenExternalBrowser => Self::OpenExternalBrowser,
+            WopiNavigationDecision::Block => Self::Block,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn classify_activity_briefing_section(
+    item: FfiAlkemioNotificationItem,
+    answered_request_ids: Vec<String>,
+    voted_poll_post_ids: Vec<String>,
+    completed_queue_item_ids: Vec<String>,
+) -> FfiActivityBriefingSection {
+    let answered: HashSet<Uuid> = answered_request_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let voted: HashSet<Uuid> = voted_poll_post_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let completed: HashSet<Uuid> = completed_queue_item_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let domain_item = AlkemioNotificationItem {
+        id: Uuid::parse_str(item.id.trim()).unwrap_or_else(|_| Uuid::nil()),
+        category: item.category,
+        kind: item.kind,
+        title: item.title,
+        body: item.body,
+        actor_name: item.actor_name,
+        actor_avatar_mxc: item.actor_avatar_mxc,
+        actor_avatar_monogram: item.actor_avatar_monogram,
+        actor_avatar_color_index: item.actor_avatar_color_index,
+        is_read: item.is_read,
+        created_at_ms: item.created_at_ms,
+        browser_url: item.browser_url,
+        document_target: None,
+        referenced_room_ids: Vec::new(),
+        target_message_id: None,
+        target_space_id: item
+            .target_space_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        target_post_id: item
+            .target_post_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        target_request_id: item
+            .target_request_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        invitation_action: item.invitation_action.and_then(|a| {
+            let request_id = Uuid::parse_str(a.request_id.trim()).ok()?;
+            Some(InvitationAction {
+                request_id,
+                space_id: a
+                    .space_id
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+                accept_event: a.accept_event,
+                reject_event: a.reject_event,
+            })
+        }),
+        briefing_section: alkemio_domain::ActivityBriefingSection::Earlier,
+    };
+    domain_classify_activity_briefing_section(&domain_item, &answered, &voted, &completed).into()
+}
+
+#[uniffi::export]
+pub fn evaluate_poll_selection(
+    min_choices: u32,
+    max_choices: u32,
+    allows_multiple: bool,
+    selected_count: u32,
+) -> FfiPollSelectionEvaluation {
+    domain_evaluate_poll_selection(min_choices, max_choices, allows_multiple, selected_count).into()
+}
+
+#[uniffi::export]
+pub fn evaluate_wopi_navigation(
+    editor_url: String,
+    target_url: String,
+    is_main_frame: bool,
+    is_user_initiated: bool,
+) -> FfiWopiNavigationDecision {
+    domain_evaluate_wopi_navigation(&editor_url, &target_url, is_main_frame, is_user_initiated)
+        .into()
+}
+
+#[uniffi::export]
+pub fn compute_wopi_refresh_delay_ms(expires_at_ms: i64, now_ms: i64) -> Option<u64> {
+    domain_compute_wopi_refresh_delay_ms(expires_at_ms, now_ms)
+}
+
+#[uniffi::export]
+pub fn compute_wopi_retry_delay_ms(expires_at_ms: i64, now_ms: i64) -> Option<u64> {
+    domain_compute_wopi_retry_delay_ms(expires_at_ms, now_ms)
+}
+
+#[uniffi::export]
+pub fn safe_wopi_browser_url(
+    canonical_web_url: Option<String>,
+    editor_url: String,
+) -> Option<String> {
+    domain_safe_wopi_browser_url(canonical_web_url.as_deref(), &editor_url)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -936,6 +1202,26 @@ impl AlkemioClient {
 
     pub async fn release_room_interest(&self, lease_id: u64) -> Result<(), FfiError> {
         Ok(self.engine.release_room_interest(lease_id).await?)
+    }
+
+    pub async fn set_room_interest_slot(
+        &self,
+        slot: String,
+        room_uuid: Option<String>,
+        kind: FfiRoomKind,
+    ) -> Result<(), FfiError> {
+        let rid = room_uuid
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "room_uuid").map(RoomId))
+            .transpose()?;
+        Ok(self
+            .engine
+            .set_room_interest_slot(&slot, rid, ffi_room_kind_to_domain(kind))
+            .await?)
+    }
+
+    pub async fn clear_all_room_interest_slots(&self) -> Result<(), FfiError> {
+        Ok(self.engine.clear_all_room_interest_slots().await?)
     }
 
     pub async fn fetch_room_message_context(
@@ -1167,5 +1453,32 @@ impl AlkemioClient {
     ) -> Result<FfiWopiDocumentSession, FfiError> {
         let did = DocumentId(parse_uuid(&document_uuid, "document_uuid")?);
         Ok(self.engine.open_wopi_document(did).await?.into())
+    }
+
+    pub async fn resolve_alkemio_link(
+        &self,
+        url: String,
+    ) -> Result<FfiAlkemioLinkTarget, FfiError> {
+        Ok(self.engine.resolve_alkemio_link(&url).await?.into())
+    }
+
+    pub async fn resolve_document_target(
+        &self,
+        document_uuid: String,
+    ) -> Result<Option<FfiResolvedDocumentTarget>, FfiError> {
+        let did = DocumentId(parse_uuid(&document_uuid, "document_uuid")?);
+        Ok(self
+            .engine
+            .resolve_document_target(did)
+            .await?
+            .map(Into::into))
+    }
+
+    pub async fn fetch_document_pdf(
+        &self,
+        document_uuid: String,
+    ) -> Result<FfiCachedPdfDocument, FfiError> {
+        let did = DocumentId(parse_uuid(&document_uuid, "document_uuid")?);
+        Ok(self.engine.fetch_document_pdf(did).await?.into())
     }
 }

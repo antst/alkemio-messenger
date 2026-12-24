@@ -542,6 +542,7 @@ async fn resume_closed_journals(
                     true,
                 )
                 .map(|_| ()),
+                _ => Ok(()),
             }
         })
         .await;
