@@ -1,9 +1,14 @@
 package io.alkem.messenger.ui
 
 import android.app.Activity
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Intent
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -51,6 +56,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
 import uniffi.alkemio_ffi.FfiSecureStore
 import java.io.ByteArrayInputStream
 
@@ -210,7 +216,24 @@ class AdaptiveShellUiTest {
         }
 
         val appContext = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val fakeUri = Uri.parse("content://io.alkem.test/clip.mov")
+        val fakeUri = Uri.parse("content://io.alkem.test/1000000042")
+        val displayNameProvider = object : ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?,
+            ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply {
+                addRow(arrayOf("clip.mov"))
+            }
+            override fun getType(uri: Uri): String = "application/octet-stream"
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        }
+        ShadowContentResolver.registerProviderInternal("io.alkem.test", displayNameProvider)
         Shadows.shadowOf(appContext.contentResolver).registerInputStream(
             fakeUri,
             ByteArrayInputStream(byteArrayOf(0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70)),

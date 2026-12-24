@@ -798,6 +798,7 @@ class AlkemioStore(
     private var callRoomTimelineRefreshJob: Job? = null
     private val seenCallRoomMessageIds = mutableSetOf<String>()
     private var hasCallRoomTimelineBaseline: Boolean = false
+    private var maxSeenCallTimestampMs: Long = Long.MIN_VALUE
     private var pendingAttachRoomId: String? = null
     private var pendingDeepLinkRoomId: String? = null
     private var pendingDeepLinkUrl: String? = null
@@ -3330,6 +3331,7 @@ class AlkemioStore(
             val demoPeers = DemoFixtureFactory.callParticipants(includeScreenShare = false)
             val demoCallTimeline = demoTimelines[roomId]?.toList() ?: DemoFixtureFactory.timeline(roomId)
             seenCallRoomMessageIds.addAll(demoCallTimeline.map { it.id })
+            maxSeenCallTimestampMs = demoCallTimeline.maxOfOrNull { it.timestampMs } ?: Long.MIN_VALUE
             hasCallRoomTimelineBaseline = true
             _uiState.update {
                 it.copy(
@@ -3690,6 +3692,7 @@ class AlkemioStore(
         callRoomTimelineRefreshJob = null
         seenCallRoomMessageIds.clear()
         hasCallRoomTimelineBaseline = false
+        maxSeenCallTimestampMs = Long.MIN_VALUE
     }
 
     private fun clearCallStateOnTeardown(errorBanner: String? = null) {
@@ -3716,6 +3719,9 @@ class AlkemioStore(
         if (visible && call == null) return
         if (visible) {
             seenCallRoomMessageIds.addAll(_uiState.value.callRoomTimeline.map { it.id })
+            _uiState.value.callRoomTimeline.maxOfOrNull { it.timestampMs }?.let { maxTs ->
+                if (maxTs > maxSeenCallTimestampMs) maxSeenCallTimestampMs = maxTs
+            }
         }
         _uiState.update { st ->
             st.copy(
@@ -3791,6 +3797,16 @@ class AlkemioStore(
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
         val roomId = call.roomId
+        val activeCallId = call.callId
+        val activeJoinToken = call.joinToken
+        fun isSameCall(): Boolean {
+            val cur = _uiState.value.activeCall
+            return sessionEpoch.get() == epoch &&
+                cur != null &&
+                cur.roomId == roomId &&
+                cur.callId == activeCallId &&
+                cur.joinToken == activeJoinToken
+        }
         _uiState.update { it.copy(isSendingCallChatMessage = true) }
         viewModelScope.launch {
             try {
@@ -3800,7 +3816,7 @@ class AlkemioStore(
                     }
                 }
                 if (result.isFailure) {
-                    if (sessionEpoch.get() == epoch) {
+                    if (isSameCall()) {
                         // Preserve callChatComposerText cleanly so user can retry without re-typing
                         _uiState.update {
                             it.copy(errorBanner = UserFacingError.message(result.exceptionOrNull()!!))
@@ -3808,20 +3824,22 @@ class AlkemioStore(
                     }
                     return@launch
                 }
-                if (sessionEpoch.get() == epoch) {
+                if (isSameCall()) {
                     _uiState.update { st ->
                         st.copy(
                             callChatComposerText = if (st.callChatComposerText == text) "" else st.callChatComposerText,
                         )
                     }
+                    hydrateCallRoomTimeline(roomId = roomId, fetchRemoteHistory = false)
                 }
-                hydrateCallRoomTimeline(roomId = roomId, fetchRemoteHistory = false)
-                if (_uiState.value.selectedRoomId == roomId) {
+                if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == roomId) {
                     refreshTimelineFromCache(roomId)
                 }
-                refreshRoomsFromCache()
-            } finally {
                 if (sessionEpoch.get() == epoch) {
+                    refreshRoomsFromCache()
+                }
+            } finally {
+                if (isSameCall()) {
                     _uiState.update { it.copy(isSendingCallChatMessage = false) }
                 }
             }
@@ -3865,24 +3883,40 @@ class AlkemioStore(
         roomId: String,
         items: List<FfiTimelineItem>,
     ) {
+        val currentState = _uiState.value
+        if (currentState.activeCall?.roomId != roomId) return
+        val unreadDelta = if (!hasCallRoomTimelineBaseline) {
+            hasCallRoomTimelineBaseline = true
+            0
+        } else if (currentState.isCallChatVisible) {
+            0
+        } else {
+            val myId = currentState.myProfile?.id
+            // Count ONLY unseen non-own SENT messages strictly AFTER the newest already-seen
+            // message so older history backfills never inflate the in-call chat unread badge.
+            val lastSeenIdx = items.indexOfLast { it.id in seenCallRoomMessageIds }
+            val tailCandidates = if (lastSeenIdx >= 0) {
+                items.drop(lastSeenIdx + 1)
+            } else {
+                items.filter { it.timestampMs > maxSeenCallTimestampMs }
+            }
+            tailCandidates.count {
+                it.id !in seenCallRoomMessageIds &&
+                    it.senderId != myId &&
+                    it.sendState == FfiSendState.SENT
+            }
+        }
+        seenCallRoomMessageIds.addAll(items.map { it.id })
+        items.maxOfOrNull { it.timestampMs }?.let { maxTs ->
+            if (maxTs > maxSeenCallTimestampMs) {
+                maxSeenCallTimestampMs = maxTs
+            }
+        }
         _uiState.update { st ->
             if (st.activeCall?.roomId != roomId) return@update st
-            val nextUnread = if (!hasCallRoomTimelineBaseline) {
-                seenCallRoomMessageIds.addAll(items.map { it.id })
-                hasCallRoomTimelineBaseline = true
-                if (st.isCallChatVisible) 0 else st.callRoomUnreadCount
-            } else if (st.isCallChatVisible) {
-                seenCallRoomMessageIds.addAll(items.map { it.id })
-                0
-            } else {
-                val myId = st.myProfile?.id
-                val newlyArrived = items.count { it.id !in seenCallRoomMessageIds && it.senderId != myId }
-                seenCallRoomMessageIds.addAll(items.map { it.id })
-                st.callRoomUnreadCount + newlyArrived
-            }
             st.copy(
                 callRoomTimeline = items,
-                callRoomUnreadCount = nextUnread,
+                callRoomUnreadCount = if (st.isCallChatVisible) 0 else st.callRoomUnreadCount + unreadDelta,
             )
         }
     }

@@ -4136,4 +4136,71 @@ class AlkemioStoreTest {
             assertEquals(0, store.uiState.value.callRoomUnreadCount)
             assertEquals("", store.uiState.value.callChatComposerText)
         }
+
+    @Test
+    fun inCallChatHistoryBackfillDoesNotInflateUnreadOnlyNewTailMessagesCount() = runTest(testDispatcher) {
+        val template = DemoFixtureFactory.timeline("room-design").first()
+        val baselineMsg = template.copy(
+            id = "msg-baseline",
+            roomId = "room-design",
+            senderId = "demo-marcus",
+            timestampMs = 10_000L,
+            sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+        )
+        val roomTimeline = mutableListOf(baselineMsg)
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> roomTimeline.toList() }
+            fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(roomTimeline.toList(), null, emptyList()) }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.startOrJoinCall("room-design", withVideo = false)
+        advanceUntilIdle()
+        assertEquals(1, store.uiState.value.callRoomTimeline.size)
+        assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+        // Backfill 5 older history messages BEFORE the baseline message -> unread MUST stay 0!
+        val olderBackfill = (1..5).map { idx ->
+            template.copy(
+                id = "msg-older-$idx",
+                roomId = "room-design",
+                senderId = "demo-sofia",
+                timestampMs = 5_000L + idx * 100L,
+                sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+            )
+        }
+        roomTimeline.addAll(0, olderBackfill)
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(6, store.uiState.value.callRoomTimeline.size)
+        assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+        // 1 new live SENT message arrives AFTER the baseline message -> unread becomes 1
+        roomTimeline.add(
+            template.copy(
+                id = "msg-live-tail",
+                roomId = "room-design",
+                senderId = "demo-marcus",
+                timestampMs = 11_000L,
+                sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+            ),
+        )
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(1, store.uiState.value.callRoomUnreadCount)
+
+        // Repeated snapshot with no newer message keeps unread strictly at 1
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(1, store.uiState.value.callRoomUnreadCount)
+    }
 }

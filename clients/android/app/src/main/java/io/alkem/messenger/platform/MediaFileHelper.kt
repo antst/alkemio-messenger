@@ -494,12 +494,11 @@ object MediaFileHelper {
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String? {
-        val queried = runCatching {
+        return runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             }
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-        return queried ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     private fun querySizeBytes(context: Context, uri: Uri): Long? {
