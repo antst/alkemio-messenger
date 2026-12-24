@@ -30,6 +30,9 @@ targets:
           - AlkemioIOS.entitlements
     entitlements:
       path: Sources/AlkemioIOS.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.$(APP_BUNDLE_ID)
     settings:
       base:
         PRODUCT_NAME: Alkemio
@@ -57,6 +60,9 @@ targets:
           - AlkemioBroadcastExtension.entitlements
     entitlements:
       path: BroadcastExtension/AlkemioBroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.$(APP_BUNDLE_ID)
     settings:
       base:
         PRODUCT_NAME: AlkemioBroadcastExtension

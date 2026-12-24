@@ -195,7 +195,7 @@ struct AlkemioMacApp: App {
                     }
                     store.onFocusCallWindow = {
                         if let callWindow = NSApplication.shared.windows.first(where: {
-                            $0.identifier?.rawValue == "call" || $0.title == "Call"
+                            $0.identifier == alkemioCallWindowIdentifier
                         }) {
                             if callWindow.isMiniaturized {
                                 callWindow.deminiaturize(nil)
@@ -208,7 +208,7 @@ struct AlkemioMacApp: App {
                     }
                     store.onCloseCallWindow = {
                         for window in NSApplication.shared.windows where
-                            window.identifier?.rawValue == "call" || window.title == "Call"
+                            window.identifier == alkemioCallWindowIdentifier
                         {
                             window.close()
                         }

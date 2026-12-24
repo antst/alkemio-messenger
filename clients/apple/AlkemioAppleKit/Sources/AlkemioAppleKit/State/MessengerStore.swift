@@ -380,6 +380,12 @@ public final class MessengerStore {
     @ObservationIgnored public var onCloseCallWindow: (() -> Void)?
     @ObservationIgnored public var onFocusCallWindow: (() -> Void)?
 
+    /// True only when the dedicated In-Call Chat pane is actually visible on screen (docked
+    /// stage expanded, or undocked macOS call window open).
+    public var isCallChatActuallyOnScreen: Bool {
+        isCallChatVisible && activeCall != nil && (isCallUndocked || showCallStage)
+    }
+
     /// Authoritative single call surface resolved via shared Rust `resolveCallSurface`.
     /// When the call is undocked into a separate macOS window, the main window always shows
     /// `.minimizedCard` so Chats/Activity/Docs remain 100% usable.
@@ -1731,7 +1737,7 @@ public final class MessengerStore {
                 invalidateTimelineMemoryCache(forRoomId: roomId)
             }
             if activeCall?.roomId == roomId {
-                refreshCallRoomTimeline(for: roomId, countUnreadDelta: !isCallChatVisible)
+                refreshCallRoomTimeline(for: roomId, countUnreadDelta: !isCallChatActuallyOnScreen)
             }
             refreshCachedRooms()
         case .outboxUpdated(let roomId):
@@ -5840,20 +5846,26 @@ public final class MessengerStore {
     /// on a new share or presenter change, preserves manual `.grid`/`.speaker` for the same
     /// presenter, and restores `preShareCallLayoutMode` once sharing ends.
     public func reconcileScreenShareLayout() {
+        let localId = callParticipants.first(where: { $0.isLocal })?.id
         let nextPresenterId: String?
         if let remote = callParticipants.first(where: { !$0.isLocal && $0.screenShareVideoTrack != nil }) {
             nextPresenterId = remote.id
         } else if let local = callParticipants.first(where: { $0.screenShareVideoTrack != nil }) {
             nextPresenterId = local.id
         } else if activeScreenShareSource != nil {
-            nextPresenterId = callParticipants.first(where: { $0.isLocal })?.id ?? "__local__"
+            nextPresenterId = localId ?? "__local__"
         } else {
             nextPresenterId = nil
         }
 
         let hadActiveShare = activeScreenSharePresenterId != nil
         let hasActiveShare = nextPresenterId != nil
-        let presenterChanged = hadActiveShare && hasActiveShare && (activeScreenSharePresenterId != nextPresenterId)
+        let sameLocalAlias = (activeScreenSharePresenterId == "__local__" && nextPresenterId == localId)
+            || (nextPresenterId == "__local__" && activeScreenSharePresenterId == localId)
+        let presenterChanged = hadActiveShare
+            && hasActiveShare
+            && !sameLocalAlias
+            && (activeScreenSharePresenterId != nextPresenterId)
 
         let transition = reconcileCallLayoutForScreenShare(
             currentLayout: callLayoutMode,
@@ -5877,13 +5889,15 @@ public final class MessengerStore {
     }
 
     /// Docks the active call back into the main window WITHOUT hanging up.
-    public func dockCallWindow() {
+    /// Pass `fromWindowClose: true` when invoked from `NSWindow.willCloseNotification` to avoid
+    /// re-entrantly calling `window.close()`.
+    public func dockCallWindow(fromWindowClose: Bool = false) {
         let wasUndocked = isCallUndocked
         isCallUndocked = false
         if activeCall != nil {
             showCallStage = true
         }
-        if wasUndocked {
+        if wasUndocked && !fromWindowClose {
             onCloseCallWindow?()
         }
     }
@@ -5922,7 +5936,7 @@ public final class MessengerStore {
         guard activeCall?.roomId == roomId else { return }
         guard let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) else { return }
         let existingIds = Set(callRoomTimelineItems.map(\.id))
-        if countUnreadDelta && !isCallChatVisible && !existingIds.isEmpty {
+        if countUnreadDelta && !isCallChatActuallyOnScreen && !existingIds.isEmpty {
             let newIncoming = cached.filter { $0.senderId != myActorId && !existingIds.contains($0.id) }.count
             if newIncoming > 0 {
                 callRoomUnreadCount &+= UInt32(newIncoming)
@@ -5999,6 +6013,7 @@ public final class MessengerStore {
         // specific attempt's `joinToken` so we never clobber a replacement's membership/heartbeat.
         if let existing = activeCall {
             activeCall = nil
+            resetCallAuxiliaryState()
             activeCallRoomIds.remove(existing.roomId)
             await callTransport.disconnect()
             if let token = existing.joinToken {
@@ -6020,7 +6035,7 @@ public final class MessengerStore {
                     dismissIncomingCall()
                 }
                 showCallStage = false
-                showScreenSharePicker = false
+                resetCallAuxiliaryState()
                 errorBanner = "This call has ended."
                 return
             }
@@ -6037,7 +6052,7 @@ public final class MessengerStore {
                     dismissIncomingCall()
                 }
                 showCallStage = false
-                showScreenSharePicker = false
+                resetCallAuxiliaryState()
                 errorBanner = "This call has ended."
                 return
             }
@@ -6054,6 +6069,8 @@ public final class MessengerStore {
             joinToken: nil,
             isVideoInitial: isVideo
         )
+        // Hydrate baseline call-room timeline so incoming messages delta-count cleanly.
+        refreshCallRoomTimeline(for: roomId, countUnreadDelta: false)
         // Initialize desired mic/camera UI state BEFORE `joinCall(...)` so user toggles made while
         // joining are captured live and passed to `callTransport.connect(...)`.
         isCallMicEnabled = true
@@ -6154,7 +6171,7 @@ public final class MessengerStore {
             await callTransport.disconnect()
             activeCall = nil
             showCallStage = false
-            showScreenSharePicker = false
+            resetCallAuxiliaryState()
             let detail = describeError(error)
             if !detail.isEmpty
                 && detail != ClarityStrings.callsJoinFailed

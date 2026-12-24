@@ -30,8 +30,11 @@ public struct MessengerShellView: View {
         )
     }
 
-    public init(store: MessengerStore) {
+    private let fixedCallElapsedSeconds: UInt64?
+
+    public init(store: MessengerStore, fixedCallElapsedSeconds: UInt64? = nil) {
         self.store = store
+        self.fixedCallElapsedSeconds = fixedCallElapsedSeconds
     }
 
     #if os(macOS)
@@ -217,7 +220,11 @@ public struct MessengerShellView: View {
                             direction: 1
                         )
 
-                        CallStageView(store: store, isUndocked: false)
+                        CallStageView(
+                            store: store,
+                            isUndocked: false,
+                            fixedElapsedSeconds: fixedCallElapsedSeconds
+                        )
                             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
 
                         if store.isCallChatVisible {

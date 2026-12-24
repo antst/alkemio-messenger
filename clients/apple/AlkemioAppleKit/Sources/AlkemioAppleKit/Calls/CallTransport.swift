@@ -691,10 +691,24 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private var deviceSwitchCoordinator = CallDeviceSwitchCoordinator()
     private var deviceRefreshGeneration: UInt64 = 0
     private nonisolated(unsafe) var videoDeviceObservers: [NSObjectProtocol] = []
+    #elseif os(iOS)
+    private var broadcastCancellable: AnyCancellable?
     #endif
 
     public override init() {
         super.init()
+        #if os(iOS)
+        // Drive screen-share publication strictly from actual ReplayKit broadcast start/stop
+        // events so cancelling the system picker never publishes a frameless black track.
+        BroadcastManager.shared.shouldPublishTrack = false
+        broadcastCancellable = BroadcastManager.shared.isBroadcastingPublisher
+            .removeDuplicates()
+            .sink { [weak self] isBroadcasting in
+                Task { @MainActor [weak self] in
+                    await self?.handleIOSBroadcastStateChanged(isBroadcasting: isBroadcasting)
+                }
+            }
+        #endif
         #if os(macOS)
         let defaults = UserDefaults.standard
         selectedVideoInputId = defaults.string(forKey: Self.persistedVideoInputDefaultsKey)
@@ -901,6 +915,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     }
 
     public func disconnect() async {
+        #if os(iOS)
+        if BroadcastManager.shared.isBroadcasting {
+            BroadcastManager.shared.requestStop()
+        }
+        #endif
         transportGeneration &+= 1
         screenShareEpoch &+= 1
         micEpoch &+= 1
@@ -1788,6 +1807,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         // Capture all stop targets BEFORE any `await` so a delayed stop can NEVER clear a
         // replacement call's share or drop publications appended to `pendingStopScreenSharePublications`
         // while an earlier `unpublish` is in flight.
+        #if os(iOS)
+        if BroadcastManager.shared.isBroadcasting {
+            BroadcastManager.shared.requestStop()
+        }
+        #endif
         screenShareEpoch &+= 1
         isScreenShareDesired = false
         let stopEpoch = screenShareEpoch
@@ -1950,6 +1974,26 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             return .denied
         }
     }
+
+    #if os(iOS)
+    private func handleIOSBroadcastStateChanged(isBroadcasting: Bool) async {
+        if isBroadcasting {
+            guard isRoomConnected, activeScreenSharePublication == nil else { return }
+            let descriptor = ScreenShareSourceDescriptor(
+                id: "ios-screen",
+                kind: .display,
+                title: "Screen"
+            )
+            try? await startScreenShare(source: descriptor, options: ScreenShareOptions())
+        } else {
+            guard activeScreenSharePublication != nil
+                    || activeScreenShareSource != nil
+                    || isScreenShareDesired
+            else { return }
+            try? await stopScreenShare()
+        }
+    }
+    #endif
 
     /// Reconciles active audio device selection when macOS audio devices hotplug or the OS
     /// default device changes:

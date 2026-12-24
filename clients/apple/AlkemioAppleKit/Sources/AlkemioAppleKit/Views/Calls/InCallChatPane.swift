@@ -77,7 +77,7 @@ public struct InCallChatPane: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     if store.callRoomTimelineItems.isEmpty {
-                        Text("No messages in this call yet.")
+                        Text("No messages yet")
                             .font(ClarityTokens.Typography.secondary.font)
                             .foregroundStyle(ClarityTokens.Colors.textTertiary)
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -234,33 +234,50 @@ public struct UndockedCallWindowView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            CallStageView(
-                store: store,
-                isUndocked: true,
-                fixedElapsedSeconds: fixedElapsedSeconds
-            )
-            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+        Group {
+            if store.activeCall != nil {
+                HStack(spacing: 0) {
+                    CallStageView(
+                        store: store,
+                        isUndocked: true,
+                        fixedElapsedSeconds: fixedElapsedSeconds
+                    )
+                    .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
 
-            if store.isCallChatVisible {
-                ClarityPaneResizeHandle(
-                    width: $chatWidth,
-                    range: 260...420,
-                    direction: -1
-                )
-                InCallChatPane(store: store)
-                    .frame(width: chatWidth)
+                    if store.isCallChatVisible {
+                        ClarityPaneResizeHandle(
+                            width: $chatWidth,
+                            range: 260...420,
+                            direction: -1
+                        )
+                        InCallChatPane(store: store)
+                            .frame(width: chatWidth)
+                    }
+                }
+            } else {
+                VStack(spacing: ClarityTokens.Space.s12) {
+                    ClarityIconView(.callPhoneOff, size: 32, lineWidth: 1.5)
+                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    Text("No active call")
+                        .font(ClarityTokens.Typography.title.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(ClarityTokens.Colors.surfaceCanvas)
             }
         }
         .background(
             CallWindowWillCloseObserver {
                 if store.isCallUndocked && store.activeCall != nil {
-                    store.dockCallWindow()
+                    store.dockCallWindow(fromWindowClose: true)
                 }
             }
         )
     }
 }
+
+/// Stable AppKit identifier for the pop-out macOS Call window (`Window("Call", id: "call")`).
+public let alkemioCallWindowIdentifier = NSUserInterfaceItemIdentifier("alkemio-call-window")
 
 /// Non-invasive `NSWindow.willCloseNotification` observer so closing the pop-out Call window
 /// docks the active call cleanly without hijacking SwiftUI's internal `NSWindowDelegate`.
@@ -302,6 +319,7 @@ private struct CallWindowWillCloseObserver: NSViewRepresentable {
         func attach(to window: NSWindow?) {
             guard let window, observedWindow !== window else { return }
             detach()
+            window.identifier = alkemioCallWindowIdentifier
             observedWindow = window
             token = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification,

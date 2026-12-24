@@ -502,6 +502,102 @@ final class MobileMediaTests: XCTestCase {
         XCTAssertEqual(derived.extensionBundleIdentifier, "io.alkem.messenger.dev.broadcast")
     }
 
+    func testPlaybackAudioSessionRefCounterDeactivatesOnlyWhenLastPlayerStops() {
+        let counter = PlaybackAudioSessionRefCounter()
+        XCTAssertEqual(counter.retainPlayback(), 1)
+        XCTAssertEqual(counter.retainPlayback(), 2)
+        // Scrolling-away paused video cell releases while voice note is still active -> must NOT deactivate
+        XCTAssertFalse(counter.releasePlayback())
+        // Voice note stops -> drops to 0 -> NOW deactivate
+        XCTAssertTrue(counter.releasePlayback())
+        // Extra release on 0 is a safe no-op
+        XCTAssertFalse(counter.releasePlayback())
+    }
+
+    @MainActor
+    func testCallAuxiliaryStateResetsOnCallEndSignOutAndUnreadCountsWhenMinimized() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-aux-reset-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = MessengerStore(dataDir: tmpDir.path)
+        var closeCount = 0
+        store.onCloseCallWindow = { closeCount += 1 }
+
+        store.activeCall = ActiveCallSession(
+            roomId: "!call-a:alkem.io",
+            roomTitle: "Design Sync",
+            callId: "call-a",
+            isVideoInitial: true
+        )
+        store.showCallStage = true
+        store.isCallChatVisible = true
+        XCTAssertTrue(store.isCallChatActuallyOnScreen)
+
+        // Minimizing the docked stage means chat is NOT on screen even though isCallChatVisible == true
+        store.showCallStage = false
+        XCTAssertFalse(store.isCallChatActuallyOnScreen)
+
+        // Undocking brings the call window (and its chat pane) back on screen
+        store.undockCallWindow()
+        XCTAssertTrue(store.isCallChatActuallyOnScreen)
+
+        // Draft and unread state clear on leaveActiveCall + pop-out window closes
+        store.callRoomDraftText = "Draft from call A"
+        store.callRoomUnreadCount = 5
+        await store.leaveActiveCall()
+        XCTAssertNil(store.activeCall)
+        XCTAssertFalse(store.isCallUndocked)
+        XCTAssertFalse(store.isCallChatVisible)
+        XCTAssertTrue(store.callRoomDraftText.isEmpty)
+        XCTAssertEqual(store.callRoomUnreadCount, 0)
+        XCTAssertEqual(closeCount, 1)
+
+        // Local alias `__local__` -> real local participant ID does NOT count as presenter change
+        store.callLayoutMode = .speaker
+        store.activeScreenShareSource = ScreenShareSourceDescriptor(id: "disp-1", kind: .display, title: "Screen")
+        store.reconcileScreenShareLayout()
+        XCTAssertEqual(store.activeScreenSharePresenterId, "__local__")
+        XCTAssertEqual(store.callLayoutMode, .shareFocus)
+
+        // User switches manually to Grid, then local participant arrives with real ID -> stays Grid!
+        store.callLayoutMode = .grid
+        store.callParticipants = [
+            CallParticipantState(
+                id: "local-real-id",
+                name: "Alex Mercer",
+                isLocal: true,
+                isSpeaking: false,
+                isMuted: false,
+                hasCamera: false,
+                hasScreenShare: true,
+                cameraVideoTrack: nil,
+                screenShareVideoTrack: nil,
+                avatarMxc: nil,
+                avatarMonogram: "AM",
+                avatarColorIndex: 1
+            )
+        ]
+        store.reconcileScreenShareLayout()
+        XCTAssertEqual(store.activeScreenSharePresenterId, "local-real-id")
+        XCTAssertEqual(store.callLayoutMode, .grid)
+
+        // Sign-out clears any lingering call auxiliary state cleanly
+        store.activeCall = ActiveCallSession(
+            roomId: "!call-b:alkem.io",
+            roomTitle: "Engineering",
+            callId: "call-b",
+            isVideoInitial: false
+        )
+        store.isCallUndocked = true
+        store.callRoomDraftText = "Pending draft"
+        await store.signOut()
+        XCTAssertNil(store.activeCall)
+        XCTAssertFalse(store.isCallUndocked)
+        XCTAssertTrue(store.callRoomDraftText.isEmpty)
+    }
+
     #if os(macOS)
     @MainActor
     func testCaptureV004CallsVisualQABundle() throws {
@@ -521,23 +617,97 @@ final class MobileMediaTests: XCTestCase {
 
         let store = MessengerStore(dataDir: tmpDir.path)
         store.sessionState = .signedIn
-        let roomId = "design-sync"
-        store.selectedRoomId = roomId
+        let callRoomId = "design-sync"
+        store.selectedRoomId = callRoomId
         store.rooms = [
             FfiRoomSummary(
-                id: roomId,
+                id: callRoomId,
                 matrixRoomId: "!design-sync:alkem.io",
                 kind: .group,
                 title: "Design Sync",
-                topic: nil,
+                topic: "Weekly product & design review",
                 avatarMxc: nil,
                 avatarMonogram: "DS",
                 avatarColorIndex: 2,
                 unreadCount: 0,
                 highlightCount: 0,
-                lastMessageId: "$m2",
-                lastMessagePreview: "Sharing the updated board now",
-                lastMessageTsMs: 1_735_000_060_000,
+                lastMessageId: "$m3",
+                lastMessagePreview: "Sharing the Q1 roadmap board now",
+                lastMessageTsMs: 1_735_000_120_000,
+                typingActorIds: [],
+                typingNames: [],
+                isPinned: true,
+                isMuted: false,
+                isArchived: false,
+                isMarkedUnread: false,
+                draftText: nil,
+                peerPresence: nil,
+                fullyReadEventId: nil,
+                fullyReadUpToTsMs: nil,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil,
+                directPeerId: nil,
+                isVirtualContributor: false,
+                canEditInfo: true,
+                canInvite: true,
+                canKickBan: true,
+                canManageRoles: true,
+                canResetConversation: true,
+                activeCallId: "call-1",
+                activeCallParticipants: ["Maya Lin", "Alex Mercer", "Liam Brooks"],
+                activeCallMemberships: []
+            ),
+            FfiRoomSummary(
+                id: "dm-maya",
+                matrixRoomId: "!dm-maya:alkem.io",
+                kind: .direct,
+                title: "Maya Lin",
+                topic: nil,
+                avatarMxc: nil,
+                avatarMonogram: "ML",
+                avatarColorIndex: 4,
+                unreadCount: 2,
+                highlightCount: 0,
+                lastMessageId: "$dm1",
+                lastMessagePreview: "Uploaded the revised mobile mockups",
+                lastMessageTsMs: 1_735_000_050_000,
+                typingActorIds: [],
+                typingNames: [],
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                isMarkedUnread: false,
+                draftText: nil,
+                peerPresence: .online,
+                fullyReadEventId: nil,
+                fullyReadUpToTsMs: nil,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil,
+                directPeerId: "@maya:alkem.io",
+                isVirtualContributor: false,
+                canEditInfo: false,
+                canInvite: false,
+                canKickBan: false,
+                canManageRoles: false,
+                canResetConversation: false,
+                activeCallId: nil,
+                activeCallParticipants: [],
+                activeCallMemberships: []
+            ),
+            FfiRoomSummary(
+                id: "eng-core",
+                matrixRoomId: "!eng-core:alkem.io",
+                kind: .group,
+                title: "Core Platform",
+                topic: nil,
+                avatarMxc: nil,
+                avatarMonogram: "CP",
+                avatarColorIndex: 5,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: "$ec1",
+                lastMessagePreview: "All 5 CI jobs green on v0.0.4",
+                lastMessageTsMs: 1_734_999_500_000,
                 typingActorIds: [],
                 typingNames: [],
                 isPinned: false,
@@ -557,13 +727,14 @@ final class MobileMediaTests: XCTestCase {
                 canKickBan: true,
                 canManageRoles: true,
                 canResetConversation: true,
-                activeCallId: "call-1",
-                activeCallParticipants: ["Alice", "Anton"],
+                activeCallId: nil,
+                activeCallParticipants: [],
                 activeCallMemberships: []
-            )
+            ),
         ]
+        store.activeCallRoomIds = [callRoomId]
         store.activeCall = ActiveCallSession(
-            roomId: roomId,
+            roomId: callRoomId,
             roomTitle: "Design Sync",
             callId: "call-1",
             isVideoInitial: true,
@@ -575,23 +746,9 @@ final class MobileMediaTests: XCTestCase {
         store.callParticipants = [
             CallParticipantState(
                 id: "local",
-                name: "Anton Starikov",
+                name: "Alex Mercer",
                 isLocal: true,
                 isSpeaking: false,
-                isMuted: false,
-                hasCamera: false,
-                hasScreenShare: true,
-                cameraVideoTrack: nil,
-                screenShareVideoTrack: nil,
-                avatarMxc: nil,
-                avatarMonogram: "AS",
-                avatarColorIndex: 1
-            ),
-            CallParticipantState(
-                id: "remote-1",
-                name: "Alice Martin",
-                isLocal: false,
-                isSpeaking: true,
                 isMuted: false,
                 hasCamera: false,
                 hasScreenShare: false,
@@ -599,21 +756,49 @@ final class MobileMediaTests: XCTestCase {
                 screenShareVideoTrack: nil,
                 avatarMxc: nil,
                 avatarMonogram: "AM",
+                avatarColorIndex: 1
+            ),
+            CallParticipantState(
+                id: "remote-maya",
+                name: "Maya Lin",
+                isLocal: false,
+                isSpeaking: true,
+                isMuted: false,
+                hasCamera: false,
+                hasScreenShare: true,
+                cameraVideoTrack: nil,
+                screenShareVideoTrack: nil,
+                avatarMxc: nil,
+                avatarMonogram: "ML",
                 avatarColorIndex: 4
+            ),
+            CallParticipantState(
+                id: "remote-liam",
+                name: "Liam Brooks",
+                isLocal: false,
+                isSpeaking: false,
+                isMuted: true,
+                hasCamera: false,
+                hasScreenShare: false,
+                cameraVideoTrack: nil,
+                screenShareVideoTrack: nil,
+                avatarMxc: nil,
+                avatarMonogram: "LB",
+                avatarColorIndex: 3
             ),
         ]
         store.callRoomTimelineItems = [
             FfiTimelineItem(
                 id: "m1",
                 matrixEventId: "$m1",
-                roomId: roomId,
-                senderId: "@alice:alkem.io",
-                senderName: "Alice Martin",
+                roomId: callRoomId,
+                senderId: "@maya:alkem.io",
+                senderName: "Maya Lin",
                 senderAvatarMxc: nil,
-                senderAvatarMonogram: "AM",
+                senderAvatarMonogram: "ML",
                 senderAvatarColorIndex: 4,
                 timestampMs: 1_735_000_000_000,
-                bodyPlain: "Can you share the roadmap window?",
+                bodyPlain: "Sharing the Q1 roadmap board — can everyone read the milestones?",
                 bodyHtml: nil,
                 richBlocks: [],
                 mentionedUserIds: [],
@@ -635,14 +820,43 @@ final class MobileMediaTests: XCTestCase {
             FfiTimelineItem(
                 id: "m2",
                 matrixEventId: "$m2",
-                roomId: roomId,
-                senderId: "@anton:alkem.io",
-                senderName: "Anton Starikov",
+                roomId: callRoomId,
+                senderId: "@liam:alkem.io",
+                senderName: "Liam Brooks",
                 senderAvatarMxc: nil,
-                senderAvatarMonogram: "AS",
+                senderAvatarMonogram: "LB",
+                senderAvatarColorIndex: 3,
+                timestampMs: 1_735_000_045_000,
+                bodyPlain: "Crystal clear! Switching to Grid keeps your screen tile visible too.",
+                bodyHtml: nil,
+                richBlocks: [],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent,
+                localEchoId: nil,
+                serverTsObserved: true
+            ),
+            FfiTimelineItem(
+                id: "m3",
+                matrixEventId: "$m3",
+                roomId: callRoomId,
+                senderId: "@alex:alkem.io",
+                senderName: "Alex Mercer",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "AM",
                 senderAvatarColorIndex: 1,
-                timestampMs: 1_735_000_060_000,
-                bodyPlain: "Sharing now — let me know if you see the grid tile too!",
+                timestampMs: 1_735_000_120_000,
+                bodyPlain: "Looks great — let's undock the call window while we review the memo.",
                 bodyHtml: nil,
                 richBlocks: [],
                 mentionedUserIds: [],
@@ -663,46 +877,144 @@ final class MobileMediaTests: XCTestCase {
             ),
         ]
 
-        func renderPNG<V: View>(_ view: V, size: CGSize, scheme: ColorScheme, filename: String) throws {
-            let framed = view
+        // Render via real NSWindow + NSHostingView (never ImageRenderer) so native Menu/TextField/Divider
+        // controls render crisply with zero yellow/red prohibited placeholders.
+        func captureWindowPNG<V: View>(
+            _ view: V,
+            size: CGSize,
+            appearance: NSAppearance.Name,
+            filename: String
+        ) throws {
+            let colorScheme: ColorScheme = (appearance == .darkAqua) ? .dark : .light
+            let root = view
                 .frame(width: size.width, height: size.height)
-                .environment(\.colorScheme, scheme)
-            let renderer = ImageRenderer(content: framed)
-            renderer.scale = 2.0
-            guard let nsImage = renderer.nsImage,
-                  let tiff = nsImage.tiffRepresentation,
-                  let bitmap = NSBitmapImageRep(data: tiff),
-                  let png = bitmap.representation(using: .png, properties: [:])
-            else {
-                XCTFail("Failed to render \(filename)")
+                .environment(\.colorScheme, colorScheme)
+            let hosting = NSHostingView(rootView: root)
+            hosting.frame = NSRect(origin: .zero, size: size)
+            hosting.appearance = NSAppearance(named: appearance)
+
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = hosting
+            window.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            hosting.layoutSubtreeIfNeeded()
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                XCTFail("Failed to allocate bitmapImageRep for \(filename)")
+                return
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                XCTFail("Failed to encode PNG for \(filename)")
                 return
             }
             try png.write(to: outDir.appendingPathComponent(filename))
+            window.orderOut(nil)
         }
 
-        // 1. Remote/Active Screen Share (ShareFocus + Grid Tile)
+        // Synthetic remote screen-share slide preview ("Maya Lin's screen")
+        let syntheticShareNSImage = NSImage(size: NSSize(width: 1280, height: 720), flipped: false) { rect in
+            NSColor(calibratedRed: 0.09, green: 0.11, blue: 0.15, alpha: 1.0).setFill()
+            rect.fill()
+            NSColor(calibratedRed: 0.14, green: 0.17, blue: 0.22, alpha: 1.0).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 48, y: 48, width: 1184, height: 624), xRadius: 16, yRadius: 16).fill()
+            NSColor(calibratedRed: 0.05, green: 0.65, blue: 0.72, alpha: 0.9).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 96, y: 540, width: 320, height: 72), xRadius: 12, yRadius: 12).fill()
+            NSColor(calibratedRed: 0.24, green: 0.52, blue: 0.96, alpha: 0.85).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 460, y: 540, width: 320, height: 72), xRadius: 12, yRadius: 12).fill()
+            NSColor(calibratedRed: 0.20, green: 0.75, blue: 0.55, alpha: 0.85).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 824, y: 540, width: 320, height: 72), xRadius: 12, yRadius: 12).fill()
+            NSColor(calibratedRed: 0.22, green: 0.26, blue: 0.34, alpha: 1.0).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 96, y: 120, width: 1048, height: 370), xRadius: 12, yRadius: 12).fill()
+            return true
+        }
+        let remoteSharePreview = Image(nsImage: syntheticShareNSImage)
+
+        // 1. Remote Screen Share — ShareFocus (Maya Lin's screen)
         store.showCallStage = true
         store.isCallUndocked = false
         store.isCallChatVisible = false
-        store.activeScreenShareSource = ScreenShareSourceDescriptor(id: "disp-1", kind: .display, title: "Design Roadmap")
         store.callLayoutMode = .shareFocus
-        try renderPNG(CallStageView(store: store, isUndocked: false, fixedElapsedSeconds: 125), size: CGSize(width: 1080, height: 680), scheme: .dark, filename: "01-screen-share-focus-dark.png")
+        try captureWindowPNG(
+            CallStageView(
+                store: store,
+                isUndocked: false,
+                fixedElapsedSeconds: 125,
+                previewRemoteScreenShareImage: remoteSharePreview
+            ),
+            size: CGSize(width: 1080, height: 680),
+            appearance: .darkAqua,
+            filename: "01-screen-share-focus-dark.png"
+        )
 
+        // 2. Remote Screen Share — Grid Mode with dedicated "Maya Lin's screen" tile
         store.callLayoutMode = .grid
-        try renderPNG(CallStageView(store: store, isUndocked: false, fixedElapsedSeconds: 125), size: CGSize(width: 1080, height: 680), scheme: .dark, filename: "02-screen-share-grid-tile-dark.png")
+        try captureWindowPNG(
+            CallStageView(
+                store: store,
+                isUndocked: false,
+                fixedElapsedSeconds: 125,
+                previewRemoteScreenShareImage: remoteSharePreview
+            ),
+            size: CGSize(width: 1080, height: 680),
+            appearance: .darkAqua,
+            filename: "02-screen-share-grid-tile-dark.png"
+        )
 
-        // 2. Docked Call + Col 3 In-Call Chat (Light & Dark)
-        store.activeScreenShareSource = nil
+        // 3 & 4. Docked Call + Populated Col 1 Rooms + Col 3 In-Call Chat (Light & Dark, 02:05)
+        store.callParticipants = store.callParticipants.map {
+            CallParticipantState(
+                id: $0.id,
+                name: $0.name,
+                isLocal: $0.isLocal,
+                isSpeaking: $0.isSpeaking,
+                isMuted: $0.isMuted,
+                hasCamera: $0.hasCamera,
+                hasScreenShare: false,
+                cameraVideoTrack: nil,
+                screenShareVideoTrack: nil,
+                avatarMxc: $0.avatarMxc,
+                avatarMonogram: $0.avatarMonogram,
+                avatarColorIndex: $0.avatarColorIndex
+            )
+        }
         store.callLayoutMode = .grid
         store.isCallChatVisible = true
-        try renderPNG(MessengerShellView(store: store), size: CGSize(width: 1280, height: 760), scheme: .light, filename: "03-docked-call-col3-chat-light.png")
-        try renderPNG(MessengerShellView(store: store), size: CGSize(width: 1280, height: 760), scheme: .dark, filename: "04-docked-call-col3-chat-dark.png")
+        try captureWindowPNG(
+            MessengerShellView(store: store, fixedCallElapsedSeconds: 125),
+            size: CGSize(width: 1280, height: 760),
+            appearance: .aqua,
+            filename: "03-docked-call-col3-chat-light.png"
+        )
+        try captureWindowPNG(
+            MessengerShellView(store: store, fixedCallElapsedSeconds: 125),
+            size: CGSize(width: 1280, height: 760),
+            appearance: .darkAqua,
+            filename: "04-docked-call-col3-chat-dark.png"
+        )
 
-        // 3. Undocked Call Window + Col 2 In-Call Chat (Light & Dark)
+        // 5 & 6. Undocked Call Window + Col 2 In-Call Chat (Light & Dark, 02:05)
         store.isCallUndocked = true
         store.showCallStage = false
-        try renderPNG(UndockedCallWindowView(store: store, fixedElapsedSeconds: 125), size: CGSize(width: 1040, height: 680), scheme: .light, filename: "05-undocked-call-col2-chat-light.png")
-        try renderPNG(UndockedCallWindowView(store: store, fixedElapsedSeconds: 125), size: CGSize(width: 1040, height: 680), scheme: .dark, filename: "06-undocked-call-col2-chat-dark.png")
+        try captureWindowPNG(
+            UndockedCallWindowView(store: store, fixedElapsedSeconds: 125),
+            size: CGSize(width: 1040, height: 680),
+            appearance: .aqua,
+            filename: "05-undocked-call-col2-chat-light.png"
+        )
+        try captureWindowPNG(
+            UndockedCallWindowView(store: store, fixedElapsedSeconds: 125),
+            size: CGSize(width: 1040, height: 680),
+            appearance: .darkAqua,
+            filename: "06-undocked-call-col2-chat-dark.png"
+        )
     }
     #endif
 }

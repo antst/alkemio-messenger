@@ -364,20 +364,23 @@ public struct CallStageView: View {
 
     private let fixedElapsedSeconds: UInt64?
     public let isUndocked: Bool
+    private let previewRemoteScreenShareImage: Image?
 
     public init(
         store: MessengerStore,
         isUndocked: Bool = false,
-        fixedElapsedSeconds: UInt64? = nil
+        fixedElapsedSeconds: UInt64? = nil,
+        previewRemoteScreenShareImage: Image? = nil
     ) {
         self.store = store
         self.isUndocked = isUndocked
         self.fixedElapsedSeconds = fixedElapsedSeconds
+        self.previewRemoteScreenShareImage = previewRemoteScreenShareImage
     }
 
     private var activeScreenSharePresenter: CallParticipantState? {
-        store.callParticipants.first(where: { !$0.isLocal && $0.screenShareVideoTrack != nil })
-            ?? store.callParticipants.first(where: { $0.screenShareVideoTrack != nil })
+        store.callParticipants.first(where: { !$0.isLocal && ($0.screenShareVideoTrack != nil || $0.hasScreenShare) })
+            ?? store.callParticipants.first(where: { $0.screenShareVideoTrack != nil || $0.hasScreenShare })
     }
 
     private var hasActiveScreenShare: Bool {
@@ -456,6 +459,7 @@ public struct CallStageView: View {
             hudAutoHideTask?.cancel()
             hudAutoHideTask = nil
         }
+        .preferredColorScheme(.dark)
     }
 
     // MARK: - Top Overlay Bar (No duplicate header, no second Leave button)
@@ -583,7 +587,7 @@ public struct CallStageView: View {
                         store.showCallStage = false
                     } label: {
                         HStack(spacing: 6) {
-                            ClarityIconView(.navChats, size: 14, lineWidth: 1.8)
+                            ClarityIconView(.actionChevronLeft, size: 14, lineWidth: 1.8)
                             Text(ClarityStrings.callsBackToChat)
                                 .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                         }
@@ -685,10 +689,13 @@ public struct CallStageView: View {
 
     private var screenShareGridTileLabel: String {
         if let presenter = activeScreenSharePresenter {
-            let name = normalizeCallParticipantName(rawName: presenter.name, isLocal: presenter.isLocal)
+            if presenter.isLocal {
+                return "Your screen"
+            }
+            let name = normalizeCallParticipantName(rawName: presenter.name, isLocal: false)
             return ClarityStrings.callsScreenShareTile.replacingOccurrences(of: "{name}", with: name)
         }
-        return ClarityStrings.callsScreenShareTile.replacingOccurrences(of: "{name}", with: "You")
+        return "Your screen"
     }
 
     private var screenShareGridTile: some View {
@@ -697,6 +704,12 @@ public struct CallStageView: View {
                 SwiftUIVideoView(track, layoutMode: .fit, mirrorMode: .off)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color.black)
+            } else if let previewImage = previewRemoteScreenShareImage {
+                previewImage
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
             } else {
                 Color.white.opacity(0.06)
                     .overlay {
@@ -760,25 +773,42 @@ public struct CallStageView: View {
     }
 
     private func resolveShareFocusView() -> AnyView? {
-        if let presenter = activeScreenSharePresenter, let track = presenter.screenShareVideoTrack {
+        if let presenter = activeScreenSharePresenter,
+           (presenter.screenShareVideoTrack != nil || previewRemoteScreenShareImage != nil)
+        {
             let bannerLabel: String
             if presenter.isLocal, let source = store.activeScreenShareSource {
                 bannerLabel = ClarityStrings.callsYouAreSharing.replacingOccurrences(of: "{title}", with: source.title)
+            } else if presenter.isLocal {
+                bannerLabel = "Your screen"
             } else {
-                let displayName = normalizeCallParticipantName(rawName: presenter.name, isLocal: presenter.isLocal)
-                bannerLabel = "\(displayName) is sharing"
+                let displayName = normalizeCallParticipantName(rawName: presenter.name, isLocal: false)
+                bannerLabel = ClarityStrings.callsScreenShareTile.replacingOccurrences(of: "{name}", with: displayName)
             }
             return AnyView(
                 VStack(spacing: 14) {
                     ZStack(alignment: .topLeading) {
-                        SwiftUIVideoView(track, layoutMode: screenShareFillMode ? .fill : .fit, mirrorMode: .off)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.black)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                            )
+                        if let track = presenter.screenShareVideoTrack {
+                            SwiftUIVideoView(track, layoutMode: screenShareFillMode ? .fill : .fit, mirrorMode: .off)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color.black)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                                )
+                        } else if let previewImage = previewRemoteScreenShareImage {
+                            previewImage
+                                .resizable()
+                                .aspectRatio(contentMode: screenShareFillMode ? .fill : .fit)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color.black)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                                )
+                        }
 
                         shareOverlayHeader(bannerLabel: bannerLabel, showFitToggle: true)
                     }
@@ -1177,19 +1207,13 @@ public struct CallStageView: View {
                 isActive: store.activeScreenShareSource != nil
             ) {
                 if store.activeScreenShareSource != nil {
+                    BroadcastManager.shared.requestStop()
                     Task { await store.stopScreenShare() }
                 } else {
-                    IOSReplayKitPickerLauncher.presentBroadcastPicker()
-                    Task {
-                        await store.startScreenShare(
-                            source: ScreenShareSourceDescriptor(
-                                id: "ios-screen",
-                                kind: .display,
-                                title: "Screen"
-                            ),
-                            options: store.lastScreenShareOptions
-                        )
-                    }
+                    // Display the system ReplayKit picker; LiveKitCallTransport observes
+                    // `BroadcastManager.shared.isBroadcastingPublisher` and publishes ONLY once
+                    // the user actually starts the broadcast.
+                    BroadcastManager.shared.requestActivation()
                 }
             }
             .focused($focusedHudControl, equals: .screenShare)

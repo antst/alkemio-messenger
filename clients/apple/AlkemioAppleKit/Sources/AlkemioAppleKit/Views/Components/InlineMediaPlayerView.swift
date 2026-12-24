@@ -44,6 +44,33 @@ public enum AudioSessionPlaybackPolicy {
     }
 }
 
+/// Thread-safe reference counter for active inline/lightbox playback sessions so a scrolling-away
+/// paused video cell never deactivates `AVAudioSession` while another voice note or video plays.
+public final class PlaybackAudioSessionRefCounter: @unchecked Sendable {
+    public static let shared = PlaybackAudioSessionRefCounter()
+    private let lock = NSLock()
+    private var activeCount: Int = 0
+
+    public init() {}
+
+    @discardableResult
+    public func retainPlayback() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        activeCount += 1
+        return activeCount
+    }
+
+    /// Decrements the active playback count and returns `true` ONLY when it transitions to `0`.
+    public func releasePlayback() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeCount > 0 else { return false }
+        activeCount -= 1
+        return activeCount == 0
+    }
+}
+
 /// Configures the iOS `AVAudioSession` for `.playback` so inline/lightbox video and audio play
 /// with sound even when the hardware silent switch is enabled — strictly skipped when a call is
 /// active or the session is already in `.playAndRecord`.
@@ -56,6 +83,7 @@ func configureIOSPlaybackAudioSession(isVideo: Bool, isCallActive: Bool = false)
     ) else {
         return
     }
+    _ = PlaybackAudioSessionRefCounter.shared.retainPlayback()
     do {
         try session.setCategory(.playback, mode: isVideo ? .moviePlayback : .default)
         try session.setActive(true)
@@ -66,10 +94,11 @@ func configureIOSPlaybackAudioSession(isVideo: Bool, isCallActive: Bool = false)
 }
 
 /// Deactivates the playback `AVAudioSession` off the main thread with `.notifyOthersOnDeactivation`
-/// so background music/podcasts resume cleanly — strictly skipped when in a call.
+/// ONLY when no other inline/lightbox player is active and no call is active.
 func deactivateIOSPlaybackAudioSessionAsync(isCallActive: Bool = false) {
     #if os(iOS)
-    guard !isCallActive else { return }
+    let shouldDeactivate = PlaybackAudioSessionRefCounter.shared.releasePlayback()
+    guard shouldDeactivate, !isCallActive else { return }
     DispatchQueue.global(qos: .utility).async {
         let session = AVAudioSession.sharedInstance()
         guard AudioSessionPlaybackPolicy.shouldDeactivatePlaybackSession(
@@ -192,12 +221,22 @@ public enum AVPlayableFileResolver {
             return 0
         }
         var removed = 0
+        let nowSecs = Int(Date().timeIntervalSince1970)
         for entry in entries {
             var st = stat()
             guard lstat(entry.path, &st) == 0 else { continue }
             let mode = st.st_mode & S_IFMT
-            if mode == S_IFLNK || entry.pathExtension == "part" {
+            if mode == S_IFLNK {
                 if (try? fm.removeItem(at: entry)) != nil {
+                    removed += 1
+                }
+                continue
+            }
+            if entry.pathExtension == "part" {
+                // Skip fresh `.part` files (< 60 s old) so an in-flight atomic copy is never deleted.
+                if nowSecs - Int(st.st_mtimespec.tv_sec) >= 60,
+                   (try? fm.removeItem(at: entry)) != nil
+                {
                     removed += 1
                 }
                 continue
