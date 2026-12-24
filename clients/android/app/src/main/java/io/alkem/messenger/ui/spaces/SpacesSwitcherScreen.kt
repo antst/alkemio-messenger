@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
+import io.alkem.messenger.core.formatMembersCount
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -382,9 +383,7 @@ private fun SpaceSwitcherRow(
             )
             val meta = buildList {
                 space.currentStageName?.takeIf { it.isNotBlank() }?.let { add(it) }
-                space.memberCount?.let { count ->
-                    add("$count ${ClarityStrings.spacesMembers.lowercase()}")
-                }
+                space.memberCount?.let { count -> add(formatMembersCount(count)) }
             }.joinToString(" · ")
             if (meta.isNotEmpty()) {
                 Text(

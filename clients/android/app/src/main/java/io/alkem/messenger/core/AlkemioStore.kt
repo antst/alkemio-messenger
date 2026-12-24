@@ -683,7 +683,7 @@ data class AlkemioUiState(
         membershipRequestVerbsByRequestId[requestId] ?: resolveMembershipRequestVerbs(emptyList())
 
     fun canRespondToSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
-        if (item.isRead || !isNotificationSpaceInvitation(item)) return false
+        if (!isNotificationSpaceInvitation(item)) return false
         val reqId = item.targetRequestId?.takeIf { it.isNotBlank() } ?: return false
         if (reqId in respondedRequestIds) return false
         val hydratedEvents = membershipRequestAvailableEventsByRequestId[reqId]
@@ -1296,12 +1296,7 @@ class AlkemioStore(
             if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
                 loadSpaces(refreshRemote = true)
             }
-            if (_uiState.value.activeSpaceLensId != null &&
-                _uiState.value.activeSpaceScope == SpaceScope.UPDATES &&
-                _uiState.value.activeDiscussion == null
-            ) {
-                setSpaceScope(SpaceScope.UPDATES)
-            }
+            maybeReopenSpaceUpdatesScope()
         } else if (tab == MobileRootTab.Activity &&
             _uiState.value.alkemioNotifications.isEmpty() &&
             !_uiState.value.isLoadingAlkemioNotifications
@@ -1345,12 +1340,7 @@ class AlkemioStore(
                 if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
                     loadSpaces(refreshRemote = true)
                 }
-                if (_uiState.value.activeSpaceLensId != null &&
-                    _uiState.value.activeSpaceScope == SpaceScope.UPDATES &&
-                    _uiState.value.activeDiscussion == null
-                ) {
-                    setSpaceScope(SpaceScope.UPDATES)
-                }
+                maybeReopenSpaceUpdatesScope()
             }
             TabletPrimarySection.Activity -> {
                 if (_uiState.value.alkemioNotifications.isEmpty() &&
@@ -8429,6 +8419,20 @@ class AlkemioStore(
                 activeDiscussion = if (it.activeDiscussion?.ownerTag == "wopi") null else it.activeDiscussion,
                 showPhoneDiscussionSheet = if (it.activeDiscussion?.ownerTag == "wopi") false else it.showPhoneDiscussionSheet,
             )
+        }
+        maybeReopenSpaceUpdatesScope()
+    }
+
+    private fun maybeReopenSpaceUpdatesScope() {
+        val state = _uiState.value
+        val inSpaces = state.showTabletSpaces || state.activeCompactTab == MobileRootTab.Spaces
+        if (inSpaces &&
+            state.activeSpaceLensId != null &&
+            state.activeSpaceScope == SpaceScope.UPDATES &&
+            state.activeDiscussion == null &&
+            state.activeWopiDocument == null
+        ) {
+            setSpaceScope(SpaceScope.UPDATES)
         }
     }
 

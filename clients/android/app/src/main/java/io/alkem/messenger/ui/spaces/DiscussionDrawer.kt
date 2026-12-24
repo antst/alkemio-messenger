@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
@@ -87,16 +88,19 @@ fun PhoneDiscussionBottomSheet(
     }
     val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)]
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val density = LocalDensity.current
+    val stepThresholdPx = with(density) { 48.dp.toPx() }
+    val dismissThresholdPx = with(density) { 72.dp.toPx() }
 
     fun stepDetentByDrag(totalDragY: Float) {
         when {
-            totalDragY < -48f && detentIndex < PHONE_SHEET_HEIGHT_DETENTS.lastIndex -> {
+            totalDragY < -stepThresholdPx && detentIndex < PHONE_SHEET_HEIGHT_DETENTS.lastIndex -> {
                 detentIndex += 1
             }
-            totalDragY > 48f && detentIndex > 0 -> {
+            totalDragY > stepThresholdPx && detentIndex > 0 -> {
                 detentIndex -= 1
             }
-            totalDragY > 72f && detentIndex == 0 -> {
+            totalDragY > dismissThresholdPx && detentIndex == 0 -> {
                 onDismiss()
             }
         }

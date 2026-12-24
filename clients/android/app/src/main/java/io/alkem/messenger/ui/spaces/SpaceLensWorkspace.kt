@@ -60,6 +60,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.SpaceScope
+import io.alkem.messenger.core.formatPollVotesCount
+import io.alkem.messenger.core.formatResponsesCount
 import io.alkem.messenger.core.isPollSelectionValid
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
@@ -972,7 +974,7 @@ private fun SpacePostCard(
                 ActionPill(
                     icon = ClarityIcon.SpacesOutline,
                     label = if (post.responseCount > 0u) {
-                        "${ClarityStrings.spacesReviewMode} · ${ClarityStrings.spacesResponsesCount.replace("{count}", post.responseCount.toString())}"
+                        "${ClarityStrings.spacesReviewMode} · ${formatResponsesCount(post.responseCount)}"
                     } else {
                         ClarityStrings.spacesReviewMode
                     },
@@ -1108,9 +1110,7 @@ fun PollCardModule(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            val votesText = poll.totalVotes?.let {
-                ClarityStrings.spacesPollVotesCount.replace("{count}", it.toString())
-            }
+            val votesText = poll.totalVotes?.let { formatPollVotesCount(it) }
             val metaText = buildList {
                 if (hasVoted && !hasUnsavedDraft) add(ClarityStrings.spacesPollVoted)
                 if (votesText != null) add(votesText)

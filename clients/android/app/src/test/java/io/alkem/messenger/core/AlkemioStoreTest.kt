@@ -4603,7 +4603,21 @@ class AlkemioStoreTest {
         assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
         assertEquals(acquiredWithUpdates + 1, gateway.acquiredRoomInterests.size)
 
-        // 7. selectRoom while WOPI discussion is open clears both activeDiscussion and activeWopiDocument.showDiscussion
+        // 7. Opening a WOPI doc from Continue working while on SpaceScope.UPDATES releases Updates,
+        //    and closeWopiDocument re-acquires & restores Updates cleanly!
+        val wopiContinueItem = DemoFixtureFactory.continueWorkingItems().first { it.kind == uniffi.alkemio_ffi.FfiWorkObjectKind.OFFICE_DOC }
+        store.openContinueWorkingItem(wopiContinueItem, isTablet = true)
+        runCurrent()
+        assertNull(store.uiState.value.activeDiscussion)
+        assertEquals(gateway.acquiredRoomInterests.size, gateway.releasedRoomInterests.size)
+        val acquiredBeforeCloseWopi = gateway.acquiredRoomInterests.size
+        store.closeWopiDocument()
+        advanceUntilIdle()
+        assertNotNull("Closing WOPI while on SpaceScope.UPDATES must re-open Updates room", store.uiState.value.activeDiscussion)
+        assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
+        assertEquals(acquiredBeforeCloseWopi + 1, gateway.acquiredRoomInterests.size)
+
+        // 8. selectRoom while WOPI discussion is open clears both activeDiscussion and activeWopiDocument.showDiscussion
         store.openWopiDocument(
             documentId = "doc-office-budget",
             title = "Budget.xlsx",
@@ -4620,7 +4634,7 @@ class AlkemioStoreTest {
         store.closeWopiDocument()
         advanceUntilIdle()
 
-        // 8. Open a new lease and signOut() -> releases cleanly before shutdown with exact 1-to-1 count balance
+        // 9. Open a new lease and signOut() -> releases cleanly before shutdown with exact 1-to-1 count balance
         store.openDiscussionRoom(
             roomId = "room-post-comments",
             kind = FfiRoomKind.COMMENTS,
@@ -4660,25 +4674,42 @@ class AlkemioStoreTest {
 
         assertTrue(isNotificationSpaceInvitation(spaceInvite))
         assertTrue(isNotificationSpaceInvitation(vcInvited))
-        assertTrue(isNotificationSpaceInvitation(orgInvited))
+        assertFalse("organization_invited_to_space is reused for accepted Welcome notices and must NOT show Accept/Decline", isNotificationSpaceInvitation(orgInvited))
         assertFalse("Settled admin community invitation response must NOT show Accept/Decline", isNotificationSpaceInvitation(adminCommunityResponse))
         assertFalse("Settled admin org invitation response must NOT show Accept/Decline", isNotificationSpaceInvitation(adminOrgResponse))
         assertFalse("Applications must not show Space invite Accept/Decline", isNotificationSpaceInvitation(applicationNotif))
         assertFalse("Platform invites without targetSpaceId must not show Space invite Accept/Decline", isNotificationSpaceInvitation(platformInvite))
 
-        // Inline Accept/Decline requires unread AND hydrated availableEvents containing accept/reject
+        // Read-but-unresponded Still open invitation MUST STILL show Accept/Decline (so 1s dwell timer
+        // never hides buttons); buttons hide once responded or when hydrated events lack accept/reject
         val stateWithReadAndHydrated = AlkemioUiState(
+            respondedRequestIds = setOf("req-already-responded"),
             membershipRequestAvailableEventsByRequestId = mapOf(
                 "req-open-energy-1" to listOf("accept", "cancel", "reject"),
                 "req-cancel-only" to listOf("cancel"),
             ),
         )
         assertTrue(stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite))
-        assertFalse("Read invitation must not show inline Accept/Decline", stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(isRead = true)))
+        assertTrue(
+            "Read but unresponded invitation must still show inline Accept/Decline",
+            stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(isRead = true)),
+        )
+        assertFalse(
+            "Responded invitation must hide inline Accept/Decline",
+            stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(targetRequestId = "req-already-responded")),
+        )
         assertFalse(
             "Hydrated cancel-only events must not show inline Accept/Decline",
             stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(targetRequestId = "req-cancel-only")),
         )
+
+        // Singular/plural count formatting for 1 vs 2
+        assertEquals("1 response", formatResponsesCount(1u))
+        assertEquals("2 responses", formatResponsesCount(2u))
+        assertEquals("1 vote", formatPollVotesCount(1u))
+        assertEquals("2 votes", formatPollVotesCount(2u))
+        assertEquals("1 member", formatMembersCount(1u))
+        assertEquals("2 members", formatMembersCount(2u))
 
         // Responded invitation leaves Still open and Needs you
         val readInvite = spaceInvite.copy(isRead = true)

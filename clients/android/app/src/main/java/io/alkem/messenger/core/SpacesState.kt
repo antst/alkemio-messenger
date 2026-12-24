@@ -1,5 +1,6 @@
 package io.alkem.messenger.core
 
+import io.alkem.messenger.design.ClarityStrings
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiPollContentView
 import uniffi.alkemio_ffi.FfiPollStatus
@@ -140,13 +141,13 @@ fun classifyActivityBriefing(
 private val OPEN_INVITEE_NOTIFICATION_KINDS = setOf(
     "invitation_received",
     "vc_invited",
-    "organization_invited_to_space",
 )
 
 /**
  * True ONLY for open Space invitee notifications matching exact `server-go` invitee kinds
- * (excludes settled admin response notifications such as `space_admin_community_invitation_response`
- * and `organization_admin_associate_invitation_response`, membership applications, and platform invites).
+ * (`invitation_received`, `vc_invited`). Excludes `organization_invited_to_space` (which
+ * `server-go` reuses for already-accepted `"Welcome to {scope}"` admin notices), settled admin
+ * response notifications, membership applications, and platform invites.
  */
 fun isNotificationSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
     if (item.targetRequestId.isNullOrBlank() || item.targetSpaceId.isNullOrBlank()) {
@@ -154,6 +155,15 @@ fun isNotificationSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
     }
     return item.kind.trim().lowercase() in OPEN_INVITEE_NOTIFICATION_KINDS
 }
+
+fun formatResponsesCount(count: UInt): String =
+    if (count == 1u) "1 response" else ClarityStrings.spacesResponsesCount.replace("{count}", count.toString())
+
+fun formatPollVotesCount(count: UInt): String =
+    if (count == 1u) "1 vote" else ClarityStrings.spacesPollVotesCount.replace("{count}", count.toString())
+
+fun formatMembersCount(count: UInt): String =
+    if (count == 1u) "1 member" else "$count ${ClarityStrings.spacesMembers.lowercase()}"
 
 fun hasAcceptAndRejectVerbs(availableEvents: List<String>): Boolean =
     availableEvents.any { it.equals("ACCEPT", ignoreCase = true) } &&
