@@ -107,6 +107,8 @@ Item {
         property int focusCallCount: 0
         property int leaveCallCount: 0
         property string lastCallChatMessage: ""
+        property bool failNextCallChatSend: false
+        signal callChatSendFinished(bool ok)
         function undockCallWindow() { undockCallCount += 1; activeCallUndocked = true; callSurfaceMode = "minimized" }
         function dockCallWindow() { dockCallCount += 1; activeCallUndocked = false; callSurfaceMode = "stage" }
         function focusCallWindow() { focusCallCount += 1 }
@@ -114,7 +116,13 @@ Item {
         function setCallChatVisible(v) { callChatVisible = v; if (callChatVisible) callChatUnreadCount = 0 }
         function sendCallChatMessage(txt) {
             lastCallChatMessage = txt
+            if (failNextCallChatSend) {
+                failNextCallChatSend = false
+                callChatSendFinished(false)
+                return
+            }
             callTimeline.append({ messageId: "cm-sent", senderName: "You", senderAvatarMxc: "", senderAvatarMonogram: "AM", senderAvatarColorIndex: 0, isSelf: true, timeText: "14:06", bodyPlain: txt, displayBodyPlain: txt, mediaFilename: "", mediaFriendlyLabel: "", isGroupStart: true })
+            callChatSendFinished(true)
         }
         property var callParticipants: [
             { id: "local", displayName: "You", avatarMxc: "", avatarMonogram: "AM", avatarColorIndex: 0, isLocal: true, isSpeaking: false, isMuted: false, hasCamera: false, hasScreenShare: false },
@@ -1073,10 +1081,24 @@ Item {
                 verify(undockedChat !== null && chatInput !== null && chatSendBtn !== null)
                 compare(undockedChat.visible, true)
 
+                // Opus D7: failed send MUST preserve typed composer text!
+                mockApp.failNextCallChatSend = true
+                chatInput.text = "Keep me on network error"
+                chatSendBtn.clicked()
+                compare(chatInput.text, "Keep me on network error")
+
+                // Successful send clears composer cleanly
                 chatInput.text = "Hello from undocked Col 2 chat"
                 chatSendBtn.clicked()
                 compare(mockApp.lastCallChatMessage, "Hello from undocked Col 2 chat")
                 compare(chatInput.text, "")
+
+                // Rich text code block renderer strips raw ``` fences cleanly
+                const parsed = undockedChat.parseBodyBlocks("Check snippet:\n```qml\ncolor: surfaceOwn\n```")
+                compare(parsed.length, 2)
+                compare(parsed[0].kind, "text")
+                compare(parsed[1].kind, "code")
+                compare(parsed[1].text, "color: surfaceOwn")
 
                 // OS close intercepts and calls dockCallWindow() instead of leaveCall()
                 const dockBefore = mockApp.dockCallCount

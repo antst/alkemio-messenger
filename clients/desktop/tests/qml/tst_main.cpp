@@ -241,6 +241,8 @@ public slots:
                                  new alkemio::bridge::LucideIconProvider());
         engine->addImageProvider(QStringLiteral("alkemio-media"),
                                  new StubMediaProvider());
+        engine->addImageProvider(QStringLiteral("alkemio-call-frame"),
+                                 new StubMediaProvider());
         if (!m_gapFillHarness) {
             m_gapFillHarness = std::make_unique<GapFillTimelineHarness>();
         }

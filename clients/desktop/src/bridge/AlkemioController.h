@@ -395,6 +395,7 @@ public:
     Q_INVOKABLE void setCallChatVisible(bool visible);
     Q_INVOKABLE void sendCallChatMessage(const QString &text);
     Q_INVOKABLE void setRemoteScreenShareForDemo(const QString &participantId, bool sharing);
+    Q_INVOKABLE void setCallChatUnreadCountForDemo(int count);
     Q_INVOKABLE void toggleCallMic();
     Q_INVOKABLE void toggleCallCamera();
     Q_INVOKABLE void setCallLayoutMode(const QString &mode);
@@ -506,6 +507,7 @@ signals:
     void activeThreadChanged();
     void callStateChanged();
     void callChatChanged();
+    void callChatSendFinished(bool ok);
     void focusCallWindowRequested();
     void callElapsedChanged();
     void incomingCallChanged();

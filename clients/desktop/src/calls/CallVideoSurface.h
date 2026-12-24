@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QImage>
 #include <QMutex>
 #include <QObject>
 #include <QPointer>
@@ -55,6 +56,10 @@ public:
 
     /// Total valid frames accepted for this stream (for diagnostics and automated tests).
     Q_INVOKABLE quint64 streamFrameCount(const QString &participantId, bool isScreenShare) const;
+
+    /// Returns a CPU QImage snapshot of the latest active frame (used by the software-renderer
+    /// fallback image provider when QQuickWindow runs without GPU RHI).
+    QImage latestFrameImage(const QString &participantId, bool isScreenShare) const;
 
     /// Push a tightly packed or strided RGBA8888 / BGRA8888 frame from any thread.
     /// Returns true if accepted and queued for presentation.

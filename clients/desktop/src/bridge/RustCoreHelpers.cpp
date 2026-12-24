@@ -267,22 +267,30 @@ RustCoreHelpers::CallLayoutTransitionDto RustCoreHelpers::reconcileCallLayoutFor
         .preShareLayout = fromCppLayout(t.pre_share_layout),
     };
 #else
+    const bool hasNormalizedPre =
+        hasPreShareLayout && (preShareLayout != CallLayoutMode::ShareFocus);
     if (hasActiveShare) {
         if (!hadActiveShare || presenterChanged) {
-            const CallLayoutMode saved = hasPreShareLayout
-                ? preShareLayout
-                : (currentLayout == CallLayoutMode::ShareFocus ? CallLayoutMode::Grid : currentLayout);
-            return CallLayoutTransitionDto{CallLayoutMode::ShareFocus, true, saved};
+            if (currentLayout == CallLayoutMode::ShareFocus) {
+                return CallLayoutTransitionDto{
+                    CallLayoutMode::ShareFocus,
+                    hasNormalizedPre,
+                    hasNormalizedPre ? preShareLayout : CallLayoutMode::Grid,
+                };
+            }
+            return CallLayoutTransitionDto{CallLayoutMode::ShareFocus, true, currentLayout};
         }
-        return CallLayoutTransitionDto{currentLayout, hasPreShareLayout, preShareLayout};
+        return CallLayoutTransitionDto{
+            currentLayout,
+            hasNormalizedPre,
+            hasNormalizedPre ? preShareLayout : CallLayoutMode::Grid,
+        };
     }
-    if (hadActiveShare) {
-        const CallLayoutMode restored = hasPreShareLayout
-            ? preShareLayout
-            : (currentLayout == CallLayoutMode::ShareFocus ? CallLayoutMode::Grid : currentLayout);
-        return CallLayoutTransitionDto{restored, false, CallLayoutMode::Grid};
-    }
-    return CallLayoutTransitionDto{currentLayout, false, CallLayoutMode::Grid};
+    const CallLayoutMode nextLayout =
+        (currentLayout == CallLayoutMode::ShareFocus)
+            ? (hasNormalizedPre ? preShareLayout : CallLayoutMode::Grid)
+            : currentLayout;
+    return CallLayoutTransitionDto{nextLayout, false, CallLayoutMode::Grid};
 #endif
 }
 

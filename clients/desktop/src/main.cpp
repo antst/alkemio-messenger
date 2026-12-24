@@ -15,8 +15,10 @@
 #include <QImage>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickImageProvider>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QUrl>
 #include <QStandardPaths>
 #include <QTimer>
 #include <iostream>
@@ -148,11 +150,38 @@ int main(int argc, char *argv[]) {
     const bool startMinimized = cli.minimized && controller.trayAvailable();
 
     alkemio::board::registerBoardQmlTypes();
+
+    class CallVideoFrameImageProvider final : public QQuickImageProvider {
+    public:
+        explicit CallVideoFrameImageProvider(alkemio::calls::CallVideoHub *hub)
+            : QQuickImageProvider(QQuickImageProvider::Image), m_hub(hub) {}
+        QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override {
+            if (!m_hub) return {};
+            const QString withoutQuery = id.section(QLatin1Char('?'), 0, 0);
+            const QString kind = withoutQuery.section(QLatin1Char('/'), 0, 0);
+            const QString encodedParticipant = withoutQuery.section(QLatin1Char('/'), 1);
+            const QString participantId = QUrl::fromPercentEncoding(encodedParticipant.toUtf8());
+            const bool isScreen = (kind == QLatin1String("screen"));
+            QImage img = m_hub->latestFrameImage(participantId, isScreen);
+            if (!img.isNull() && requestedSize.isValid() && !requestedSize.isEmpty()) {
+                img = img.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+            if (size) {
+                *size = img.size();
+            }
+            return img;
+        }
+    private:
+        alkemio::calls::CallVideoHub *m_hub = nullptr;
+    };
+
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("alkemio-media"),
                             new alkemio::bridge::MediaImageProvider(controller.backend()));
     engine.addImageProvider(QStringLiteral("alkemio-icon"),
                             new alkemio::bridge::LucideIconProvider());
+    engine.addImageProvider(QStringLiteral("alkemio-call-frame"),
+                            new CallVideoFrameImageProvider(controller.videoHub()));
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioApp"), &controller);
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialScene"), scene);
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialWidth"), initialWidth);

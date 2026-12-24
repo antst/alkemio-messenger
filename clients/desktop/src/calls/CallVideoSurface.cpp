@@ -87,6 +87,23 @@ quint64 CallVideoHub::streamFrameCount(const QString &participantId, bool isScre
     return it != m_streams.end() ? it->second.frameCount : 0;
 }
 
+QImage CallVideoHub::latestFrameImage(const QString &participantId, bool isScreenShare) const {
+    if (participantId.trimmed().isEmpty()) {
+        return {};
+    }
+    const std::string keyUtf8 = makeStreamKey(participantId, isScreenShare).toStdString();
+    QVideoFrame frame;
+    {
+        QMutexLocker locker(&m_mutex);
+        const auto it = m_streams.find(keyUtf8);
+        if (it == m_streams.end() || !it->second.active || !it->second.latestFrame.isValid()) {
+            return {};
+        }
+        frame = it->second.latestFrame;
+    }
+    return frame.toImage();
+}
+
 bool CallVideoHub::pushRgbaFrame(const QString &participantId,
                                  bool isScreenShare,
                                  int width,

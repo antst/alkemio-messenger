@@ -12,6 +12,64 @@ Rectangle {
     property var appController: null
     property bool isUndocked: false
 
+    function escapeHtml(raw) {
+        return raw.replace(/&/g, "&amp;")
+                  .replace(/</g, "&lt;")
+                  .replace(/>/g, "&gt;")
+                  .replace(/"/g, "&quot;")
+    }
+
+    function formatInlineRichText(raw) {
+        let s = escapeHtml(raw)
+        // Inline code spans `code`
+        const codeBg = ClarityTokens.dark ? "#2A2F36" : "#E8EDF2"
+        s = s.replace(/`([^`\n]+)`/g, function(_, code) {
+            return "<span style=\"font-family:monospace;background-color:" + codeBg + ";\">&nbsp;" + code + "&nbsp;</span>"
+        })
+        // Bold **text**
+        s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+        // Italic *text*
+        s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
+        // Clickable https:// / http:// links
+        const linkColor = ClarityTokens.accent.toString()
+        s = s.replace(/(https?:\/\/[^\s<]+)/g, function(url) {
+            return "<a href=\"" + url + "\" style=\"color:" + linkColor + ";text-decoration:underline;\">" + url + "</a>"
+        })
+        return s.replace(/\r?\n/g, "<br/>")
+    }
+
+    function parseBodyBlocks(shown) {
+        if (!shown || shown.length === 0) return []
+        const blocks = []
+        const fenceRe = /```[^\n]*\n([\s\S]*?)```/g
+        let lastIdx = 0
+        let m
+        while ((m = fenceRe.exec(shown)) !== null) {
+            const before = shown.slice(lastIdx, m.index).trim()
+            if (before.length > 0) {
+                const paras = before.split(/\r?\n[ \t]*\r?\n/)
+                for (let i = 0; i < paras.length; ++i) {
+                    const p = paras[i].trim()
+                    if (p.length > 0) blocks.push({ kind: "text", text: p })
+                }
+            }
+            const codeText = (m[1] || "").replace(/\r?\n$/, "")
+            if (codeText.length > 0) {
+                blocks.push({ kind: "code", text: codeText })
+            }
+            lastIdx = fenceRe.lastIndex
+        }
+        const tail = shown.slice(lastIdx).trim()
+        if (tail.length > 0) {
+            const paras = tail.split(/\r?\n[ \t]*\r?\n/)
+            for (let i = 0; i < paras.length; ++i) {
+                const p = paras[i].trim()
+                if (p.length > 0) blocks.push({ kind: "text", text: p })
+            }
+        }
+        return blocks
+    }
+
     color: ClarityTokens.surfaceCanvas
 
     // Left hairline divider separating CallStage from In-Call Chat
@@ -144,6 +202,11 @@ Rectangle {
                     required property string mediaFriendlyLabel
                     required property bool isGroupStart
 
+                    readonly property string primaryText: displayBodyPlain.length > 0 ? displayBodyPlain : bodyPlain
+                    readonly property var bodyBlocks: root.parseBodyBlocks(primaryText)
+                    readonly property bool isAttachmentOnly: bodyBlocks.length === 0 &&
+                        (mediaFilename.length > 0 || mediaFriendlyLabel.length > 0)
+
                     width: ListView.view ? ListView.view.width : 300
                     height: msgBox.implicitHeight + ClarityTokens.space_s4
 
@@ -155,7 +218,7 @@ Rectangle {
                         anchors.rightMargin: ClarityTokens.space_s12
                         radius: ClarityTokens.radius_r10
                         color: callMsgDelegate.isSelf ? ClarityTokens.surfaceOwn : "transparent"
-                        implicitHeight: msgCol.implicitHeight + ClarityTokens.space_s12
+                        implicitHeight: msgCol.implicitHeight + ClarityTokens.space_s16
 
                         RowLayout {
                             id: msgCol
@@ -183,7 +246,7 @@ Rectangle {
 
                             ColumnLayout {
                                 Layout.fillWidth: true
-                                spacing: 2
+                                spacing: ClarityTokens.space_s4
 
                                 RowLayout {
                                     visible: callMsgDelegate.isGroupStart
@@ -201,27 +264,82 @@ Rectangle {
 
                                     Text {
                                         text: callMsgDelegate.timeText
-                                        color: ClarityTokens.textTertiary
+                                        color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                     }
                                 }
 
-                                Text {
-                                    readonly property string primaryText: callMsgDelegate.displayBodyPlain.length > 0
-                                        ? callMsgDelegate.displayBodyPlain
-                                        : callMsgDelegate.bodyPlain
-                                    readonly property bool isAttachmentFallback: primaryText.length === 0
+                                // Rich-text paragraphs & styled code blocks (identical to main timeline, zero raw fences)
+                                ColumnLayout {
+                                    visible: callMsgDelegate.bodyBlocks.length > 0
                                     Layout.fillWidth: true
-                                    text: !isAttachmentFallback
-                                          ? primaryText
-                                          : (callMsgDelegate.mediaFilename.length > 0
-                                             ? ("📎 " + callMsgDelegate.mediaFilename)
-                                             : (callMsgDelegate.mediaFriendlyLabel.length > 0
-                                                ? callMsgDelegate.mediaFriendlyLabel
-                                                : ""))
-                                    color: isAttachmentFallback ? ClarityTokens.textSecondary : ClarityTokens.textPrimary
+                                    spacing: ClarityTokens.space_s4
+
+                                    Repeater {
+                                        model: callMsgDelegate.bodyBlocks
+
+                                        Item {
+                                            required property var modelData
+                                            readonly property bool isCode: modelData.kind === "code"
+                                            Layout.fillWidth: true
+                                            implicitHeight: isCode ? codeCard.implicitHeight : richPara.implicitHeight
+
+                                            Text {
+                                                id: richPara
+                                                visible: !parent.isCode
+                                                width: parent.width
+                                                textFormat: Text.RichText
+                                                text: parent.isCode ? "" : root.formatInlineRichText(parent.modelData.text)
+                                                color: ClarityTokens.textPrimary
+                                                linkColor: ClarityTokens.accent
+                                                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                                wrapMode: Text.Wrap
+                                                onLinkActivated: (link) => {
+                                                    if (root.appController && typeof root.appController.openExternalUrl === "function") {
+                                                        root.appController.openExternalUrl(link)
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                id: codeCard
+                                                objectName: "inCallChatCodeBlock"
+                                                visible: parent.isCode
+                                                width: parent.width
+                                                implicitHeight: codeTxt.implicitHeight + ClarityTokens.space_s12
+                                                radius: ClarityTokens.radius_r6
+                                                color: callMsgDelegate.isSelf ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceRaised
+                                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                                border.color: ClarityTokens.separator
+
+                                                Text {
+                                                    id: codeTxt
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    anchors.leftMargin: ClarityTokens.space_s8
+                                                    anchors.rightMargin: ClarityTokens.space_s8
+                                                    text: parent.parent.isCode ? parent.parent.modelData.text : ""
+                                                    color: ClarityTokens.textPrimary
+                                                    font.family: Qt.platform.os === "windows" ? "Consolas" : "monospace"
+                                                    font.pixelSize: ClarityTokens.fontSize_mono
+                                                    wrapMode: Text.WrapAnywhere
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Attachment fallback when a message carries only media/file
+                                Text {
+                                    visible: callMsgDelegate.isAttachmentOnly
+                                    Layout.fillWidth: true
+                                    text: callMsgDelegate.mediaFilename.length > 0
+                                          ? ("📎 " + callMsgDelegate.mediaFilename)
+                                          : callMsgDelegate.mediaFriendlyLabel
+                                    color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_bodySmall
-                                    font.italic: isAttachmentFallback
+                                    font.italic: true
                                     wrapMode: Text.Wrap
                                 }
                             }
@@ -240,12 +358,12 @@ Rectangle {
                 text: ClarityStrings.format(ClarityStrings.composerPlaceholderChat, {
                     name: (root.appController && root.appController.callRoomTitle) ? root.appController.callRoomTitle : ClarityStrings.callsChat
                 })
-                color: ClarityTokens.textTertiary
+                color: ClarityTokens.textSecondary
                 font.pixelSize: ClarityTokens.fontSize_secondary
             }
         }
 
-        // Bottom Call-Room Composer
+        // Bottom Call-Room Composer (Opus D7: clears input ONLY on confirmed send, preserving text on error)
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(120, Math.max(56, composerRow.implicitHeight + ClarityTokens.space_s16))
@@ -259,19 +377,31 @@ Rectangle {
                 color: ClarityTokens.separator
             }
 
+            Connections {
+                target: root.appController
+                ignoreUnknownSignals: true
+                function onCallChatSendFinished(ok) {
+                    composerRow.sending = false
+                    if (ok) {
+                        callChatInput.text = ""
+                        callChatListView.pinnedToBottom = true
+                        Qt.callLater(callChatListView.pinIfSticky)
+                    }
+                }
+            }
+
             RowLayout {
                 id: composerRow
+                property bool sending: false
                 anchors.fill: parent
                 anchors.margins: ClarityTokens.space_s12
                 spacing: ClarityTokens.space_s8
 
                 function submitMessage() {
                     const trimmed = callChatInput.text.trim()
-                    if (trimmed.length === 0 || !root.appController) return
+                    if (trimmed.length === 0 || !root.appController || sending) return
+                    sending = true
                     root.appController.sendCallChatMessage(trimmed)
-                    callChatInput.text = ""
-                    callChatListView.pinnedToBottom = true
-                    Qt.callLater(callChatListView.pinIfSticky)
                 }
 
                 TextField {
@@ -283,7 +413,7 @@ Rectangle {
                         name: (root.appController && root.appController.callRoomTitle) ? root.appController.callRoomTitle : ClarityStrings.callsChat
                     })
                     color: ClarityTokens.textPrimary
-                    placeholderTextColor: ClarityTokens.textTertiary
+                    placeholderTextColor: ClarityTokens.textSecondary
                     font.pixelSize: ClarityTokens.fontSize_bodySmall
                     leftPadding: ClarityTokens.space_s12
                     rightPadding: ClarityTokens.space_s12
@@ -303,7 +433,7 @@ Rectangle {
                     implicitWidth: 36
                     implicitHeight: 36
                     cornerRadius: 18
-                    enabled: callChatInput.text.trim().length > 0
+                    enabled: !composerRow.sending && callChatInput.text.trim().length > 0
                     iconSource: ClarityIcons.composerSend
                     accessibleLabel: ClarityStrings.a11ySendMessage
                     onClicked: composerRow.submitMessage()

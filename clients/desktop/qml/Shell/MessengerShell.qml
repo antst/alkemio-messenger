@@ -206,6 +206,7 @@ Item {
         root.appController.joinRoomCall("room-core-team", false)
         root.appController.setCallElapsedSecondsForDemo(315)
         root.appController.setRemoteScreenShareForDemo("actor-maya", true)
+        root.appController.setCallChatUnreadCountForDemo(2)
     }
 
     function showVisualQaCallGridShareTile() {
@@ -216,6 +217,7 @@ Item {
         root.appController.setCallElapsedSecondsForDemo(322)
         root.appController.setRemoteScreenShareForDemo("actor-maya", true)
         root.appController.setCallLayoutMode("grid")
+        root.appController.setCallChatUnreadCountForDemo(2)
     }
 
     function showVisualQaCallDockedChat() {
@@ -749,7 +751,9 @@ Item {
 
                                             Text {
                                                 text: chatRowDelegate.timestampText
-                                                color: ClarityTokens.textTertiary
+                                                color: chatRowDelegate.isSelected
+                                                       ? (ClarityTokens.dark ? ClarityTokens.textSecondary : "#38434D")
+                                                       : ClarityTokens.textTertiary
                                                 font.pixelSize: ClarityTokens.fontSize_caption
                                             }
                                         }
@@ -795,7 +799,9 @@ Item {
                                                     return chatRowDelegate.preview
                                                 }
                                                 color: {
-                                                    if (chatRowDelegate.hasActiveCall) return ClarityTokens.success
+                                                    if (chatRowDelegate.hasActiveCall) {
+                                                        return ClarityTokens.dark ? ClarityTokens.success : "#126B38"
+                                                    }
                                                     if (chatRowDelegate.isTyping) return ClarityTokens.accent
                                                     if (chatRowDelegate.unreadCount > 0 && !chatRowDelegate.isMuted) return ClarityTokens.textPrimary
                                                     return ClarityTokens.textSecondary

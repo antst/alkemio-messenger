@@ -36,6 +36,9 @@ Rectangle {
     readonly property int callChatUnread: (appController && appController.callChatUnreadCount > 0) ? appController.callChatUnreadCount : 0
     readonly property var videoHub: (appController && appController.callVideoHub) ? appController.callVideoHub : null
     readonly property var mediaDevices: (appController && appController.mediaDevices) ? appController.mediaDevices : null
+    // CallStage always sits on dark `surfaceStage` (#0E0F11), so pin live status & speaking-ring
+    // green to dark-stage contrast even when the outer app theme is Light.
+    readonly property color stageSuccess: "#3DD68C"
     property int videoStreamEpoch: 0
 
     function openDeviceFlyout() {
@@ -186,7 +189,7 @@ Rectangle {
             radius: tile.radius
             color: "transparent"
             border.width: 2
-            border.color: ClarityTokens.success
+            border.color: root.stageSuccess
             opacity: tile.speaking ? 1.0 : 0.0
 
             Behavior on opacity {
@@ -242,7 +245,7 @@ Rectangle {
                     Layout.preferredWidth: 8
                     Layout.preferredHeight: 8
                     radius: 4
-                    color: ClarityTokens.success
+                    color: root.stageSuccess
                 }
 
                 Text {
@@ -560,8 +563,20 @@ Rectangle {
                     id: gridShareVideoOut
                     objectName: "callGridShareVideoOutput"
                     anchors.fill: parent
-                    visible: gridShareTile.hasLiveShareVideo
+                    visible: gridShareTile.hasLiveShareVideo && GraphicsInfo.api !== GraphicsInfo.Software
                     fillMode: VideoOutput.PreserveAspectFit
+                }
+
+                // Software-scenegraph fallback (e.g. offscreen QA or non-RHI Linux VMs)
+                Image {
+                    anchors.fill: parent
+                    visible: gridShareTile.hasLiveShareVideo && GraphicsInfo.api === GraphicsInfo.Software
+                    fillMode: Image.PreserveAspectFit
+                    cache: false
+                    smooth: true
+                    source: visible && root.sharingParticipantId.length > 0
+                            ? ("image://alkemio-call-frame/screen/" + encodeURIComponent(root.sharingParticipantId) + "?e=" + root.videoStreamEpoch)
+                            : ""
                 }
 
                 // Calm centered icon when awaiting first frame (bottom-left chip owns the presenter label)
@@ -751,8 +766,20 @@ Rectangle {
                     id: shareVideoOut
                     objectName: "callShareVideoOutput"
                     anchors.fill: parent
-                    visible: shareStageFrame.hasLiveShareVideo
+                    visible: shareStageFrame.hasLiveShareVideo && GraphicsInfo.api !== GraphicsInfo.Software
                     fillMode: VideoOutput.PreserveAspectFit
+                }
+
+                // Software-scenegraph fallback (e.g. offscreen QA or non-RHI Linux VMs)
+                Image {
+                    anchors.fill: parent
+                    visible: shareStageFrame.hasLiveShareVideo && GraphicsInfo.api === GraphicsInfo.Software
+                    fillMode: Image.PreserveAspectFit
+                    cache: false
+                    smooth: true
+                    source: visible && root.sharingParticipantId.length > 0
+                            ? ("image://alkemio-call-frame/screen/" + encodeURIComponent(root.sharingParticipantId) + "?e=" + root.videoStreamEpoch)
+                            : ""
                 }
 
                 ColumnLayout {
@@ -793,15 +820,16 @@ Rectangle {
                         Layout.alignment: Qt.AlignHCenter
                         text: root.isSharing
                               ? qsTr("Everyone in this call can see your shared screen")
-                              : qsTr("Waiting for shared screen video frames…")
+                              : qsTr("Connecting shared screen…")
                         color: "#A3ACB5"
                         font.pixelSize: ClarityTokens.fontSize_secondary
                     }
                 }
 
-                // Bottom-left presenter badge shown when viewing a remote share stream
+                // Bottom-left presenter badge shown ONLY when live remote video is visible
+                // (avoids duplicating the presenter name while the centered connecting card is shown)
                 Rectangle {
-                    visible: !root.isSharing && root.hasActiveShare
+                    visible: shareStageFrame.hasLiveShareVideo && !root.isSharing && root.hasActiveShare
                     anchors.left: parent.left
                     anchors.bottom: parent.bottom
                     anchors.margins: ClarityTokens.space_s12

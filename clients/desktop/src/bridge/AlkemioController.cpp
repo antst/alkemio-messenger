@@ -3684,10 +3684,12 @@ void AlkemioController::setCallChatVisible(bool visible) {
 
 void AlkemioController::sendCallChatMessage(const QString &text) {
     if (!m_backend || !m_callSession.active || m_callSession.roomId.isEmpty()) {
+        emit callChatSendFinished(false);
         return;
     }
     const QString trimmed = text.trimmed();
     if (trimmed.isEmpty()) {
+        emit callChatSendFinished(false);
         return;
     }
     const QString targetRoomId = m_callSession.roomId;
@@ -3702,12 +3704,14 @@ void AlkemioController::sendCallChatMessage(const QString &text) {
             }
             if (!res.isOk()) {
                 self->showErrorToast(*res.error);
+                emit self->callChatSendFinished(false);
                 return;
             }
             if (self->m_callSession.active && callGen == self->m_callGen &&
                 self->m_callSession.roomId == targetRoomId) {
                 self->refreshCallTimeline(/*fetchHistoryIfEmpty=*/false);
             }
+            emit self->callChatSendFinished(true);
         });
 }
 
@@ -3726,8 +3730,100 @@ void AlkemioController::setRemoteScreenShareForDemo(const QString &participantId
             break;
         }
     }
+    if (!targetId.isEmpty()) {
+        if (sharing) {
+            // Feed a crisp 16:9 (1280x720) synthetic slide/dashboard frame into CallVideoHub
+            // so Visual QA verifies true 16:9 aspect ratio, letterboxing, and real VideoOutput path.
+            constexpr int w = 1280;
+            constexpr int h = 720;
+            QByteArray rgba(w * h * 4, Qt::Uninitialized);
+            auto *dst = reinterpret_cast<std::uint8_t *>(rgba.data());
+            auto fillRect = [dst, w, h](int x0, int y0, int rw, int rh,
+                                  std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+                const int x1 = qMin(w, x0 + rw);
+                const int y1 = qMin(h, y0 + rh);
+                for (int y = qMax(0, y0); y < y1; ++y) {
+                    std::uint8_t *row = dst + (y * w + qMax(0, x0)) * 4;
+                    for (int x = qMax(0, x0); x < x1; ++x) {
+                        row[0] = r;
+                        row[1] = g;
+                        row[2] = b;
+                        row[3] = 255;
+                        row += 4;
+                    }
+                }
+            };
+            // Calm dark-slate slide canvas + top chrome + left nav + KPI cards + bar chart
+            fillRect(0, 0, w, h, 20, 24, 31);
+            fillRect(0, 0, w, 56, 28, 34, 44);
+            fillRect(24, 20, 14, 14, 217, 72, 65);
+            fillRect(48, 20, 14, 14, 232, 168, 56);
+            fillRect(72, 20, 14, 14, 61, 214, 140);
+            fillRect(112, 18, 240, 20, 52, 62, 76);
+            // Left sidebar rail in shared app
+            fillRect(0, 56, 220, h - 56, 24, 29, 37);
+            fillRect(24, 84, 152, 16, 46, 196, 218);
+            fillRect(24, 120, 130, 12, 74, 86, 102);
+            fillRect(24, 148, 164, 12, 74, 86, 102);
+            fillRect(24, 176, 118, 12, 74, 86, 102);
+            // Main hero metric cards
+            fillRect(256, 84, 300, 140, 31, 38, 49);
+            fillRect(280, 108, 120, 14, 110, 124, 142);
+            fillRect(280, 144, 180, 34, 46, 196, 218);
+            fillRect(580, 84, 300, 140, 31, 38, 49);
+            fillRect(604, 108, 130, 14, 110, 124, 142);
+            fillRect(604, 144, 160, 34, 61, 214, 140);
+            fillRect(904, 84, 340, 140, 31, 38, 49);
+            fillRect(928, 108, 150, 14, 110, 124, 142);
+            fillRect(928, 144, 210, 34, 177, 151, 252);
+            // Lower roadmap / chart panel
+            fillRect(256, 252, 988, 420, 27, 33, 43);
+            fillRect(288, 284, 260, 18, 226, 232, 240);
+            fillRect(288, 316, 420, 10, 110, 124, 142);
+            // Bar chart columns
+            const int barHeights[8] = {120, 175, 145, 220, 255, 195, 270, 240};
+            for (int i = 0; i < 8; ++i) {
+                const int bx = 310 + i * 110;
+                const int bh = barHeights[i];
+                const int by = 636 - bh;
+                const bool highlight = (i == 4 || i == 6);
+                fillRect(bx, by, 64, bh,
+                         highlight ? 46 : 42,
+                         highlight ? 196 : 118,
+                         highlight ? 218 : 138);
+            }
+            m_callVideoHub.pushRgbaFrame(
+                targetId, /*isScreenShare=*/true, w, h, w * 4,
+                dst, static_cast<std::size_t>(rgba.size()), /*isBgra=*/false);
+            // Re-push once after initial QQuickWindow exposure so offscreen QVideoSink uploads the frame.
+            const std::uint64_t callGen = m_callGen;
+            QPointer<AlkemioController> self(this);
+            QTimer::singleShot(120, this, [self, callGen, targetId, rgba]() {
+                if (!self || callGen != self->m_callGen || !self->m_callSession.active) {
+                    return;
+                }
+                const auto *bytes = reinterpret_cast<const std::uint8_t *>(rgba.constData());
+                self->m_callVideoHub.pushRgbaFrame(
+                    targetId, /*isScreenShare=*/true, w, h, w * 4,
+                    bytes, static_cast<std::size_t>(rgba.size()), /*isBgra=*/false);
+            });
+        } else {
+            m_callVideoHub.clearStream(targetId, /*isScreenShare=*/true);
+        }
+    }
     reconcileScreenShareLayout(m_callSession.participants, m_callSession.isScreenSharing);
     emit callStateChanged();
+}
+
+void AlkemioController::setCallChatUnreadCountForDemo(int count) {
+    if (!m_backend || !m_backend->isSimulatedCallsBackend() || !m_callSession.active || m_callChatVisible) {
+        return;
+    }
+    const int clamped = qMax(0, count);
+    if (m_callChatUnreadCount != clamped) {
+        m_callChatUnreadCount = clamped;
+        emit callChatChanged();
+    }
 }
 
 void AlkemioController::toggleCallMic() {
