@@ -653,6 +653,7 @@ fun InlineAudioPlayerCard(
 fun UrlPreviewCard(
     preview: FfiUrlPreview,
     isInsideOwnPanel: Boolean,
+    onOpenLink: ((String) -> Unit)? = null,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
@@ -668,7 +669,14 @@ fun UrlPreviewCard(
             .clip(shape)
             .background(cardBg)
             .border(1.dp, colors.separator, shape)
-            .clickable { openSafeBrowserUrl(context, preview.canonicalUrl.ifBlank { preview.url }) },
+            .clickable {
+                val targetUrl = preview.canonicalUrl.ifBlank { preview.url }
+                if (onOpenLink != null) {
+                    onOpenLink(targetUrl)
+                } else {
+                    openSafeBrowserUrl(context, targetUrl)
+                }
+            },
     ) {
         Box(
             modifier = Modifier

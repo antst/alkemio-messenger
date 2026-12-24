@@ -80,6 +80,7 @@ import io.alkem.messenger.core.InspectorMode
 import io.alkem.messenger.core.MobileRootTab
 import io.alkem.messenger.core.SessionState
 import io.alkem.messenger.core.TabletPrimarySection
+import io.alkem.messenger.core.UnifiedDocumentTarget
 import io.alkem.messenger.design.AlkemioAppMark
 import io.alkem.messenger.design.AlkemioClarityTheme
 import io.alkem.messenger.design.ClarityAvatar
@@ -104,6 +105,7 @@ import io.alkem.messenger.ui.call.MinimizedCallBubble
 import io.alkem.messenger.ui.chats.ChatListPane
 import io.alkem.messenger.ui.collab.CollaboraOfficeScreen
 import io.alkem.messenger.ui.collab.MemoEditorScreen
+import io.alkem.messenger.ui.collab.PdfDocumentScreen
 import io.alkem.messenger.ui.collab.WhiteboardViewerScreen
 import io.alkem.messenger.ui.inspector.InspectorPanel
 import io.alkem.messenger.ui.media.MediaLightboxOverlay
@@ -339,30 +341,8 @@ private fun SignedInAdaptiveWorkspace(
     }
 
     fun openDocumentTarget(target: FfiNotificationDocumentTarget) {
-        val isWhiteboard = target.kind == DocumentKind.WHITEBOARD
-        val boardIntent = if (isTabletDevice) {
-            uniffi.alkemio_ffi.DocumentIntent.EDIT
-        } else {
-            uniffi.alkemio_ffi.DocumentIntent.VIEW
-        }
-        if (breakpoint.isCompact || uiState.isDemoMode) {
-            if (isWhiteboard) {
-                store.openWhiteboardDocument(
-                    documentId = target.id,
-                    title = target.title,
-                    browserUrl = target.url,
-                    openInlineInPhoneShell = true,
-                    intent = boardIntent,
-                )
-            } else {
-                store.openMemoDocument(
-                    documentId = target.id,
-                    title = target.title,
-                    browserUrl = target.url,
-                    openInlineInPhoneShell = true,
-                )
-            }
-        } else {
+        val isMemoOrBoard = target.kind == DocumentKind.MEMO || target.kind == DocumentKind.WHITEBOARD
+        if (isMemoOrBoard && !breakpoint.isCompact && !uiState.isDemoMode) {
             // Android tablet (`sw >= 600dp`): launch dedicated DocumentActivity (1 Recents entry per doc).
             val intent = DocumentActivity.createLaunchIntent(
                 context = context,
@@ -371,25 +351,20 @@ private fun SignedInAdaptiveWorkspace(
                 url = target.url,
                 kind = target.kind,
             )
-            runCatching { context.startActivity(intent) }.onFailure {
-                if (isWhiteboard) {
-                    store.openWhiteboardDocument(
-                        documentId = target.id,
-                        title = target.title,
-                        browserUrl = target.url,
-                        openInlineInPhoneShell = true,
-                        intent = boardIntent,
-                    )
-                } else {
-                    store.openMemoDocument(
-                        documentId = target.id,
-                        title = target.title,
-                        browserUrl = target.url,
-                        openInlineInPhoneShell = true,
-                    )
-                }
-            }
+            val launched = runCatching { context.startActivity(intent) }.isSuccess
+            if (launched) return
         }
+        store.openDocument(
+            target = UnifiedDocumentTarget(
+                id = target.id,
+                kind = target.kind,
+                title = target.title,
+                url = target.url,
+                discussionRoomId = target.discussionRoomId,
+                returnTitle = ClarityStrings.navActivity,
+            ),
+            isTablet = isTabletDevice,
+        )
     }
 
     fun openNotificationTarget(
@@ -406,7 +381,7 @@ private fun SignedInAdaptiveWorkspace(
             return
         }
         when {
-            docTarget != null && (docTarget.kind == DocumentKind.MEMO || docTarget.kind == DocumentKind.WHITEBOARD) ->
+            docTarget != null && docTarget.kind != DocumentKind.OTHER ->
                 openDocumentTarget(docTarget)
             !item.targetRoomId.isNullOrBlank() && !item.targetMessageId.isNullOrBlank() ->
                 store.openNotificationCommentContext(
@@ -425,10 +400,14 @@ private fun SignedInAdaptiveWorkspace(
                 val chatRoomId = store.resolveNotificationChatRoomId(item)
                 when {
                     chatRoomId != null -> store.openChatFromNotification(chatRoomId, item.id)
-                    fallbackUrl != null -> openSafeBrowserUrl(context, fallbackUrl)
+                    fallbackUrl != null -> store.openLink(fallbackUrl, isTablet = isTabletDevice)
                 }
             }
         }
+    }
+
+    val handleOpenLink: (String) -> Unit = { rawUrl ->
+        store.openLink(rawUrl, isTablet = isTabletDevice)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -536,6 +515,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onRequestMedia = { mxc, full, r -> store.requestMedia(mxc, full, r) },
                                         onCancelMediaTransfer = { store.cancelMediaTransfer(it) },
                                         onRequestUrlPreview = { store.requestUrlPreview(it) },
+                                        onOpenLink = handleOpenLink,
                                         onForwardMessage = { store.setForwardingMessage(it) },
                                         onRedactMessage = { store.redactMessage(it) },
                                         onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
@@ -593,6 +573,7 @@ private fun SignedInAdaptiveWorkspace(
                                                 isTablet = isTabletDevice,
                                             )
                                         },
+                                        onOpenLink = handleOpenLink,
                                         onOpenComments = { post ->
                                             post.room?.let { room ->
                                                 store.openDiscussionRoom(
@@ -653,6 +634,7 @@ private fun SignedInAdaptiveWorkspace(
                                             store.markAlkemioNotificationRead(notifId)
                                             openSafeBrowserUrl(context, url)
                                         },
+                                        onOpenLink = handleOpenLink,
                                         onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
                                         onRespondInvitation = { reqId, ev, nId ->
@@ -727,6 +709,7 @@ private fun SignedInAdaptiveWorkspace(
                     discussion = notifDiscussion,
                     mediaPathCache = uiState.mediaPathCache,
                     onDismiss = { store.setPhoneDiscussionSheetVisible(false) },
+                    onOpenLink = handleOpenLink,
                     onComposerTextChanged = { store.updateDiscussionComposerText(it) },
                     onSend = { store.sendDiscussionMessage() },
                     onToggleReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
@@ -755,6 +738,7 @@ private fun SignedInAdaptiveWorkspace(
                             store.setInspectorMode(InspectorMode.None)
                             store.jumpToMessage(msgId)
                         },
+                        onOpenLink = handleOpenLink,
                     )
                 }
             }
@@ -926,6 +910,7 @@ private fun SignedInAdaptiveWorkspace(
                                             isTablet = isTabletDevice,
                                         )
                                     },
+                                    onOpenLink = handleOpenLink,
                                     onOpenComments = { post ->
                                         post.room?.let { room ->
                                             store.openDiscussionRoom(
@@ -1035,6 +1020,7 @@ private fun SignedInAdaptiveWorkspace(
                                         store.markAlkemioNotificationRead(notifId)
                                         openSafeBrowserUrl(context, url)
                                     },
+                                    onOpenLink = handleOpenLink,
                                     onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
                                     onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
                                     onRespondInvitation = { reqId, ev, nId ->
@@ -1065,6 +1051,7 @@ private fun SignedInAdaptiveWorkspace(
                                         showHeader = true,
                                         showCloseButton = true,
                                         onClose = { store.closeDiscussionRoom() },
+                                        onOpenLink = handleOpenLink,
                                         onComposerTextChanged = { store.updateDiscussionComposerText(it) },
                                         onSend = { store.sendDiscussionMessage() },
                                         onToggleReaction = { item, emoji ->
@@ -1178,6 +1165,7 @@ private fun SignedInAdaptiveWorkspace(
                                 onRequestMedia = { mxc, full, r -> store.requestMedia(mxc, full, r) },
                                 onCancelMediaTransfer = { store.cancelMediaTransfer(it) },
                                 onRequestUrlPreview = { store.requestUrlPreview(it) },
+                                onOpenLink = handleOpenLink,
                                 onForwardMessage = { store.setForwardingMessage(it) },
                                 onRedactMessage = { store.redactMessage(it) },
                                 onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
@@ -1202,6 +1190,7 @@ private fun SignedInAdaptiveWorkspace(
                                     onSendThreadReply = { store.sendThreadReply() },
                                     onSearchInRoom = { store.searchInRoom(it) },
                                     onJumpToMessage = { store.jumpToMessage(it) },
+                                    onOpenLink = handleOpenLink,
                                     modifier = Modifier
                                         .width(340.dp)
                                         .fillMaxHeight()
@@ -1236,6 +1225,7 @@ private fun SignedInAdaptiveWorkspace(
                                 store.markAlkemioNotificationRead(notifId)
                                 openSafeBrowserUrl(context, url)
                             },
+                            onOpenLink = handleOpenLink,
                             onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
                             onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
                             modifier = Modifier
@@ -1270,6 +1260,7 @@ private fun SignedInAdaptiveWorkspace(
                             onSendThreadReply = { store.sendThreadReply() },
                             onSearchInRoom = { store.searchInRoom(it) },
                             onJumpToMessage = { store.jumpToMessage(it) },
+                            onOpenLink = handleOpenLink,
                             modifier = Modifier
                                 .align(Alignment.CenterEnd)
                                 .width(360.dp)
@@ -1423,6 +1414,37 @@ private fun SignedInAdaptiveWorkspace(
                     onClose = { store.closeWopiDocument() },
                     onReload = { store.reloadWopiDocument() },
                     onToggleDiscussion = { store.toggleWopiDiscussion(isCompact = breakpoint.isCompact) },
+                    onOpenLink = handleOpenLink,
+                    onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
+                    onSendDiscussionMessage = { store.sendDiscussionMessage() },
+                    onToggleDiscussionReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
+                )
+            }
+        }
+
+        // Full-screen Native In-App PDF Viewer overlay (`WP-M7-1c`, zero web-client fallback)
+        val activePdf = uiState.activePdfDocument
+        if (activePdf != null) {
+            BackHandler(enabled = true) {
+                store.closePdfDocument()
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.surfaceCanvas)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                PdfDocumentScreen(
+                    pdf = activePdf,
+                    activeDiscussion = uiState.activeDiscussion?.takeIf { it.ownerTag == "pdf" },
+                    mediaPathCache = uiState.mediaPathCache,
+                    isCompact = breakpoint.isCompact,
+                    isDemoMode = uiState.isDemoMode,
+                    onClose = { store.closePdfDocument() },
+                    onReload = { store.reloadPdfDocument() },
+                    onToggleDiscussion = { store.togglePdfDiscussion(isCompact = breakpoint.isCompact) },
+                    onOpenLink = handleOpenLink,
                     onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
                     onSendDiscussionMessage = { store.sendDiscussionMessage() },
                     onToggleDiscussionReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },

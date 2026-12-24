@@ -74,6 +74,8 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import io.alkem.messenger.design.formatMessageTime
 import io.alkem.messenger.platform.MediaFileHelper
+import io.alkem.messenger.ui.timeline.ClarityRichBlockView
+import io.alkem.messenger.ui.timeline.LinkifiedText
 import io.alkem.messenger.ui.timeline.TIMELINE_KEYBOARD_DISMISS_DISTANCE_DP
 import io.alkem.messenger.ui.timeline.TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_SEC
 import io.alkem.messenger.ui.timeline.TimelineUpwardScrollDismissState
@@ -96,6 +98,7 @@ fun InspectorPanel(
     onSendThreadReply: () -> Unit,
     onSearchInRoom: (String) -> Unit,
     onJumpToMessage: (String) -> Unit,
+    onOpenLink: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     when (uiState.inspectorMode) {
@@ -112,6 +115,7 @@ fun InspectorPanel(
                 onToggleArchived = onToggleArchived,
                 onLeaveRoom = onLeaveRoom,
                 onJumpToMessage = onJumpToMessage,
+                onOpenLink = onOpenLink,
                 modifier = modifier,
             )
         }
@@ -122,6 +126,7 @@ fun InspectorPanel(
                 onClose = onClose,
                 onThreadTextChanged = onThreadTextChanged,
                 onSendThreadReply = onSendThreadReply,
+                onOpenLink = onOpenLink,
                 modifier = modifier,
             )
         }
@@ -149,6 +154,7 @@ private fun RoomInfoInspector(
     onToggleArchived: (FfiRoomSummary) -> Unit,
     onLeaveRoom: (FfiRoomSummary) -> Unit,
     onJumpToMessage: (String) -> Unit,
+    onOpenLink: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -374,7 +380,11 @@ private fun RoomInfoInspector(
                         .background(colors.surfaceRaised)
                         .clickable {
                             if (shared.kind == FfiSharedContentKind.LINKS && !shared.url.isNullOrBlank()) {
-                                openSafeBrowserUrl(context, shared.url!!)
+                                if (onOpenLink != null) {
+                                    onOpenLink(shared.url!!)
+                                } else {
+                                    openSafeBrowserUrl(context, shared.url!!)
+                                }
                             } else {
                                 onJumpToMessage(shared.messageId)
                             }
@@ -454,10 +464,13 @@ private fun ThreadInspector(
     onClose: () -> Unit,
     onThreadTextChanged: (String) -> Unit,
     onSendThreadReply: () -> Unit,
+    onOpenLink: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
+    val context = LocalContext.current
+    val effectiveOpenLink: (String) -> Unit = onOpenLink ?: { openSafeBrowserUrl(context, it) }
     val root = uiState.activeThreadRoot
 
     Column(
@@ -544,7 +557,24 @@ private fun ThreadInspector(
                         color = colors.textSecondary,
                     )
                 }
-                Text(text = root.displayBodyPlain(), style = type.bodySmall, color = colors.textPrimary)
+                val rootBlocks = root.displayRichBlocks.ifEmpty { root.richBlocks }
+                if (rootBlocks.isNotEmpty()) {
+                    rootBlocks.forEach { block ->
+                        ClarityRichBlockView(
+                            block = block,
+                            isInsideOwnPanel = false,
+                            textStyle = type.bodySmall,
+                            onOpenLink = effectiveOpenLink,
+                        )
+                    }
+                } else {
+                    LinkifiedText(
+                        text = root.displayBodyPlain(),
+                        style = type.bodySmall,
+                        color = colors.textPrimary,
+                        onOpenLink = effectiveOpenLink,
+                    )
+                }
             }
             HorizontalDivider(color = colors.separator)
         }
@@ -696,7 +726,24 @@ private fun ThreadInspector(
                                     color = colors.textSecondary,
                                 )
                             }
-                            Text(text = reply.displayBodyPlain(), style = type.bodySmall, color = colors.textPrimary)
+                            val replyBlocks = reply.displayRichBlocks.ifEmpty { reply.richBlocks }
+                            if (replyBlocks.isNotEmpty()) {
+                                replyBlocks.forEach { block ->
+                                    ClarityRichBlockView(
+                                        block = block,
+                                        isInsideOwnPanel = false,
+                                        textStyle = type.bodySmall,
+                                        onOpenLink = effectiveOpenLink,
+                                    )
+                                }
+                            } else {
+                                LinkifiedText(
+                                    text = reply.displayBodyPlain(),
+                                    style = type.bodySmall,
+                                    color = colors.textPrimary,
+                                    onOpenLink = effectiveOpenLink,
+                                )
+                            }
                         }
                     }
                 }

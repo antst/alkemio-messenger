@@ -1,15 +1,21 @@
 package io.alkem.messenger.core
 
 import io.alkem.messenger.design.ClarityStrings
+import uniffi.alkemio_ffi.DocumentKind
+import uniffi.alkemio_ffi.FfiActivityBriefingSection
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
+import uniffi.alkemio_ffi.FfiCachedPdfDocument
+import uniffi.alkemio_ffi.FfiPollChoiceHintKind
 import uniffi.alkemio_ffi.FfiPollContentView
+import uniffi.alkemio_ffi.FfiPollSelectionEvaluation
 import uniffi.alkemio_ffi.FfiPollStatus
 import uniffi.alkemio_ffi.FfiPostContentKind
 import uniffi.alkemio_ffi.FfiPostItem
 import uniffi.alkemio_ffi.FfiRoomKind
-import uniffi.alkemio_ffi.FfiSpaceDocumentType
 import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiWopiDocumentSession
+import uniffi.alkemio_ffi.FfiWopiNavigationDecision
+import java.net.URI
 
 enum class TabletPrimarySection {
     Chats,
@@ -31,11 +37,24 @@ data class SpaceReturnTarget(
     val postId: String? = null,
 )
 
+/**
+ * Unified document target accepted by `AlkemioStore.openDocument(...)` from Activity,
+ * Spaces, Continue Working, Chats, Threads, Comments, Links, and Push.
+ */
+data class UnifiedDocumentTarget(
+    val id: String,
+    val kind: DocumentKind,
+    val title: String,
+    val url: String? = null,
+    val discussionRoomId: String? = null,
+    val returnTitle: String? = null,
+)
+
 data class ActiveDiscussionState(
+    val slot: String = ROOM_INTEREST_SLOT_MAIN,
     val roomId: String,
     val kind: FfiRoomKind,
     val title: String,
-    val leaseId: ULong? = null,
     val isConnecting: Boolean = false,
     val timeline: List<FfiTimelineItem> = emptyList(),
     val highlightedMessageId: String? = null,
@@ -49,30 +68,193 @@ data class ActiveDiscussionState(
     val ownerTag: String = "post",
 )
 
+const val ROOM_INTEREST_SLOT_MAIN: String = "main"
+fun wopiRoomInterestSlot(docId: String): String = "wopi:$docId"
+fun pdfRoomInterestSlot(docId: String): String = "pdf:$docId"
+fun memoRoomInterestSlot(docId: String): String = "memo:$docId"
+fun boardRoomInterestSlot(docId: String): String = "board:$docId"
+
 /**
- * Resolves a safe canonical Alkemio web URL for "Open in browser" from Collabora Office.
- * Strictly NEVER returns `session.editorUrl` or any URL carrying a WOPI `access_token` / `WOPISrc`.
+ * Thin Kotlin bridge delegating shared business logic to Rust `alkemio-ffi` on device,
+ * with exact pure-Kotlin fallbacks ONLY when headless JVM unit tests run without `libalkemio_ffi.so`.
  */
+object RustSpacesContractHelpers {
+    @Volatile
+    private var nativeUnavailable: Boolean = false
+
+    fun classifyActivityBriefingSection(
+        item: FfiAlkemioNotificationItem,
+        answeredRequestIds: List<String>,
+        votedPollPostIds: List<String>,
+        completedQueueItemIds: List<String>,
+    ): FfiActivityBriefingSection {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.classifyActivityBriefingSection(
+                    item = item,
+                    answeredRequestIds = answeredRequestIds,
+                    votedPollPostIds = votedPollPostIds,
+                    completedQueueItemIds = completedQueueItemIds,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        val completed = item.id in completedQueueItemIds
+        val reqAnswered = item.invitationAction?.requestId?.let { it in answeredRequestIds } == true
+        val pollVoted = item.targetPostId?.let { it in votedPollPostIds } == true &&
+            item.kind.contains("poll", ignoreCase = true)
+        if (completed || reqAnswered || pollVoted) {
+            return if (item.isRead) FfiActivityBriefingSection.EARLIER else FfiActivityBriefingSection.MOVED
+        }
+        val base = item.briefingSection
+        return when {
+            base == FfiActivityBriefingSection.NEEDS_YOU && item.isRead -> FfiActivityBriefingSection.STILL_OPEN
+            base == FfiActivityBriefingSection.STILL_OPEN && !item.isRead -> FfiActivityBriefingSection.NEEDS_YOU
+            base == FfiActivityBriefingSection.MOVED && item.isRead -> FfiActivityBriefingSection.EARLIER
+            base == FfiActivityBriefingSection.EARLIER && !item.isRead -> FfiActivityBriefingSection.MOVED
+            else -> base
+        }
+    }
+
+    fun evaluatePollSelection(
+        minChoices: UInt,
+        maxChoices: UInt,
+        allowsMultiple: Boolean,
+        selectedCount: UInt,
+    ): FfiPollSelectionEvaluation {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.evaluatePollSelection(
+                    minChoices = minChoices,
+                    maxChoices = maxChoices,
+                    allowsMultiple = allowsMultiple,
+                    selectedCount = selectedCount,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        val effectiveMin = minChoices.coerceAtLeast(1u)
+        val effectiveMax = when {
+            !allowsMultiple -> 1u
+            maxChoices == 0u -> 0u // 0 == unlimited in Rust contract
+            else -> maxChoices.coerceAtLeast(effectiveMin)
+        }
+        val canSubmit = selectedCount >= effectiveMin && (effectiveMax == 0u || selectedCount <= effectiveMax)
+        val hintKind = when {
+            !allowsMultiple || (effectiveMin == 1u && effectiveMax == 1u) -> FfiPollChoiceHintKind.EXACT_ONE
+            effectiveMax == 0u -> FfiPollChoiceHintKind.AT_LEAST
+            effectiveMin == effectiveMax -> FfiPollChoiceHintKind.EXACT_COUNT
+            else -> FfiPollChoiceHintKind.RANGE
+        }
+        return FfiPollSelectionEvaluation(
+            canSubmit = canSubmit,
+            effectiveMin = effectiveMin,
+            effectiveMax = effectiveMax,
+            hintKind = hintKind,
+        )
+    }
+
+    fun evaluateWopiNavigation(
+        editorUrl: String,
+        targetUrl: String,
+        isMainFrame: Boolean,
+        isUserInitiated: Boolean,
+    ): FfiWopiNavigationDecision {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.evaluateWopiNavigation(
+                    editorUrl = editorUrl,
+                    targetUrl = targetUrl,
+                    isMainFrame = isMainFrame,
+                    isUserInitiated = isUserInitiated,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        val raw = targetUrl.trim()
+        if (raw.isEmpty()) return FfiWopiNavigationDecision.BLOCK
+        val editorOrigin = parseOrigin(editorUrl) ?: return FfiWopiNavigationDecision.BLOCK
+        val targetUri = runCatching { URI(raw) }.getOrNull() ?: return FfiWopiNavigationDecision.BLOCK
+        val scheme = targetUri.scheme?.lowercase() ?: return FfiWopiNavigationDecision.BLOCK
+        if (scheme != "https" && scheme != "http") return FfiWopiNavigationDecision.BLOCK
+        val targetOrigin = parseOrigin(raw) ?: return FfiWopiNavigationDecision.BLOCK
+        if (targetOrigin == editorOrigin) return FfiWopiNavigationDecision.ALLOW_IN_FRAME
+        if (scheme == "https" && isMainFrame && isUserInitiated) {
+            return FfiWopiNavigationDecision.OPEN_EXTERNAL_BROWSER
+        }
+        return FfiWopiNavigationDecision.BLOCK
+    }
+
+    fun computeWopiRefreshDelayMs(expiresAtMs: Long, nowMs: Long): ULong? {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.computeWopiRefreshDelayMs(expiresAtMs, nowMs)
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        if (expiresAtMs <= nowMs) return null
+        val remaining = expiresAtMs - nowMs
+        val lead = 20L * 60_000L
+        return (remaining - lead).coerceAtLeast(60_000L).toULong()
+    }
+
+    fun computeWopiRetryDelayMs(expiresAtMs: Long, nowMs: Long): ULong? {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.computeWopiRetryDelayMs(expiresAtMs, nowMs)
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        if (expiresAtMs <= nowMs) return null
+        return 60_000uL
+    }
+
+    fun safeWopiBrowserUrl(canonicalWebUrl: String?, editorUrl: String): String? {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.safeWopiBrowserUrl(canonicalWebUrl, editorUrl)
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        val candidate = canonicalWebUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val lower = candidate.lowercase()
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
+        if (editorUrl.isNotBlank() && candidate.equals(editorUrl.trim(), ignoreCase = true)) return null
+        if (lower.contains("access_token=") || lower.contains("wopisrc=")) return null
+        return candidate
+    }
+
+    private data class Origin(val scheme: String, val host: String, val port: Int)
+
+    private fun parseOrigin(rawUrl: String): Origin? {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase()?.takeIf { it == "https" || it == "http" } ?: return null
+        val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        if (uri.userInfo != null) return null
+        val port = when {
+            uri.port > 0 -> uri.port
+            scheme == "https" -> 443
+            else -> 80
+        }
+        return Origin(scheme, host, port)
+    }
+}
+
 fun resolveSafeWopiBrowserUrl(
     browserUrl: String?,
     sessionEditorUrl: String?,
-): String? {
-    val candidate = browserUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val lower = candidate.lowercase()
-    if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
-    if (sessionEditorUrl != null && candidate.equals(sessionEditorUrl.trim(), ignoreCase = true)) {
-        return null
-    }
-    if (lower.contains("access_token=") || lower.contains("wopisrc=")) {
-        return null
-    }
-    return candidate
-}
+): String? = RustSpacesContractHelpers.safeWopiBrowserUrl(browserUrl, sessionEditorUrl.orEmpty())
 
 data class ActiveWopiDocumentState(
     val documentId: String,
     val title: String,
-    val docType: FfiSpaceDocumentType,
+    val docType: DocumentKind,
     val browserUrl: String? = null,
     val session: FfiWopiDocumentSession? = null,
     val isLoading: Boolean = true,
@@ -85,7 +267,27 @@ data class ActiveWopiDocumentState(
 ) {
     /** Canonical Alkemio web URL safe to hand to OS browser — NEVER `session.editorUrl`. */
     val safeOpenInBrowserUrl: String?
-        get() = resolveSafeWopiBrowserUrl(browserUrl, session?.editorUrl)
+        get() = RustSpacesContractHelpers.safeWopiBrowserUrl(browserUrl, session?.editorUrl.orEmpty())
+}
+
+data class ActivePdfDocumentState(
+    val documentId: String,
+    val title: String,
+    val browserUrl: String? = null,
+    val cached: FfiCachedPdfDocument? = null,
+    val isLoading: Boolean = true,
+    val errorMessage: String? = null,
+    val discussionRoomId: String? = null,
+    val discussionTitle: String? = null,
+    val showDiscussion: Boolean = false,
+    val returnTitle: String? = null,
+    val reloadNonce: Long = 0L,
+) {
+    val safeOpenInBrowserUrl: String?
+        get() = (cached?.url ?: browserUrl)?.trim()?.takeIf {
+            val l = it.lowercase()
+            l.startsWith("https://") || l.startsWith("http://")
+        }
 }
 
 data class ActivityBriefingSections(
@@ -105,29 +307,37 @@ data class ActivityBriefingSections(
 }
 
 /**
- * Classifies notifications into the calm, finite Activity Briefing structure
- * (`Needs you` + `Moved` above the `✓ That's everything` divider, `Still open` + `Earlier` below).
+ * Classifies notifications into the calm, finite Activity Briefing structure using Rust's
+ * authoritative `classifyActivityBriefingSection` contract.
  */
 fun classifyActivityBriefing(
     items: List<FfiAlkemioNotificationItem>,
     respondedRequestIds: Set<String> = emptySet(),
     completedQueueIds: Set<String> = emptySet(),
     votedPollPostIds: Set<String> = emptySet(),
-    settledRequestIds: Set<String> = emptySet(),
 ): ActivityBriefingSections {
     val needsYou = mutableListOf<FfiAlkemioNotificationItem>()
     val moved = mutableListOf<FfiAlkemioNotificationItem>()
     val stillOpen = mutableListOf<FfiAlkemioNotificationItem>()
     val earlier = mutableListOf<FfiAlkemioNotificationItem>()
 
+    val answeredList = respondedRequestIds.toList()
+    val votedList = votedPollPostIds.toList()
+    val completedList = completedQueueIds.toList()
+
     for (item in items) {
-        val actionable = isNotificationActionable(item, respondedRequestIds, votedPollPostIds, settledRequestIds)
-        val completed = item.id in completedQueueIds
-        when {
-            !item.isRead && actionable && !completed -> needsYou.add(item)
-            !item.isRead -> moved.add(item)
-            actionable && !completed -> stillOpen.add(item)
-            else -> earlier.add(item)
+        when (
+            RustSpacesContractHelpers.classifyActivityBriefingSection(
+                item = item,
+                answeredRequestIds = answeredList,
+                votedPollPostIds = votedList,
+                completedQueueItemIds = completedList,
+            )
+        ) {
+            FfiActivityBriefingSection.NEEDS_YOU -> needsYou.add(item)
+            FfiActivityBriefingSection.MOVED -> moved.add(item)
+            FfiActivityBriefingSection.STILL_OPEN -> stillOpen.add(item)
+            FfiActivityBriefingSection.EARLIER -> earlier.add(item)
         }
     }
 
@@ -139,83 +349,51 @@ fun classifyActivityBriefing(
     )
 }
 
-private val OPEN_INVITEE_NOTIFICATION_KINDS = setOf(
-    "invitation_received",
-    "vc_invited",
+fun formatResponsesCount(count: UInt): String =
+    if (count == 1u) {
+        ClarityStrings.spacesResponsesOne
+    } else {
+        ClarityStrings.spacesResponsesMany.replace("{count}", count.toString())
+    }
+
+fun formatPollVotesCount(count: UInt): String =
+    if (count == 1u) {
+        ClarityStrings.spacesPollVotesOne
+    } else {
+        ClarityStrings.spacesPollVotesMany.replace("{count}", count.toString())
+    }
+
+fun formatMembersCount(count: UInt): String =
+    if (count == 1u) {
+        ClarityStrings.spacesMembersOne
+    } else {
+        ClarityStrings.spacesMembersMany.replace("{count}", count.toString())
+    }
+
+fun formatPollChoiceHint(eval: FfiPollSelectionEvaluation): String = when (eval.hintKind) {
+    FfiPollChoiceHintKind.EXACT_ONE -> ClarityStrings.spacesPollChooseOne
+    FfiPollChoiceHintKind.EXACT_COUNT ->
+        ClarityStrings.spacesPollChooseExact.replace("{count}", eval.effectiveMin.toString())
+    FfiPollChoiceHintKind.RANGE ->
+        ClarityStrings.spacesPollChooseRange
+            .replace("{min}", eval.effectiveMin.toString())
+            .replace("{max}", eval.effectiveMax.toString())
+    FfiPollChoiceHintKind.AT_LEAST ->
+        ClarityStrings.spacesPollChooseAtLeast.replace("{min}", eval.effectiveMin.toString())
+}
+
+fun evaluatePoll(
+    poll: FfiPollContentView,
+    selectedOptionIds: Set<String>,
+): FfiPollSelectionEvaluation = RustSpacesContractHelpers.evaluatePollSelection(
+    minChoices = poll.minChoices,
+    maxChoices = poll.maxChoices,
+    allowsMultiple = poll.allowsMultiple,
+    selectedCount = selectedOptionIds.size.toUInt(),
 )
 
 /**
- * True ONLY for open Space invitee notifications matching exact `server-go` invitee kinds
- * (`invitation_received`, `vc_invited`). Excludes `organization_invited_to_space` (which
- * `server-go` reuses for already-accepted `"Welcome to {scope}"` admin notices), settled admin
- * response notifications, membership applications, and platform invites.
- */
-fun isNotificationSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
-    if (item.targetRequestId.isNullOrBlank() || item.targetSpaceId.isNullOrBlank()) {
-        return false
-    }
-    return item.kind.trim().lowercase() in OPEN_INVITEE_NOTIFICATION_KINDS
-}
-
-fun formatResponsesCount(count: UInt): String =
-    if (count == 1u) "1 response" else ClarityStrings.spacesResponsesCount.replace("{count}", count.toString())
-
-fun formatPollVotesCount(count: UInt): String =
-    if (count == 1u) "1 vote" else ClarityStrings.spacesPollVotesCount.replace("{count}", count.toString())
-
-fun formatMembersCount(count: UInt): String =
-    if (count == 1u) "1 member" else "$count ${ClarityStrings.spacesMembers.lowercase()}"
-
-fun hasAcceptAndRejectVerbs(availableEvents: List<String>): Boolean =
-    availableEvents.any { it.equals("ACCEPT", ignoreCase = true) } &&
-        availableEvents.any { it.equals("REJECT", ignoreCase = true) }
-
-fun isNotificationActionable(
-    item: FfiAlkemioNotificationItem,
-    respondedRequestIds: Set<String> = emptySet(),
-    votedPollPostIds: Set<String> = emptySet(),
-    settledRequestIds: Set<String> = emptySet(),
-): Boolean {
-    val reqId = item.targetRequestId?.takeIf { it.isNotBlank() }
-    if (reqId != null && (reqId in respondedRequestIds || reqId in settledRequestIds)) {
-        return false
-    }
-    val postId = item.targetPostId?.takeIf { it.isNotBlank() }
-    if (postId != null && postId in votedPollPostIds && item.kind.contains("poll", ignoreCase = true)) {
-        return false
-    }
-    if (isNotificationSpaceInvitation(item)) return true
-    val kind = item.kind.lowercase()
-    val category = item.category.lowercase()
-    return kind.contains("mention") ||
-        category.contains("mention") ||
-        kind.contains("reply") ||
-        kind.contains("comment") ||
-        kind.contains("poll") ||
-        kind.contains("callout") ||
-        kind.contains("assign")
-}
-
-/**
- * Resolves exact accept/reject event verbs from `SpaceDetail.membership.requestAvailableEvents`
- * when present, falling back to canonical `server-go` invitation verbs (`"ACCEPT"` / `"REJECT"`).
- * Strictly NEVER maps Decline to `"CANCEL"` (inviter revoke) or `"decline"` (non-existent on server-go).
- */
-fun resolveMembershipRequestVerbs(
-    availableEvents: List<String>,
-): Pair<String, String> {
-    val accept = availableEvents.firstOrNull {
-        it.equals("ACCEPT", ignoreCase = true)
-    } ?: "ACCEPT"
-    val reject = availableEvents.firstOrNull {
-        it.equals("REJECT", ignoreCase = true)
-    } ?: "REJECT"
-    return accept to reject
-}
-
-/**
- * Pure poll selection toggle enforcing `allowsMultiple` and `maxChoices`.
- * `maxChoices == 0u` when `allowsMultiple == true` means UNLIMITED choices.
+ * Pure poll selection toggle enforcing Rust's `evaluatePollSelection` bounds (`effectiveMax == 0u` == unlimited).
  * Never submits a vote on tap — callers must present an explicit `Submit` button.
  */
 fun togglePollDraftOption(
@@ -227,13 +405,8 @@ fun togglePollDraftOption(
     val validIds = poll.options.mapTo(HashSet()) { it.id }
     if (optionId !in validIds) return currentSelection
 
-    val maxAllowed = when {
-        !poll.allowsMultiple -> 1
-        poll.maxChoices == 0u -> Int.MAX_VALUE
-        else -> poll.maxChoices.toInt().coerceAtLeast(1)
-    }
-
-    if (maxAllowed == 1) {
+    val eval = evaluatePoll(poll, currentSelection)
+    if (!poll.allowsMultiple || eval.effectiveMax == 1u) {
         return if (optionId in currentSelection && poll.minChoices == 0u) {
             emptySet()
         } else {
@@ -244,17 +417,12 @@ fun togglePollDraftOption(
     val next = LinkedHashSet(currentSelection)
     if (optionId in next) {
         next.remove(optionId)
-    } else if (next.size < maxAllowed) {
+    } else if (eval.effectiveMax == 0u || next.size.toUInt() < eval.effectiveMax) {
         next.add(optionId)
     }
     return next
 }
 
-/**
- * Validates whether [selectedOptionIds] meets the poll's `minChoices` and `maxChoices`
- * constraints for explicit submission via `votePoll`.
- * `maxChoices == 0u` when `allowsMultiple == true` means UNLIMITED choices.
- */
 fun isPollSelectionValid(
     poll: FfiPollContentView,
     selectedOptionIds: Set<String>,
@@ -262,13 +430,7 @@ fun isPollSelectionValid(
     if (poll.status != FfiPollStatus.OPEN) return false
     val validIds = poll.options.mapTo(HashSet()) { it.id }
     if (!selectedOptionIds.all { it in validIds }) return false
-    val minRequired = poll.minChoices.toInt().coerceAtLeast(1)
-    val maxAllowed = when {
-        !poll.allowsMultiple -> 1
-        poll.maxChoices == 0u -> Int.MAX_VALUE
-        else -> poll.maxChoices.toInt().coerceAtLeast(minRequired)
-    }
-    return selectedOptionIds.size in minRequired..maxAllowed
+    return evaluatePoll(poll, selectedOptionIds).canSubmit
 }
 
 /**

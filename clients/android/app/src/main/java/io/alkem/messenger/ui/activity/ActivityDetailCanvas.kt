@@ -59,6 +59,7 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatDatePill
 import io.alkem.messenger.design.formatMessageTime
+import io.alkem.messenger.ui.timeline.LinkifiedText
 import kotlinx.coroutines.delay
 import java.net.URI
 import uniffi.alkemio_ffi.DocumentKind
@@ -81,6 +82,7 @@ fun ActivityDetailCanvas(
     onOpenDocument: (FfiNotificationDocumentTarget, notificationId: String) -> Unit,
     onOpenChat: (roomId: String, notificationId: String) -> Unit,
     onOpenInBrowser: (url: String, notificationId: String) -> Unit,
+    onOpenLink: (String) -> Unit = {},
     onToggleRead: (String) -> Unit,
     onMarkAllRead: () -> Unit,
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit = { _, _, _ -> },
@@ -220,28 +222,23 @@ fun ActivityDetailCanvas(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = ClaritySpace.s20.dp, vertical = ClaritySpace.s24.dp),
             ) {
-                val selectedRequestId = selected.targetRequestId?.takeIf { it.isNotBlank() }
-                val (acceptVerb, rejectVerb) = if (selectedRequestId != null) {
-                    uiState.invitationVerbsFor(selectedRequestId)
-                } else {
-                    "ACCEPT" to "REJECT"
-                }
+                val inviteAction = uiState.activeInvitationActionFor(selected)
                 val detailPollPost = selected.targetPostId?.let { uiState.activityPollsByPostId[it] }
                     ?.takeIf { it.poll != null }
                 ActivityDetailCard(
                     item = selected,
                     chatRoomId = chatRoomId,
                     avatarPath = selected.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
-                    showSpaceInviteActions = uiState.canRespondToSpaceInvitation(selected),
-                    isRespondingInvitation = selectedRequestId != null && selectedRequestId in uiState.respondingRequestIds,
+                    showSpaceInviteActions = inviteAction != null,
+                    isRespondingInvitation = inviteAction != null && inviteAction.requestId in uiState.respondingRequestIds,
                     onAcceptInvitation = {
-                        selectedRequestId?.let { reqId ->
-                            onRespondInvitation(reqId, acceptVerb, selected.id)
+                        inviteAction?.let { act ->
+                            onRespondInvitation(act.requestId, act.acceptEvent, selected.id)
                         }
                     },
                     onDeclineInvitation = {
-                        selectedRequestId?.let { reqId ->
-                            onRespondInvitation(reqId, rejectVerb, selected.id)
+                        inviteAction?.let { act ->
+                            onRespondInvitation(act.requestId, act.rejectEvent, selected.id)
                         }
                     },
                     inlinePollPost = detailPollPost,
@@ -262,6 +259,7 @@ fun ActivityDetailCanvas(
                     onOpenDocument = { target -> onOpenDocument(target, selected.id) },
                     onOpenChat = { roomId -> onOpenChat(roomId, selected.id) },
                     onOpenInBrowser = { url -> onOpenInBrowser(url, selected.id) },
+                    onOpenLink = onOpenLink,
                     onToggleRead = { onToggleRead(selected.id) },
                     modifier = Modifier
                         .widthIn(max = ClarityLayout.textMeasure.dp)
@@ -380,6 +378,7 @@ private fun ActivityDetailCard(
     onOpenDocument: (FfiNotificationDocumentTarget) -> Unit,
     onOpenChat: (String) -> Unit,
     onOpenInBrowser: (String) -> Unit,
+    onOpenLink: (String) -> Unit,
     onToggleRead: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -495,10 +494,11 @@ private fun ActivityDetailCard(
                     color = colors.textPrimary,
                 )
                 if (item.body.isNotBlank()) {
-                    Text(
+                    LinkifiedText(
                         text = item.body,
                         style = type.body,
                         color = colors.textPrimary,
+                        onOpenLink = onOpenLink,
                     )
                 }
             }
@@ -507,7 +507,6 @@ private fun ActivityDetailCard(
         val commentRoomId = item.targetRoomId?.takeIf { it.isNotBlank() }
         val commentMsgId = item.targetMessageId?.takeIf { it.isNotBlank() }
         val targetSpaceId = item.targetSpaceId?.takeIf { it.isNotBlank() }
-        val targetRequestId = item.targetRequestId?.takeIf { it.isNotBlank() }
 
         // Contextual hint ONLY when no native Space/Comment/Document/Chat target is available
         val hintText = when {
@@ -609,7 +608,7 @@ private fun ActivityDetailCard(
                 ) {
                     ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.accent)
                     Spacer(Modifier.width(6.dp))
-                    Text(text = ClarityStrings.spacesTitle, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                    Text(text = ClarityStrings.spacesOpenInSpace, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
             }
 
@@ -650,6 +649,65 @@ private fun ActivityDetailCard(
                         ClarityIconView(icon = ClarityIcon.DocWhiteboard, size = 16.dp, tint = colors.textOnAccent)
                         Spacer(Modifier.width(8.dp))
                         Text(text = ClarityStrings.feedOpenWhiteboard, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                    }
+                    if (externalUrl != null) {
+                        OutlinedButton(
+                            onClick = { onOpenInBrowser(externalUrl) },
+                            shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        ) {
+                            ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.textPrimary)
+                            Spacer(Modifier.width(6.dp))
+                            Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall, color = colors.textPrimary)
+                        }
+                    }
+                }
+                docTarget != null && docTarget.kind in setOf(
+                    DocumentKind.OFFICE_TEXT,
+                    DocumentKind.OFFICE_SHEET,
+                    DocumentKind.OFFICE_SLIDES,
+                    DocumentKind.OFFICE_DRAWING,
+                ) -> {
+                    val officeIcon = when (docTarget.kind) {
+                        DocumentKind.OFFICE_SHEET -> ClarityIcon.DocOfficeSheet
+                        DocumentKind.OFFICE_SLIDES -> ClarityIcon.DocOfficeSlides
+                        DocumentKind.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
+                        else -> ClarityIcon.DocOfficeText
+                    }
+                    Button(
+                        onClick = { onOpenDocument(docTarget) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.textOnAccent,
+                        ),
+                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    ) {
+                        ClarityIconView(icon = officeIcon, size = 16.dp, tint = colors.textOnAccent)
+                        Spacer(Modifier.width(8.dp))
+                        Text(text = ClarityStrings.officeOpenDocument, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                    }
+                    if (externalUrl != null) {
+                        OutlinedButton(
+                            onClick = { onOpenInBrowser(externalUrl) },
+                            shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        ) {
+                            ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.textPrimary)
+                            Spacer(Modifier.width(6.dp))
+                            Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall, color = colors.textPrimary)
+                        }
+                    }
+                }
+                docTarget != null && docTarget.kind == DocumentKind.PDF -> {
+                    Button(
+                        onClick = { onOpenDocument(docTarget) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.textOnAccent,
+                        ),
+                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.ComposerFile, size = 16.dp, tint = colors.textOnAccent)
+                        Spacer(Modifier.width(8.dp))
+                        Text(text = ClarityStrings.pdfOpenDocument, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
                     }
                     if (externalUrl != null) {
                         OutlinedButton(
@@ -759,6 +817,11 @@ internal fun notificationKindLabel(item: FfiAlkemioNotificationItem): String {
     return when {
         docTarget?.kind == DocumentKind.MEMO -> ClarityStrings.feedKindMemo
         docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
+        docTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
+        docTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
+        docTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
+        docTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityStrings.officeTypeText
+        docTarget?.kind == DocumentKind.PDF -> ClarityStrings.pdfKindLabel
         item.kind.contains("invit", ignoreCase = true) || item.category.contains("invit", ignoreCase = true) ->
             ClarityStrings.feedKindInvitation
         item.kind.contains("mention", ignoreCase = true) || item.category.contains("mention", ignoreCase = true) ->

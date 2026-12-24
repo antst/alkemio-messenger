@@ -529,14 +529,9 @@ private fun BriefingNotificationRow(
 ) {
     val chatRoomId = resolveChatRoomId(item)
     val isSelectedRow = !isCompact && uiState.selectedNotificationId == item.id
-    val requestId = item.targetRequestId?.takeIf { it.isNotBlank() }
-    val showInviteActions = uiState.canRespondToSpaceInvitation(item)
-    val isResponding = requestId != null && requestId in uiState.respondingRequestIds
-    val (acceptVerb, rejectVerb) = if (requestId != null) {
-        uiState.invitationVerbsFor(requestId)
-    } else {
-        "ACCEPT" to "REJECT"
-    }
+    val inviteAction = uiState.activeInvitationActionFor(item)
+    val showInviteActions = inviteAction != null
+    val isResponding = inviteAction != null && inviteAction.requestId in uiState.respondingRequestIds
     val inlinePollPost = if (allowInlinePoll) {
         item.targetPostId?.let { uiState.activityPollsByPostId[it] }?.takeIf { it.poll != null }
     } else {
@@ -551,10 +546,14 @@ private fun BriefingNotificationRow(
         showInlineInviteActions = showInviteActions,
         isRespondingInvite = isResponding,
         onAcceptInvite = {
-            if (requestId != null) onRespondInvitation(requestId, acceptVerb, item.id)
+            inviteAction?.let { act ->
+                onRespondInvitation(act.requestId, act.acceptEvent, item.id)
+            }
         },
         onDeclineInvite = {
-            if (requestId != null) onRespondInvitation(requestId, rejectVerb, item.id)
+            inviteAction?.let { act ->
+                onRespondInvitation(act.requestId, act.rejectEvent, item.id)
+            }
         },
         inlinePollPost = inlinePollPost,
         inlinePollDraft = inlinePollPost?.let { uiState.pollDraftSelections[it.id] },
@@ -616,6 +615,11 @@ private fun NotificationCard(
     val trailingIcon = when {
         docTarget?.kind == DocumentKind.MEMO -> ClarityIcon.DocPopOut
         docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityIcon.DocWhiteboard
+        docTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityIcon.DocOfficeSheet
+        docTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityIcon.DocOfficeSlides
+        docTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
+        docTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityIcon.DocOfficeText
+        docTarget?.kind == DocumentKind.PDF -> ClarityIcon.ComposerFile
         hasCommentTarget -> ClarityIcon.SpacesDiscussion
         hasChatTarget -> ClarityIcon.NavChats
         hasSpaceTarget -> ClarityIcon.NavSpaces
@@ -710,6 +714,11 @@ private fun NotificationCard(
                 val label = when {
                     docTarget?.kind == DocumentKind.MEMO -> ClarityStrings.feedKindMemo
                     docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
+                    docTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
+                    docTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
+                    docTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
+                    docTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityStrings.officeTypeText
+                    docTarget?.kind == DocumentKind.PDF -> ClarityStrings.pdfKindLabel
                     hasCommentTarget -> ClarityStrings.spacesComments
                     hasChatTarget -> ClarityStrings.feedOpenChat
                     hasSpaceTarget -> ClarityStrings.spacesTitle

@@ -64,7 +64,7 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.spaces.DiscussionPanel
 import io.alkem.messenger.ui.spaces.PhoneDiscussionBottomSheet
 import io.alkem.messenger.ui.spaces.ReturnStrip
-import uniffi.alkemio_ffi.FfiSpaceDocumentType
+import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiTimelineItem
 
 /**
@@ -93,6 +93,7 @@ fun CollaboraOfficeScreen(
     onClose: () -> Unit,
     onReload: () -> Unit,
     onToggleDiscussion: () -> Unit,
+    onOpenLink: (String) -> Unit = {},
     onDiscussionComposerChanged: (String) -> Unit,
     onSendDiscussionMessage: () -> Unit,
     onToggleDiscussionReaction: (FfiTimelineItem, String) -> Unit,
@@ -104,15 +105,15 @@ fun CollaboraOfficeScreen(
     var webLoadError by remember(wopi.documentId, wopi.reloadNonce) { mutableStateOf<String?>(null) }
 
     val docIcon = when (wopi.docType) {
-        FfiSpaceDocumentType.OFFICE_SHEET -> ClarityIcon.DocOfficeSheet
-        FfiSpaceDocumentType.OFFICE_SLIDES -> ClarityIcon.DocOfficeSlides
-        FfiSpaceDocumentType.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
+        DocumentKind.OFFICE_SHEET -> ClarityIcon.DocOfficeSheet
+        DocumentKind.OFFICE_SLIDES -> ClarityIcon.DocOfficeSlides
+        DocumentKind.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
         else -> ClarityIcon.DocOfficeText
     }
     val typeLabel = when (wopi.docType) {
-        FfiSpaceDocumentType.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
-        FfiSpaceDocumentType.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
-        FfiSpaceDocumentType.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
+        DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
+        DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
+        DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
         else -> ClarityStrings.officeTypeText
     }
     val safeBrowserUrl = wopi.safeOpenInBrowserUrl
@@ -414,6 +415,7 @@ fun CollaboraOfficeScreen(
                     showHeader = true,
                     showCloseButton = true,
                     onClose = onToggleDiscussion,
+                    onOpenLink = onOpenLink,
                     onComposerTextChanged = onDiscussionComposerChanged,
                     onSend = onSendDiscussionMessage,
                     onToggleReaction = onToggleDiscussionReaction,
@@ -431,6 +433,7 @@ fun CollaboraOfficeScreen(
             discussion = activeDiscussion,
             mediaPathCache = mediaPathCache,
             onDismiss = onToggleDiscussion,
+            onOpenLink = onOpenLink,
             onComposerTextChanged = onDiscussionComposerChanged,
             onSend = onSendDiscussionMessage,
             onToggleReaction = onToggleDiscussionReaction,
@@ -489,13 +492,19 @@ private fun IsolatedWopiWebView(
                         request: WebResourceRequest?,
                     ): Boolean {
                         val url = request?.url?.toString()
-                        return when (val decision = WopiNavigationPolicy.evaluate(editorUrl, url)) {
+                        val isMainFrame = request?.isForMainFrame == true
+                        val isUserInitiated = request?.hasGesture() == true
+                        return when (
+                            val decision = WopiNavigationPolicy.evaluate(
+                                sessionEditorUrl = editorUrl,
+                                targetUrl = url,
+                                isMainFrame = isMainFrame,
+                                isUserInitiated = isUserInitiated,
+                            )
+                        ) {
                             WopiNavDecision.AllowInWebView -> false
                             is WopiNavDecision.OpenInExternalBrowser -> {
-                                // Only launch OS browser on explicit user-initiated main-frame gestures
-                                if (request?.isForMainFrame == true && request.hasGesture()) {
-                                    onExternalBrowserUrl(decision.url)
-                                }
+                                onExternalBrowserUrl(decision.url)
                                 true
                             }
                             is WopiNavDecision.Block -> true
@@ -608,7 +617,7 @@ private fun DemoCollaboraOfficeCanvas(
                 )
             }
             HorizontalDivider(color = colors.separator)
-            if (wopi.docType == FfiSpaceDocumentType.OFFICE_SHEET) {
+            if (wopi.docType == DocumentKind.OFFICE_SHEET) {
                 val rows = listOf(
                     listOf("Workstream", "Owner", "Status", "Target"),
                     listOf("Urban Mobility Pilot", "M. Lindholm", "In Review", "Q2"),

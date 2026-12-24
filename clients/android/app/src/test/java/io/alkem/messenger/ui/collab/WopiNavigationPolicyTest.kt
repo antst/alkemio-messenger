@@ -48,6 +48,39 @@ class WopiNavigationPolicyTest {
     }
 
     @Test
+    fun blocksNonGestureRedirectsAndCrossOriginSubframes() {
+        val external = "https://docs.alkem.io/guides/collaboration"
+        // Non-gesture main-frame redirect must be blocked
+        assertTrue(
+            WopiNavigationPolicy.evaluate(
+                sessionEditorUrl,
+                external,
+                isMainFrame = true,
+                isUserInitiated = false,
+            ) is WopiNavDecision.Block,
+        )
+        // Cross-origin subframe navigation must be blocked even with gesture
+        assertTrue(
+            WopiNavigationPolicy.evaluate(
+                sessionEditorUrl,
+                external,
+                isMainFrame = false,
+                isUserInitiated = true,
+            ) is WopiNavDecision.Block,
+        )
+        // Same-origin subframe navigation remains allowed inside WebView
+        assertEquals(
+            WopiNavDecision.AllowInWebView,
+            WopiNavigationPolicy.evaluate(
+                sessionEditorUrl,
+                "https://office.example.org/loleaflet/subframe",
+                isMainFrame = false,
+                isUserInitiated = false,
+            ),
+        )
+    }
+
+    @Test
     fun blocksDangerousSchemesAndUserinfoSpoofing() {
         val blockedUrls = listOf(
             "",

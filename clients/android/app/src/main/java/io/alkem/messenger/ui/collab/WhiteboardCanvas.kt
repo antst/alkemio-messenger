@@ -1889,17 +1889,10 @@ private class BoardNativeRenderer(
                         textPaint.color = op.argb
                         textPaint.textSize = op.size.toFloat()
                         textPaint.typeface = mapExcalidrawFont(op.fontId)
-                        textPaint.textAlign = when (op.align) {
-                            AkdlDecoder.ALIGN_CENTER -> Paint.Align.CENTER
-                            AkdlDecoder.ALIGN_RIGHT -> Paint.Align.RIGHT
-                            else -> Paint.Align.LEFT
-                        }
-                        val drawX = when (op.align) {
-                            AkdlDecoder.ALIGN_CENTER -> (op.x + op.width * 0.5).toFloat()
-                            AkdlDecoder.ALIGN_RIGHT -> (op.x + op.width).toFloat()
-                            else -> op.x.toFloat()
-                        }
-                        canvas.drawText(op.text, drawX, op.baseline.toFloat(), textPaint)
+                        textPaint.textAlign = resolveTextLinePaintAlign(op.align)
+                        // Rust `Op::TextLine.x` is already the text anchor (0 left, w/2 center, w right)
+                        // and Android `Paint.Align` anchors directly on `drawX`.
+                        canvas.drawText(op.text, resolveTextLineDrawX(op), op.baseline.toFloat(), textPaint)
                     }
                     is AkdlOp.Image -> {
                         val bmp = bitmaps.get(op.fileId)
@@ -2475,3 +2468,15 @@ private fun decodeBoardBitmapBounded(
     val sample = computeBoardImageSampleSize(bounds.outWidth, bounds.outHeight, maxDimension, maxByteBudget)
     BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
 }.getOrNull()
+
+internal fun resolveTextLinePaintAlign(align: Int): Paint.Align = when (align) {
+    AkdlDecoder.ALIGN_CENTER -> Paint.Align.CENTER
+    AkdlDecoder.ALIGN_RIGHT -> Paint.Align.RIGHT
+    else -> Paint.Align.LEFT
+}
+
+/**
+ * Rust `Op::TextLine.x` is already the text anchor (`0` left, `w/2` center, `w` right)
+ * and Android `Paint.Align` anchors directly on `drawX` — never offset by `width`.
+ */
+internal fun resolveTextLineDrawX(op: AkdlOp.TextLine): Float = op.x.toFloat()

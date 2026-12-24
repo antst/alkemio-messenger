@@ -60,12 +60,15 @@ import uniffi.alkemio_ffi.CollabPhase
 import uniffi.alkemio_ffi.CollabSaveState
 import uniffi.alkemio_ffi.CollabStatus
 import uniffi.alkemio_ffi.DocumentIntent
+import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorProfile
+import uniffi.alkemio_ffi.FfiAlkemioLinkTarget
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiCachedPdfDocument
 import uniffi.alkemio_ffi.FfiCallConnectionState
 import uniffi.alkemio_ffi.FfiCallLayoutMode
 import uniffi.alkemio_ffi.FfiCallSurfaceMode
@@ -78,6 +81,7 @@ import uniffi.alkemio_ffi.FfiCoreEvent
 import uniffi.alkemio_ffi.FfiDocumentEventListener
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiInlineSpan
+import uniffi.alkemio_ffi.FfiInvitationAction
 import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
@@ -96,7 +100,6 @@ import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSearchHit
 import uniffi.alkemio_ffi.FfiSpaceDetail
 import uniffi.alkemio_ffi.FfiSpaceDocumentSummary
-import uniffi.alkemio_ffi.FfiSpaceDocumentType
 import uniffi.alkemio_ffi.FfiSpaceLensState
 import uniffi.alkemio_ffi.FfiSpaceMemberItem
 import uniffi.alkemio_ffi.FfiSpaceSummary
@@ -611,12 +614,11 @@ data class AlkemioUiState(
     val activityQueueIndex: Int = 0,
     val respondedRequestIds: Set<String> = emptySet(),
     val respondingRequestIds: Set<String> = emptySet(),
-    val membershipRequestVerbsByRequestId: Map<String, Pair<String, String>> = emptyMap(),
-    val membershipRequestAvailableEventsByRequestId: Map<String, List<String>> = emptyMap(),
     val activityPollsByPostId: Map<String, FfiPostItem> = emptyMap(),
     val completedActivityQueueIds: Set<String> = emptySet(),
-    // Isolated Collabora Office (WOPI) WebView overlay
+    // Isolated Collabora Office (WOPI) WebView & Native PDF Viewer overlays
     val activeWopiDocument: ActiveWopiDocumentState? = null,
+    val activePdfDocument: ActivePdfDocumentState? = null,
     val activeCall: ActiveCallState? = null,
     val isCallChatVisible: Boolean = false,
     val callRoomTimeline: List<FfiTimelineItem> = emptyList(),
@@ -669,11 +671,6 @@ data class AlkemioUiState(
     val filteredSpacePosts: List<FfiPostItem>
         get() = filterSpacePosts(spacePosts, activeSpaceScope, activeSpaceStageId)
 
-    val settledMembershipRequestIds: Set<String>
-        get() = membershipRequestAvailableEventsByRequestId
-            .filterValues { !hasAcceptAndRejectVerbs(it) }
-            .keys
-
     val activityBriefing: ActivityBriefingSections
         get() = classifyActivityBriefing(
             items = filteredAlkemioNotifications,
@@ -682,19 +679,14 @@ data class AlkemioUiState(
             votedPollPostIds = activityPollsByPostId
                 .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
                 .keys,
-            settledRequestIds = settledMembershipRequestIds,
         )
 
-    fun invitationVerbsFor(requestId: String): Pair<String, String> =
-        membershipRequestVerbsByRequestId[requestId] ?: resolveMembershipRequestVerbs(emptyList())
-
-    fun canRespondToSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
-        if (!isNotificationSpaceInvitation(item)) return false
-        val reqId = item.targetRequestId?.takeIf { it.isNotBlank() } ?: return false
-        if (reqId in respondedRequestIds) return false
-        val hydratedEvents = membershipRequestAvailableEventsByRequestId[reqId]
-        return hydratedEvents == null || hasAcceptAndRejectVerbs(hydratedEvents)
-    }
+    /**
+     * Authoritative Rust invitation action (`acceptEvent` / `rejectEvent`), hiding Accept/Decline
+     * only after the user has responded in this session. Zero client-side kind allowlists.
+     */
+    fun activeInvitationActionFor(item: FfiAlkemioNotificationItem): FfiInvitationAction? =
+        item.invitationAction?.takeIf { it.requestId !in respondedRequestIds }
 
     val activeActivityQueueItem: FfiAlkemioNotificationItem?
         get() = if (activityQueueActive) {
@@ -936,9 +928,9 @@ class AlkemioStore(
     private val demoTimelines = mutableMapOf<String, MutableList<FfiTimelineItem>>()
     private val demoThreads = mutableMapOf<String, MutableList<FfiTimelineItem>>()
 
-    // Spaces Lens, RoomInterest & Collabora WOPI lifecycle guards (WP-M7-1b)
+    // Spaces Lens, Named RoomInterest Slots, PDF & Collabora WOPI lifecycle guards (WP-M7-1c)
     private val roomInterestLock = Any()
-    private var activeRoomInterestLease: Pair<AlkemioClientGateway, ULong>? = null
+    private val activeRoomInterestSlots = mutableMapOf<String, Pair<AlkemioClientGateway, FfiRoomKind>>()
     private val roomInterestSeq = AtomicLong(0L)
     private var roomInterestJob: Job? = null
     private var spaceLoadJob: Job? = null
@@ -947,8 +939,10 @@ class AlkemioStore(
     private var spaceMembersJob: Job? = null
     private val wopiSeq = AtomicLong(0L)
     private var wopiRefreshJob: Job? = null
-    internal var wopiRefreshLeadMs: Long = 20L * 60_000L
-    internal var wopiMinRefreshDelayMs: Long = 60_000L
+    internal var wopiRefreshDelayOverrideMs: Long? = null
+    internal var wopiRetryDelayOverrideMs: Long? = null
+    private val pdfSeq = AtomicLong(0L)
+    private var pdfLoadJob: Job? = null
 
     init {
         if (demoScene != null) {
@@ -1110,7 +1104,7 @@ class AlkemioStore(
         pushTokenRegistrar.clearCachedRegistration()
         cancelSpacesAndWopiJobs()
         clearEphemeralWopiBrowserStorage()
-        val leaseToRelease = takeActiveRoomInterestLease()
+        clearTrackedRoomInterestSlots()
 
         if (_uiState.value.isDemoMode) {
             _uiState.value = AlkemioUiState(
@@ -1152,9 +1146,7 @@ class AlkemioStore(
             callRoomMembersByRoomId.clear()
             callMemberFetchInFlight.clear()
             withContext(ioDispatcher) {
-                if (leaseToRelease != null) {
-                    runCatching { leaseToRelease.first.releaseRoomInterest(leaseToRelease.second) }
-                }
+                runCatching { activeClient?.clearAllRoomInterestSlots() }
                 if (activeCallSnapshot?.joinToken != null) {
                     runCatching {
                         activeClient?.leaveCallAttempt(activeCallSnapshot.roomId, activeCallSnapshot.joinToken)
@@ -1228,7 +1220,7 @@ class AlkemioStore(
         pendingAttachRoomId = null
         notificationDwellJob?.cancel()
         cancelSpacesAndWopiJobs()
-        val leaseToRelease = takeActiveRoomInterestLease()
+        clearTrackedRoomInterestSlots()
         callServiceController.stopCallService()
         val (activeClient, activeSub) = synchronized(clientLock) {
             sessionEpoch.incrementAndGet()
@@ -1256,9 +1248,7 @@ class AlkemioStore(
         boardInFlightAssets.clear()
         appShutdownScope.launch(ioDispatcher) {
             runCatching { callTransport.disconnect() }
-            if (leaseToRelease != null) {
-                runCatching { leaseToRelease.first.releaseRoomInterest(leaseToRelease.second) }
-            }
+            runCatching { activeClient?.clearAllRoomInterestSlots() }
             activeMemos.forEach { memo ->
                 runCatching { memo.persist() }
                 runCatching { memo.closeWindow() }
@@ -1696,6 +1686,7 @@ class AlkemioStore(
                 activeDiscussion = null,
                 showPhoneDiscussionSheet = false,
                 activeWopiDocument = it.activeWopiDocument?.copy(showDiscussion = false),
+                activePdfDocument = it.activePdfDocument?.copy(showDiscussion = false),
                 composerText = targetRoom?.draftText.orEmpty(),
                 pendingMentions = emptyList(),
                 composerMode = ComposerMode.Normal,
@@ -4615,12 +4606,11 @@ class AlkemioStore(
             selectRoom(roomId)
             return
         }
+        val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val homeserver = _uiState.value.connectionConfig.homeserverUrl
-        when (val target = PushDeepLinkRouter.routeUrl(rawUrl, homeserver)) {
+        when (val target = PushDeepLinkRouter.routeUrl(trimmed, homeserver)) {
             is PushDeepLinkTarget.OpenChat -> selectRoom(target.roomId)
-            is PushDeepLinkTarget.OpenExternalUrl -> {
-                _uiState.update { it.copy(pendingExternalBrowserUrl = target.url) }
-            }
+            is PushDeepLinkTarget.OpenExternalUrl -> openLink(target.url)
             PushDeepLinkTarget.None -> {}
         }
     }
@@ -6934,23 +6924,42 @@ class AlkemioStore(
         wopiSeq.incrementAndGet()
         wopiRefreshJob?.cancel()
         wopiRefreshJob = null
+        pdfSeq.incrementAndGet()
+        pdfLoadJob?.cancel()
+        pdfLoadJob = null
     }
 
-    private fun takeActiveRoomInterestLease(): Pair<AlkemioClientGateway, ULong>? =
+    private fun clearTrackedRoomInterestSlots(): List<Triple<String, AlkemioClientGateway, FfiRoomKind>> =
         synchronized(roomInterestLock) {
-            val current = activeRoomInterestLease
-            activeRoomInterestLease = null
-            current
+            val entries = activeRoomInterestSlots.entries.map { (slot, pair) ->
+                Triple(slot, pair.first, pair.second)
+            }
+            activeRoomInterestSlots.clear()
+            entries
         }
 
-    private fun releaseActiveRoomInterestAsync() {
+    private fun releaseActiveRoomInterestAsync(slotToClear: String? = null) {
         roomInterestSeq.incrementAndGet()
         roomInterestJob?.cancel()
         roomInterestJob = null
-        val lease = takeActiveRoomInterestLease() ?: return
+        val toClear = synchronized(roomInterestLock) {
+            if (slotToClear != null) {
+                val removed = activeRoomInterestSlots.remove(slotToClear)
+                if (removed != null) listOf(Triple(slotToClear, removed.first, removed.second)) else emptyList()
+            } else {
+                val entries = activeRoomInterestSlots.entries.map { (slot, pair) ->
+                    Triple(slot, pair.first, pair.second)
+                }
+                activeRoomInterestSlots.clear()
+                entries
+            }
+        }
+        if (toClear.isEmpty()) return
         appShutdownScope.launch(ioDispatcher) {
             withContext(NonCancellable) {
-                runCatching { lease.first.releaseRoomInterest(lease.second) }
+                for ((slot, gw, kind) in toClear) {
+                    runCatching { gw.setRoomInterestSlot(slot, null, kind) }
+                }
             }
         }
     }
@@ -7112,23 +7121,8 @@ class AlkemioStore(
             val showWelcome = savedLens?.welcomedAtMs == null && detail != null
 
             _uiState.update { st ->
-                val reqId = detail?.membership?.requestId?.takeIf { it.isNotBlank() }
-                val updatedVerbs = if (reqId != null) {
-                    st.membershipRequestVerbsByRequestId +
-                        (reqId to resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents))
-                } else {
-                    st.membershipRequestVerbsByRequestId
-                }
-                val updatedEvents = if (reqId != null) {
-                    st.membershipRequestAvailableEventsByRequestId +
-                        (reqId to detail.membership.requestAvailableEvents)
-                } else {
-                    st.membershipRequestAvailableEventsByRequestId
-                }
                 st.copy(
                     activeSpaceDetail = detail ?: st.activeSpaceDetail,
-                    membershipRequestVerbsByRequestId = updatedVerbs,
-                    membershipRequestAvailableEventsByRequestId = updatedEvents,
                     activeSpaceStageId = stageId,
                     spacePosts = postsPage?.items ?: emptyList(),
                     spacePostsEndCursor = postsPage?.endCursor,
@@ -7590,6 +7584,7 @@ class AlkemioStore(
         canReact: Boolean = true,
         openPhoneSheet: Boolean = true,
         ownerTag: String = "post",
+        slot: String = ROOM_INTEREST_SLOT_MAIN,
     ) {
         releaseActiveRoomInterestAsync()
         val seq = roomInterestSeq.incrementAndGet()
@@ -7601,6 +7596,7 @@ class AlkemioStore(
         _uiState.update {
             it.copy(
                 activeDiscussion = ActiveDiscussionState(
+                    slot = slot,
                     roomId = roomId,
                     kind = kind,
                     title = title,
@@ -7622,7 +7618,6 @@ class AlkemioStore(
                 if (cur.roomId != roomId) return@update st
                 st.copy(
                     activeDiscussion = cur.copy(
-                        leaseId = seq.toULong(),
                         isConnecting = false,
                         timeline = demoItems,
                     ),
@@ -7635,42 +7630,34 @@ class AlkemioStore(
         val epoch = sessionEpoch.get()
         roomInterestJob = viewModelScope.launch {
             var failureMessage: String? = null
-            val leaseId: ULong? = withContext(NonCancellable + ioDispatcher) {
-                val acquired = runCatching { gw.acquireRoomInterest(roomId, kind) }
-                val id = acquired.getOrNull()
-                if (id == null) {
-                    failureMessage = acquired.exceptionOrNull()?.let { UserFacingError.message(it) }
-                    return@withContext null
+            val acquiredOk = withContext(NonCancellable + ioDispatcher) {
+                val res = runCatching { gw.setRoomInterestSlot(slot, roomId, kind) }
+                if (res.isFailure) {
+                    failureMessage = res.exceptionOrNull()?.let { UserFacingError.message(it) }
+                    return@withContext false
                 }
-
-                // Atomically commit or immediately release inside the SAME NonCancellable block
-                // so outer coroutine cancellation can NEVER drop a lease at the context boundary!
                 val stillValid = !storeCleared.get() &&
                     sessionEpoch.get() == epoch &&
                     roomInterestSeq.get() == seq
                 if (!stillValid) {
-                    runCatching { gw.releaseRoomInterest(id) }
-                    return@withContext null
+                    runCatching { gw.setRoomInterestSlot(slot, null, kind) }
+                    return@withContext false
                 }
-
-                val displacedLease = synchronized(roomInterestLock) {
+                val validCommit = synchronized(roomInterestLock) {
                     if (storeCleared.get() || sessionEpoch.get() != epoch || roomInterestSeq.get() != seq) {
-                        id to gw
+                        false
                     } else {
-                        val prev = activeRoomInterestLease
-                        activeRoomInterestLease = gw to id
-                        prev?.let { it.second to it.first }
+                        activeRoomInterestSlots[slot] = gw to kind
+                        true
                     }
                 }
-                if (displacedLease != null) {
-                    runCatching { displacedLease.second.releaseRoomInterest(displacedLease.first) }
-                    if (displacedLease.first == id) {
-                        return@withContext null
-                    }
+                if (!validCommit) {
+                    runCatching { gw.setRoomInterestSlot(slot, null, kind) }
+                    return@withContext false
                 }
-                id
+                true
             }
-            if (leaseId == null) {
+            if (!acquiredOk) {
                 val errMsg = failureMessage
                 if (errMsg != null && sessionEpoch.get() == epoch && roomInterestSeq.get() == seq) {
                     _uiState.update { st ->
@@ -7711,7 +7698,6 @@ class AlkemioStore(
                     if (cur.roomId != roomId) return@update st
                     st.copy(
                         activeDiscussion = cur.copy(
-                            leaseId = leaseId,
                             isConnecting = false,
                             timeline = items,
                             contextStartToken = startTok,
@@ -7726,7 +7712,6 @@ class AlkemioStore(
                     if (cur.roomId != roomId) return@update st
                     st.copy(
                         activeDiscussion = cur.copy(
-                            leaseId = leaseId,
                             isConnecting = false,
                             errorMessage = UserFacingError.message(err),
                         ),
@@ -7743,6 +7728,7 @@ class AlkemioStore(
                 activeDiscussion = null,
                 showPhoneDiscussionSheet = false,
                 activeWopiDocument = it.activeWopiDocument?.copy(showDiscussion = false),
+                activePdfDocument = it.activePdfDocument?.copy(showDiscussion = false),
             )
         }
     }
@@ -7943,16 +7929,13 @@ class AlkemioStore(
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
 
+        // Rust already populates `item.invitationAction` with exact verbs — zero N+1 Space probes!
+        // Only hydrate open poll cards so Activity `Needs you` can render inline Poll voting.
         val pollPostIds = items
             .filter { it.kind.contains("poll", ignoreCase = true) && !it.targetPostId.isNullOrBlank() }
             .mapNotNull { it.targetPostId }
             .distinct()
-        val inviteSpaceIds = items
-            .filter { isNotificationSpaceInvitation(it) }
-            .mapNotNull { it.targetSpaceId }
-            .distinct()
-
-        if (pollPostIds.isEmpty() && inviteSpaceIds.isEmpty()) return
+        if (pollPostIds.isEmpty()) return
 
         viewModelScope.launch {
             for (postId in pollPostIds) {
@@ -7961,39 +7944,6 @@ class AlkemioStore(
                 if (post?.poll != null) {
                     _uiState.update { st ->
                         st.copy(activityPollsByPostId = st.activityPollsByPostId + (postId to post))
-                    }
-                }
-            }
-            for (spaceId in inviteSpaceIds) {
-                val detail = withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(spaceId) }.getOrNull() }
-                    ?: continue
-                if (sessionEpoch.get() != epoch) return@launch
-                val activeReqId = detail.membership.requestId?.takeIf { it.isNotBlank() }
-                // Mark `invitation_received` notifications for this Space whose requestId is no longer
-                // the viewer's active requestId (including when activeReqId == null) as settled.
-                // Leave `vc_invited` untouched since the viewer's own membership cannot confirm it.
-                val settledReqIds = items
-                    .filter {
-                        it.targetSpaceId == spaceId &&
-                            it.kind.trim().equals("invitation_received", ignoreCase = true)
-                    }
-                    .mapNotNull { it.targetRequestId?.takeIf { id -> id.isNotBlank() && id != activeReqId } }
-                    .distinct()
-                if (activeReqId != null || settledReqIds.isNotEmpty()) {
-                    _uiState.update { st ->
-                        var nextVerbs = st.membershipRequestVerbsByRequestId
-                        var nextEvents = st.membershipRequestAvailableEventsByRequestId
-                        if (activeReqId != null) {
-                            nextVerbs = nextVerbs + (activeReqId to resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents))
-                            nextEvents = nextEvents + (activeReqId to detail.membership.requestAvailableEvents)
-                        }
-                        for (settledId in settledReqIds) {
-                            nextEvents = nextEvents + (settledId to emptyList())
-                        }
-                        st.copy(
-                            membershipRequestVerbsByRequestId = nextVerbs,
-                            membershipRequestAvailableEventsByRequestId = nextEvents,
-                        )
                     }
                 }
             }
@@ -8147,7 +8097,6 @@ class AlkemioStore(
                 votedPollPostIds = st.activityPollsByPostId
                     .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
                     .keys,
-                settledRequestIds = st.settledMembershipRequestIds,
             ).needsYouQueue
             if (remaining.isEmpty()) {
                 st.copy(
@@ -8171,7 +8120,150 @@ class AlkemioStore(
         _uiState.update { it.copy(activityQueueActive = false, activityQueueIndex = 0) }
     }
 
-    // MARK: - Isolated Collabora Office (WOPI) WebView & Space Document Routing
+    // MARK: - Unified Link & Document Router, Native PDF Viewer & Collabora WOPI (WP-M7-1c)
+
+    /**
+     * Single unified Document opener handling Memo, Whiteboard, Collabora Office, and Native PDF
+     * identically from Activity, Spaces, Continue Working, Chats, Threads, Comments, Links, and Push.
+     */
+    fun openDocument(
+        target: UnifiedDocumentTarget,
+        isTablet: Boolean = false,
+    ) {
+        when (target.kind) {
+            DocumentKind.MEMO -> openMemoDocument(
+                documentId = target.id,
+                title = target.title,
+                browserUrl = target.url,
+                openInlineInPhoneShell = true,
+            )
+            DocumentKind.WHITEBOARD -> openWhiteboardDocument(
+                documentId = target.id,
+                title = target.title,
+                browserUrl = target.url,
+                openInlineInPhoneShell = true,
+                intent = if (isTablet) DocumentIntent.EDIT else DocumentIntent.VIEW,
+            )
+            DocumentKind.OFFICE_TEXT,
+            DocumentKind.OFFICE_SHEET,
+            DocumentKind.OFFICE_SLIDES,
+            DocumentKind.OFFICE_DRAWING,
+            -> openWopiDocument(
+                documentId = target.id,
+                title = target.title,
+                docType = target.kind,
+                browserUrl = resolveSafeWopiBrowserUrl(target.url, null),
+                discussionRoomId = target.discussionRoomId,
+                discussionTitle = target.title,
+                returnTitle = target.returnTitle,
+            )
+            DocumentKind.PDF -> openPdfDocument(
+                documentId = target.id,
+                title = target.title,
+                browserUrl = target.url,
+                discussionRoomId = target.discussionRoomId,
+                discussionTitle = target.title,
+                returnTitle = target.returnTitle,
+            )
+            DocumentKind.OTHER -> {
+                val safeUrl = target.url?.trim()?.takeIf { it.isNotEmpty() }
+                if (safeUrl != null) {
+                    _uiState.update { it.copy(pendingExternalBrowserUrl = safeUrl) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Single unified Link router calling Rust `resolveAlkemioLink(url)` so EVERY clicked link
+     * across Chats, Threads, Post Comments, Space Updates, Post bodies, DB `Link` records,
+     * Activity, and Push opens natively inside Alkemio when targeting an Alkemio entity,
+     * and hands off cleanly to the external browser otherwise.
+     */
+    fun openLink(
+        rawUrl: String,
+        isTablet: Boolean = false,
+    ) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return
+
+        if (_uiState.value.isDemoMode) {
+            when {
+                trimmed.contains("/pdf/") || trimmed.endsWith(".pdf", ignoreCase = true) -> openDocument(
+                    UnifiedDocumentTarget(
+                        id = "doc-pdf-charter",
+                        kind = DocumentKind.PDF,
+                        title = "2026 Municipal Climate Charter.pdf",
+                        url = trimmed,
+                        discussionRoomId = "room-doc-discussion",
+                        returnTitle = _uiState.value.activeSpaceSummary?.displayName ?: ClarityStrings.spacesTitle,
+                    ),
+                    isTablet = isTablet,
+                )
+                trimmed.contains("/spaces/climate-lab") -> selectSpaceLens("space-climate-lab")
+                trimmed.contains("/spaces/open-energy") -> selectSpaceLens("space-open-energy")
+                else -> _uiState.update { it.copy(pendingExternalBrowserUrl = trimmed) }
+            }
+            return
+        }
+
+        val gw = currentClient()
+        if (gw == null) {
+            _uiState.update { it.copy(pendingExternalBrowserUrl = trimmed) }
+            return
+        }
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            val resolved = withContext(ioDispatcher) {
+                runCatching { gw.resolveAlkemioLink(trimmed) }.getOrElse { FfiAlkemioLinkTarget.ExternalUrl(trimmed) }
+            }
+            if (sessionEpoch.get() != epoch) return@launch
+            when (resolved) {
+                is FfiAlkemioLinkTarget.Chat -> selectRoom(resolved.roomId)
+                is FfiAlkemioLinkTarget.Document -> openDocument(
+                    UnifiedDocumentTarget(
+                        id = resolved.target.id,
+                        kind = resolved.target.kind,
+                        title = resolved.target.title,
+                        url = resolved.target.url,
+                        discussionRoomId = resolved.target.discussionRoomId,
+                        returnTitle = resolved.target.context ?: _uiState.value.activeSpaceSummary?.displayName,
+                    ),
+                    isTablet = isTablet,
+                )
+                is FfiAlkemioLinkTarget.Post -> {
+                    val targetSpaceId = resolved.spaceId
+                    if (!targetSpaceId.isNullOrBlank()) {
+                        openNotificationSpaceTarget(
+                            spaceId = targetSpaceId,
+                            postId = resolved.postId,
+                            notificationId = null,
+                        )
+                    } else {
+                        val post = withContext(ioDispatcher) { runCatching { gw.getPostDetail(resolved.postId) }.getOrNull() }
+                        if (sessionEpoch.get() != epoch) return@launch
+                        if (post != null) {
+                            post.spaceId?.let { sid ->
+                                selectSpaceLens(sid, returnTitle = _uiState.value.activeSpaceSummary?.displayName)
+                            }
+                            openSpacePost(post)
+                        } else {
+                            resolved.url?.let { fallback ->
+                                _uiState.update { it.copy(pendingExternalBrowserUrl = fallback) }
+                            }
+                        }
+                    }
+                }
+                is FfiAlkemioLinkTarget.Space -> selectSpaceLens(
+                    spaceId = resolved.spaceId,
+                    returnTitle = _uiState.value.activeSpaceSummary?.displayName,
+                )
+                is FfiAlkemioLinkTarget.ExternalUrl -> {
+                    _uiState.update { it.copy(pendingExternalBrowserUrl = resolved.url) }
+                }
+            }
+        }
+    }
 
     fun openContinueWorkingItem(
         item: FfiContinueWorkingItem,
@@ -8187,22 +8279,41 @@ class AlkemioStore(
                     openNotificationSpaceTarget(spaceId = targetSpaceId, postId = item.objectId)
                 }
             }
-            FfiWorkObjectKind.MEMO -> openMemoDocument(
-                documentId = item.objectId,
-                title = item.title,
-                openInlineInPhoneShell = true,
+            FfiWorkObjectKind.MEMO -> openDocument(
+                UnifiedDocumentTarget(
+                    id = item.objectId,
+                    kind = DocumentKind.MEMO,
+                    title = item.title,
+                    returnTitle = item.spaceTitle,
+                ),
+                isTablet = isTablet,
             )
-            FfiWorkObjectKind.WHITEBOARD -> openWhiteboardDocument(
-                documentId = item.objectId,
-                title = item.title,
-                openInlineInPhoneShell = true,
-                intent = if (isTablet) DocumentIntent.EDIT else DocumentIntent.VIEW,
+            FfiWorkObjectKind.WHITEBOARD -> openDocument(
+                UnifiedDocumentTarget(
+                    id = item.objectId,
+                    kind = DocumentKind.WHITEBOARD,
+                    title = item.title,
+                    returnTitle = item.spaceTitle,
+                ),
+                isTablet = isTablet,
             )
-            FfiWorkObjectKind.OFFICE_DOC -> openWopiDocument(
-                documentId = item.objectId,
-                title = item.title,
-                docType = FfiSpaceDocumentType.OFFICE_TEXT,
-                returnTitle = item.spaceTitle,
+            FfiWorkObjectKind.OFFICE_DOC -> openDocument(
+                UnifiedDocumentTarget(
+                    id = item.objectId,
+                    kind = DocumentKind.OFFICE_TEXT,
+                    title = item.title,
+                    returnTitle = item.spaceTitle,
+                ),
+                isTablet = isTablet,
+            )
+            FfiWorkObjectKind.PDF -> openDocument(
+                UnifiedDocumentTarget(
+                    id = item.objectId,
+                    kind = DocumentKind.PDF,
+                    title = item.title,
+                    returnTitle = item.spaceTitle,
+                ),
+                isTablet = isTablet,
             )
         }
     }
@@ -8215,49 +8326,25 @@ class AlkemioStore(
         postBrowserUrl: String? = null,
         isTablet: Boolean = false,
     ) {
-        when (doc.docType) {
-            FfiSpaceDocumentType.MEMO -> openMemoDocument(
-                documentId = doc.id,
-                title = doc.title,
-                browserUrl = doc.url,
-                openInlineInPhoneShell = true,
-            )
-            FfiSpaceDocumentType.WHITEBOARD -> openWhiteboardDocument(
-                documentId = doc.id,
-                title = doc.title,
-                browserUrl = doc.url,
-                openInlineInPhoneShell = true,
-                intent = if (isTablet) DocumentIntent.EDIT else DocumentIntent.VIEW,
-            )
-            FfiSpaceDocumentType.OFFICE_TEXT,
-            FfiSpaceDocumentType.OFFICE_SHEET,
-            FfiSpaceDocumentType.OFFICE_SLIDES,
-            FfiSpaceDocumentType.OFFICE_DRAWING,
-            -> openWopiDocument(
-                documentId = doc.id,
-                title = doc.title,
-                docType = doc.docType,
-                browserUrl = resolveSafeWopiBrowserUrl(postBrowserUrl, null)
-                    ?: resolveSafeWopiBrowserUrl(doc.url, null),
+        openDocument(
+            UnifiedDocumentTarget(
+                id = doc.id,
+                kind = doc.docType,
+                title = doc.title.ifBlank { discussionTitle ?: ClarityStrings.officeTypeText },
+                url = resolveSafeWopiBrowserUrl(postBrowserUrl, null)
+                    ?: resolveSafeWopiBrowserUrl(doc.url, null)
+                    ?: doc.url,
                 discussionRoomId = discussionRoomId,
-                discussionTitle = discussionTitle ?: doc.title,
                 returnTitle = returnTitle,
-            )
-            FfiSpaceDocumentType.PDF,
-            FfiSpaceDocumentType.OTHER,
-            -> {
-                val safeUrl = doc.url?.trim()?.takeIf { it.isNotEmpty() }
-                if (safeUrl != null) {
-                    _uiState.update { it.copy(pendingExternalBrowserUrl = safeUrl) }
-                }
-            }
-        }
+            ),
+            isTablet = isTablet,
+        )
     }
 
     fun openWopiDocument(
         documentId: String,
         title: String,
-        docType: FfiSpaceDocumentType = FfiSpaceDocumentType.OFFICE_TEXT,
+        docType: DocumentKind = DocumentKind.OFFICE_TEXT,
         browserUrl: String? = null,
         discussionRoomId: String? = null,
         discussionTitle: String? = null,
@@ -8275,6 +8362,7 @@ class AlkemioStore(
             it.copy(
                 activeDiscussion = null,
                 showPhoneDiscussionSheet = false,
+                activePdfDocument = null,
                 activeWopiDocument = ActiveWopiDocumentState(
                     documentId = documentId,
                     title = title,
@@ -8362,12 +8450,15 @@ class AlkemioStore(
         expiresAtMs: Long,
         seq: Long,
         epoch: Long,
-        retryDelayOverrideMs: Long? = null,
+        isRetry: Boolean = false,
     ) {
         wopiRefreshJob?.cancel()
         val nowMs = System.currentTimeMillis()
-        val delayMs = retryDelayOverrideMs
-            ?: (expiresAtMs - nowMs - wopiRefreshLeadMs).coerceAtLeast(wopiMinRefreshDelayMs)
+        val delayMs = if (isRetry) {
+            wopiRetryDelayOverrideMs ?: RustSpacesContractHelpers.computeWopiRetryDelayMs(expiresAtMs, nowMs)?.toLong()
+        } else {
+            wopiRefreshDelayOverrideMs ?: RustSpacesContractHelpers.computeWopiRefreshDelayMs(expiresAtMs, nowMs)?.toLong()
+        } ?: return
         wopiRefreshJob = viewModelScope.launch {
             delay(delayMs)
             if (sessionEpoch.get() != epoch || wopiSeq.get() != seq) return@launch
@@ -8376,13 +8467,13 @@ class AlkemioStore(
             if (sessionEpoch.get() != epoch || wopiSeq.get() != seq) return@launch
             val refreshed = refreshResult.getOrNull()
             if (refreshed == null) {
-                // Keep the live WebView open and retry cleanly with >= wopiMinRefreshDelayMs backoff
+                // Keep the live WebView open and retry cleanly using Rust's retry backoff
                 scheduleWopiRefresh(
                     documentId = documentId,
                     expiresAtMs = expiresAtMs,
                     seq = seq,
                     epoch = epoch,
-                    retryDelayOverrideMs = (delayMs * 2L).coerceIn(wopiMinRefreshDelayMs, 5L * 60_000L),
+                    isRetry = true,
                 )
                 return@launch
             }
@@ -8420,6 +8511,7 @@ class AlkemioStore(
             st.copy(activeWopiDocument = st.activeWopiDocument?.copy(showDiscussion = nextShow))
         }
         val roomId = current.discussionRoomId
+        val slot = wopiRoomInterestSlot(current.documentId)
         if (nextShow && !roomId.isNullOrBlank()) {
             openDiscussionRoom(
                 roomId = roomId,
@@ -8427,6 +8519,7 @@ class AlkemioStore(
                 title = current.discussionTitle ?: current.title,
                 openPhoneSheet = isCompact,
                 ownerTag = "wopi",
+                slot = slot,
             )
         } else if (!nextShow && _uiState.value.activeDiscussion?.ownerTag == "wopi") {
             closeDiscussionRoom()
@@ -8434,18 +8527,175 @@ class AlkemioStore(
     }
 
     fun closeWopiDocument() {
+        val docId = _uiState.value.activeWopiDocument?.documentId
         wopiSeq.incrementAndGet()
         wopiRefreshJob?.cancel()
         wopiRefreshJob = null
         clearEphemeralWopiBrowserStorage()
-        if (_uiState.value.activeDiscussion?.ownerTag == "wopi") {
-            releaseActiveRoomInterestAsync()
+        if (_uiState.value.activeDiscussion?.ownerTag == "wopi" || docId != null) {
+            releaseActiveRoomInterestAsync(docId?.let { wopiRoomInterestSlot(it) })
         }
         _uiState.update {
             it.copy(
                 activeWopiDocument = null,
                 activeDiscussion = if (it.activeDiscussion?.ownerTag == "wopi") null else it.activeDiscussion,
                 showPhoneDiscussionSheet = if (it.activeDiscussion?.ownerTag == "wopi") false else it.showPhoneDiscussionSheet,
+            )
+        }
+        maybeReopenSpaceUpdatesScope()
+    }
+
+    // MARK: - Native In-App PDF Viewer (WP-M7-1c)
+
+    fun openPdfDocument(
+        documentId: String,
+        title: String,
+        browserUrl: String? = null,
+        discussionRoomId: String? = null,
+        discussionTitle: String? = null,
+        returnTitle: String? = null,
+    ) {
+        val seq = pdfSeq.incrementAndGet()
+        pdfLoadJob?.cancel()
+        pdfLoadJob = null
+        if (_uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+        }
+
+        _uiState.update {
+            it.copy(
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
+                activeWopiDocument = null,
+                activePdfDocument = ActivePdfDocumentState(
+                    documentId = documentId,
+                    title = title,
+                    browserUrl = browserUrl,
+                    cached = null,
+                    isLoading = true,
+                    errorMessage = null,
+                    discussionRoomId = discussionRoomId,
+                    discussionTitle = discussionTitle ?: title,
+                    showDiscussion = false,
+                    returnTitle = returnTitle ?: it.activeSpaceSummary?.displayName,
+                ),
+            )
+        }
+
+        if (_uiState.value.isDemoMode) {
+            val demoPdf = DemoFixtureFactory.cachedPdfDocument(documentId, title)
+            _uiState.update { st ->
+                val cur = st.activePdfDocument ?: return@update st
+                st.copy(
+                    activePdfDocument = cur.copy(
+                        title = demoPdf.title.ifBlank { cur.title },
+                        cached = demoPdf,
+                        discussionRoomId = demoPdf.discussionRoomId ?: cur.discussionRoomId,
+                        isLoading = false,
+                        errorMessage = null,
+                    ),
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        pdfLoadJob = viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching {
+                    gw.recordRecentWorkItem(
+                        FfiContinueWorkingItem(
+                            objectId = documentId,
+                            kind = FfiWorkObjectKind.PDF,
+                            title = title,
+                            spaceId = _uiState.value.activeSpaceLensId,
+                            spaceTitle = returnTitle ?: _uiState.value.activeSpaceSummary?.displayName,
+                            isLocalDraft = false,
+                            touchedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            val result = withContext(ioDispatcher) { runCatching { gw.fetchDocumentPdf(documentId) } }
+            if (sessionEpoch.get() != epoch || pdfSeq.get() != seq) return@launch
+            result.onSuccess { cached ->
+                _uiState.update { st ->
+                    val cur = st.activePdfDocument ?: return@update st
+                    if (cur.documentId != documentId) return@update st
+                    st.copy(
+                        activePdfDocument = cur.copy(
+                            title = cached.title.ifBlank { cur.title },
+                            browserUrl = cached.url ?: cur.browserUrl,
+                            cached = cached,
+                            discussionRoomId = cached.discussionRoomId ?: cur.discussionRoomId,
+                            isLoading = false,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    val cur = st.activePdfDocument ?: return@update st
+                    if (cur.documentId != documentId) return@update st
+                    st.copy(
+                        activePdfDocument = cur.copy(
+                            isLoading = false,
+                            errorMessage = UserFacingError.message(err),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun reloadPdfDocument() {
+        val current = _uiState.value.activePdfDocument ?: return
+        openPdfDocument(
+            documentId = current.documentId,
+            title = current.title,
+            browserUrl = current.browserUrl,
+            discussionRoomId = current.discussionRoomId,
+            discussionTitle = current.discussionTitle,
+            returnTitle = current.returnTitle,
+        )
+    }
+
+    fun togglePdfDiscussion(isCompact: Boolean = false) {
+        val current = _uiState.value.activePdfDocument ?: return
+        val nextShow = !current.showDiscussion
+        _uiState.update { st ->
+            st.copy(activePdfDocument = st.activePdfDocument?.copy(showDiscussion = nextShow))
+        }
+        val roomId = current.discussionRoomId
+        val slot = pdfRoomInterestSlot(current.documentId)
+        if (nextShow && !roomId.isNullOrBlank()) {
+            openDiscussionRoom(
+                roomId = roomId,
+                kind = FfiRoomKind.COMMENTS,
+                title = current.discussionTitle ?: current.title,
+                openPhoneSheet = isCompact,
+                ownerTag = "pdf",
+                slot = slot,
+            )
+        } else if (!nextShow && _uiState.value.activeDiscussion?.ownerTag == "pdf") {
+            closeDiscussionRoom()
+        }
+    }
+
+    fun closePdfDocument() {
+        val docId = _uiState.value.activePdfDocument?.documentId
+        pdfSeq.incrementAndGet()
+        pdfLoadJob?.cancel()
+        pdfLoadJob = null
+        if (_uiState.value.activeDiscussion?.ownerTag == "pdf" || docId != null) {
+            releaseActiveRoomInterestAsync(docId?.let { pdfRoomInterestSlot(it) })
+        }
+        _uiState.update {
+            it.copy(
+                activePdfDocument = null,
+                activeDiscussion = if (it.activeDiscussion?.ownerTag == "pdf") null else it.activeDiscussion,
+                showPhoneDiscussionSheet = if (it.activeDiscussion?.ownerTag == "pdf") false else it.showPhoneDiscussionSheet,
             )
         }
         maybeReopenSpaceUpdatesScope()
@@ -8458,7 +8708,8 @@ class AlkemioStore(
             state.activeSpaceLensId != null &&
             state.activeSpaceScope == SpaceScope.UPDATES &&
             state.activeDiscussion == null &&
-            state.activeWopiDocument == null
+            state.activeWopiDocument == null &&
+            state.activePdfDocument == null
         ) {
             setSpaceScope(SpaceScope.UPDATES)
         }

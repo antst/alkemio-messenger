@@ -433,4 +433,30 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletWopiOfficeDark() = captureScene("tablet-wopi-office", FfiAppearancePreference.DARK, 1280, "tablet-wopi-office-dark.png")
+
+    // WP-M7-1c: Native In-App PDF Viewer + Attached Discussion, Activity Collabora & PDF cards, Clickable Comment Links
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhonePdfViewerLight() = captureScene("phone-pdf-viewer", FfiAppearancePreference.LIGHT, 393, "phone-pdf-viewer-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhonePdfViewerDiscussionDark() = captureScene("phone-pdf-viewer-discussion", FfiAppearancePreference.DARK, 393, "phone-pdf-viewer-discussion-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletPdfViewerLight() = captureScene("tablet-pdf-viewer", FfiAppearancePreference.LIGHT, 1280, "tablet-pdf-viewer-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletPdfViewerDark() = captureScene("tablet-pdf-viewer", FfiAppearancePreference.DARK, 1280, "tablet-pdf-viewer-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityDocsLight() = captureScene("phone-activity-docs", FfiAppearancePreference.LIGHT, 393, "phone-activity-docs-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityDocsDark() = captureScene("tablet-activity-docs", FfiAppearancePreference.DARK, 1280, "tablet-activity-docs-dark.png")
 }
