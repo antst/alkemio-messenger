@@ -683,7 +683,7 @@ pub mod ffi {
         pub error: CppError,
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone)]
     pub struct CppWopiDocumentSession {
         pub document_id: String,
         pub doc_type: String,
@@ -696,7 +696,7 @@ pub mod ffi {
         pub can_edit: bool,
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone)]
     pub struct CppWopiDocumentSessionResult {
         pub session: CppWopiDocumentSession,
         pub error: CppError,
@@ -2876,6 +2876,31 @@ fn map_wopi_session(s: WopiDocumentSession) -> ffi::CppWopiDocumentSession {
         expires_at_ms: s.expires_at_ms,
         edit_denied_reason: s.edit_denied_reason.unwrap_or_default(),
         can_edit: s.can_edit,
+    }
+}
+
+impl std::fmt::Debug for ffi::CppWopiDocumentSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CppWopiDocumentSession")
+            .field("document_id", &self.document_id)
+            .field("doc_type", &self.doc_type)
+            .field("title", &self.title)
+            .field("editor_url", &"<redacted>")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("edit_denied_reason", &self.edit_denied_reason)
+            .field("can_edit", &self.can_edit)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ffi::CppWopiDocumentSessionResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CppWopiDocumentSessionResult")
+            .field("session", &self.session)
+            .field("error", &self.error)
+            .finish()
     }
 }
 

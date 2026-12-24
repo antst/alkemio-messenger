@@ -408,7 +408,7 @@ impl From<SpaceDocumentSummary> for FfiSpaceDocumentSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiWopiDocumentSession {
     pub document_id: String,
     pub doc_type: FfiSpaceDocumentType,
@@ -419,6 +419,22 @@ pub struct FfiWopiDocumentSession {
     pub expires_at_ms: i64,
     pub edit_denied_reason: Option<String>,
     pub can_edit: bool,
+}
+
+impl std::fmt::Debug for FfiWopiDocumentSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiWopiDocumentSession")
+            .field("document_id", &self.document_id)
+            .field("doc_type", &self.doc_type)
+            .field("title", &self.title)
+            .field("editor_url", &"<redacted>")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("edit_denied_reason", &self.edit_denied_reason)
+            .field("can_edit", &self.can_edit)
+            .finish()
+    }
 }
 
 impl From<WopiDocumentSession> for FfiWopiDocumentSession {

@@ -1324,6 +1324,12 @@ impl MatrixAdapter {
                         }
                     }
                     let desired_presence = *self.desired_presence.read().await;
+                    // Register the wake listener BEFORE snapshotting `room_interests` so a
+                    // `notify_waiters()` call arriving between reading `room_interests` and
+                    // entering `tokio::select!` is never lost.
+                    let interest_wake = self.sync_wake.notified();
+                    tokio::pin!(interest_wake);
+                    interest_wake.as_mut().enable();
                     let subscribed_rooms: Vec<String> = {
                         let guard = self
                             .room_interests
@@ -1363,7 +1369,7 @@ impl MatrixAdapter {
                             }
                             continue;
                         }
-                        _ = self.sync_wake.notified(), if timeout_ms > 0 => {
+                        _ = &mut interest_wake, if timeout_ms > 0 => {
                             interest_wake_immediate = true;
                             continue;
                         }

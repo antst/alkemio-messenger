@@ -80,9 +80,16 @@ impl MessengerEngine {
     }
 
     /// Releases a previously acquired `RoomInterest` lease (idempotent if already released or
-    /// if the session changed).
+    /// if the session changed). Uses a synchronous `try_read` fast-path so cancelled caller
+    /// futures (e.g. Kotlin coroutines / Swift Tasks cancelled on view teardown) still release
+    /// without suspending.
     pub async fn release_room_interest(&self, lease_id: u64) -> DomainResult<()> {
-        let Ok(rt) = self.require_runtime().await else {
+        let rt_opt = if let Ok(guard) = self.runtime.try_read() {
+            guard.clone()
+        } else {
+            self.runtime.read().await.clone()
+        };
+        let Some(rt) = rt_opt else {
             return Ok(());
         };
         let mut leases = rt

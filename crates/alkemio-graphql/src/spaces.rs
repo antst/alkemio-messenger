@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alkemio_domain::{
     DocumentId, DomainError, DomainResult, EventContentView, GalleryImageView, JoiningSpacePreview,
@@ -1016,10 +1016,10 @@ impl AlkemioGraphqlClient {
 
         let mut all_nodes: Vec<WireSpaceSummary> = Vec::new();
         let mut recent_by_id: HashMap<Uuid, i64> = HashMap::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut after: Option<String> = None;
         let mut is_first = true;
-        // Defensive upper bound against buggy infinite cursor loops on remote servers.
-        for _ in 0..20 {
+        loop {
             let query = if is_first {
                 &first_page_query
             } else {
@@ -1038,11 +1038,16 @@ impl AlkemioGraphqlClient {
             is_first = false;
             all_nodes.extend(data.spaces.edges.into_iter().map(|e| e.node));
             match data.spaces.page_info {
-                Some(pi) if pi.has_next_page && pi.end_cursor.is_some() => {
-                    if pi.end_cursor == after {
+                Some(pi) if pi.has_next_page => {
+                    let Some(cursor) = pi.end_cursor.filter(|c| !c.is_empty()) else {
                         break;
+                    };
+                    if !seen_cursors.insert(cursor.clone()) {
+                        return Err(DomainError::Protocol(
+                            "spaces pagination repeated an earlier cursor".into(),
+                        ));
                     }
-                    after = pi.end_cursor;
+                    after = Some(cursor);
                 }
                 _ => break,
             }
@@ -2182,5 +2187,80 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn list_my_spaces_paginates_past_20_pages_and_rejects_cursor_loops() {
+        // 1) 25 sequential pages must all be fetched with zero silent truncation.
+        let total_pages = 25usize;
+        let endpoint = spawn_gql_mock(move |_auth, body| {
+            let after = body["variables"]["after"].as_str();
+            let page_idx: usize = after
+                .and_then(|c| c.strip_prefix("p"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let next_idx = page_idx + 1;
+            let has_next = next_idx < total_pages;
+            (
+                200,
+                json!({
+                    "data": {
+                        "spaces": {
+                            "edges": [{
+                                "node": {
+                                    "id": Uuid::new_v4(),
+                                    "handle": format!("space-{page_idx}"),
+                                    "url": format!("/hub/space-{page_idx}"),
+                                    "kind": "SPACE",
+                                    "status": "ACTIVE",
+                                    "depth": 0,
+                                    "about": { "displayName": format!("Space {page_idx}") }
+                                }
+                            }],
+                            "pageInfo": {
+                                "endCursor": has_next.then(|| format!("p{next_idx}")),
+                                "hasNextPage": has_next
+                            }
+                        }
+                    }
+                }),
+            )
+        })
+        .await;
+        let client = AlkemioGraphqlClient::new(
+            reqwest::Client::new(),
+            endpoint,
+            Arc::new(StaticToken("tok")),
+        );
+        let spaces = client.list_my_spaces().await.unwrap();
+        assert_eq!(spaces.len(), total_pages);
+
+        // 2) A server that cycles cursors (c1 -> c2 -> c1) must fail explicitly instead of looping.
+        let loop_endpoint = spawn_gql_mock(move |_auth, body| {
+            let next_cursor = match body["variables"]["after"].as_str() {
+                None => "c1",
+                Some("c1") => "c2",
+                _ => "c1",
+            };
+            (
+                200,
+                json!({
+                    "data": {
+                        "spaces": {
+                            "edges": [],
+                            "pageInfo": { "endCursor": next_cursor, "hasNextPage": true }
+                        }
+                    }
+                }),
+            )
+        })
+        .await;
+        let loop_client = AlkemioGraphqlClient::new(
+            reqwest::Client::new(),
+            loop_endpoint,
+            Arc::new(StaticToken("tok")),
+        );
+        let err = loop_client.list_my_spaces().await.unwrap_err();
+        assert!(matches!(err, DomainError::Protocol(_)));
     }
 }
