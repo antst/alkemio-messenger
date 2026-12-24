@@ -116,7 +116,7 @@ public struct AlkemioNotificationsFeedView: View {
 
     private var feedHeader: some View {
         HStack(spacing: ClarityTokens.Space.s8) {
-            Text(titleOverride ?? ClarityStrings.feedTitle)
+            Text(titleOverride ?? ClarityStrings.navActivity)
                 .font(ClarityTokens.Typography.title.font)
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
             Spacer()
@@ -236,10 +236,42 @@ public struct AlkemioNotificationsFeedView: View {
             .padding(ClarityTokens.Space.s24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let briefing = ActivityBriefingSectioning(
+                items: displayedItems,
+                respondedRequestIds: store.respondedRequestIds
+            )
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(displayedItems, id: \.id) { item in
-                        notificationRow(item)
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if !briefing.needsYou.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityNeedsYou)
+                        ForEach(briefing.needsYou, id: \.id) { item in
+                            notificationRow(item)
+                        }
+                    }
+
+                    if !briefing.moved.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityMoved)
+                        ForEach(briefing.moved, id: \.id) { item in
+                            notificationRow(item)
+                        }
+                    }
+
+                    if !briefing.stillOpen.isEmpty || !briefing.earlier.isEmpty {
+                        caughtUpDivider
+                    }
+
+                    if !briefing.stillOpen.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityStillOpen)
+                        ForEach(briefing.stillOpen, id: \.id) { item in
+                            notificationRow(item)
+                        }
+                    }
+
+                    if !briefing.earlier.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityEarlier)
+                        ForEach(briefing.earlier, id: \.id) { item in
+                            notificationRow(item)
+                        }
                     }
 
                     if store.alkemioNotificationsHasMore {
@@ -339,7 +371,8 @@ public struct AlkemioNotificationsFeedView: View {
                     Text(item.title)
                         .font(ClarityTokens.Typography.rowTitle.font.weight(item.isRead ? .medium : .semibold))
                         .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                     Spacer(minLength: 4)
                     Text(formatCompactTimestamp(item.createdAtMs))
                         .font(ClarityTokens.Typography.badge.font)
@@ -367,6 +400,17 @@ public struct AlkemioNotificationsFeedView: View {
                                 : ClarityStrings.feedOpenWhiteboard
                         )
                         .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                    } else if let roomId = item.targetRoomId, !roomId.isEmpty,
+                              let messageId = item.targetMessageId, !messageId.isEmpty
+                    {
+                        ClarityIconView(.navChats, size: 11.5, lineWidth: 1.75)
+                        Text(ClarityStrings.spacesComments)
+                            .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                    } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                        ClarityIconView(.navSpaces, size: 11.5, lineWidth: 1.75)
+                        Text(store.spaces.first(where: { $0.id == spaceId })?.displayName ?? ClarityStrings.spacesTitle)
+                            .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                            .lineLimit(1)
                     } else if store.matchedChatRoomId(for: item) != nil {
                         ClarityIconView(.navChats, size: 11.5, lineWidth: 1.75)
                         Text(ClarityStrings.feedOpenChat)
@@ -381,6 +425,62 @@ public struct AlkemioNotificationsFeedView: View {
                 }
                 .foregroundStyle(ClarityTokens.Colors.accent)
                 .padding(.top, 2)
+
+                if SpaceInvitationVerbs.isSpaceInvitation(item),
+                   let requestId = item.targetRequestId,
+                   !store.respondedRequestIds.contains(requestId)
+                {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task {
+                                await store.respondToActivityInvitation(
+                                    notificationId: item.id,
+                                    requestId: requestId,
+                                    accept: true,
+                                    spaceId: item.targetSpaceId
+                                )
+                            }
+                        } label: {
+                            Text(ClarityStrings.activityAcceptInvite)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    ClarityTokens.Colors.accent,
+                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Task {
+                                await store.respondToActivityInvitation(
+                                    notificationId: item.id,
+                                    requestId: requestId,
+                                    accept: false,
+                                    spaceId: item.targetSpaceId
+                                )
+                            }
+                        } label: {
+                            Text(ClarityStrings.activityDeclineInvite)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    ClarityTokens.Colors.surfaceCanvas,
+                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 4)
+                }
             }
         }
         .padding(10)
@@ -453,5 +553,34 @@ public struct AlkemioNotificationsFeedView: View {
                 }
             }
         }
+    }
+
+    private func briefingSectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            .padding(.horizontal, 4)
+            .padding(.top, 4)
+    }
+
+    private var caughtUpDivider: some View {
+        HStack(spacing: 8) {
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
+            HStack(spacing: 4) {
+                ClarityIconView(.actionCheck, size: 11, lineWidth: 2.0)
+                    .foregroundStyle(ClarityTokens.Colors.success)
+                Text(ClarityStrings.activityAllCaughtUp)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    .lineLimit(1)
+            }
+            .fixedSize()
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
+        }
+        .padding(.vertical, 6)
     }
 }

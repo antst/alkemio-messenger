@@ -163,6 +163,42 @@ public struct ActivityDetailCanvasView: View {
             kindBadge(for: item)
             readStatusPill(isRead: item.isRead)
 
+            let briefing = ActivityBriefingSectioning(
+                items: store.alkemioNotifications,
+                respondedRequestIds: store.respondedRequestIds
+            )
+            if let pos = briefing.queuePosition(for: item.id), !isCompactPhone {
+                HStack(spacing: 6) {
+                    Text("\(pos.index) of \(pos.total)")
+                        .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    let nextId = briefing.nextNeedsYouId(after: item.id)
+                    Button {
+                        Task {
+                            await store.markAlkemioNotificationRead(id: item.id)
+                            if let nextId {
+                                store.selectNotification(nextId, startDwellTimer: true)
+                            }
+                        }
+                    } label: {
+                        Text(
+                            nextId != nil
+                                ? ClarityStrings.activityQueueNext
+                                : ClarityStrings.activityQueueDone
+                        )
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            ClarityTokens.Colors.accent.opacity(0.12),
+                            in: Capsule(style: .circular)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
             Spacer(minLength: 6)
 
             if isCompactPhone {
@@ -295,12 +331,6 @@ public struct ActivityDetailCanvasView: View {
 
                     // Typed CTA row
                     actionRow(for: item)
-
-                    if let hint = browserHint(for: item) {
-                        Text(hint)
-                            .font(ClarityTokens.Typography.caption.font)
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    }
                 }
                 .padding(ClarityTokens.Space.s20)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -323,7 +353,31 @@ public struct ActivityDetailCanvasView: View {
     @ViewBuilder
     private func actionRow(for item: FfiAlkemioNotificationItem) -> some View {
         HStack(spacing: ClarityTokens.Space.s12) {
-            if let target = item.documentTarget, target.kind == .memo {
+            if SpaceInvitationVerbs.isSpaceInvitation(item),
+               let requestId = item.targetRequestId,
+               !store.respondedRequestIds.contains(requestId)
+            {
+                primaryActionButton(title: ClarityStrings.activityAcceptInvite, icon: .actionCheck) {
+                    Task {
+                        await store.respondToActivityInvitation(
+                            notificationId: item.id,
+                            requestId: requestId,
+                            accept: true,
+                            spaceId: item.targetSpaceId
+                        )
+                    }
+                }
+                secondaryActionButton(title: ClarityStrings.activityDeclineInvite, icon: .actionClose) {
+                    Task {
+                        await store.respondToActivityInvitation(
+                            notificationId: item.id,
+                            requestId: requestId,
+                            accept: false,
+                            spaceId: item.targetSpaceId
+                        )
+                    }
+                }
+            } else if let target = item.documentTarget, target.kind == .memo {
                 primaryActionButton(title: ClarityStrings.feedOpenMemo, icon: .docMemo) {
                     store.openNotificationTarget(
                         item,
@@ -344,6 +398,35 @@ public struct ActivityDetailCanvasView: View {
                         openInBrowser: { openURL($0) },
                         forceBrowser: false
                     )
+                }
+                if let url = resolvedUrl(for: item) {
+                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
+                        Task { await store.markAlkemioNotificationRead(id: item.id) }
+                        openURL(url)
+                    }
+                }
+            } else if let roomId = item.targetRoomId, !roomId.isEmpty,
+                      let messageId = item.targetMessageId, !messageId.isEmpty
+            {
+                primaryActionButton(title: "View comments", icon: .navChats) {
+                    Task { await store.openNotificationCommentDeepLink(item) }
+                }
+                if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                    secondaryActionButton(title: "Open in Space", icon: .navSpaces) {
+                        Task {
+                            await store.markAlkemioNotificationRead(id: item.id)
+                            store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                            await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                        }
+                    }
+                }
+            } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                primaryActionButton(title: "Open in Space", icon: .navSpaces) {
+                    Task {
+                        await store.markAlkemioNotificationRead(id: item.id)
+                        store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                        await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                    }
                 }
                 if let url = resolvedUrl(for: item) {
                     secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {

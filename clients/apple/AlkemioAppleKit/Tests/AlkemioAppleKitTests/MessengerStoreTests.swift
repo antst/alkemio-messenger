@@ -6,7 +6,7 @@ import XCTest
 
 /// Safe `FfiSubscription` subclass for Swift unit tests that overrides `cancel()` so
 /// tests never invoke the Rust FFI destructor/cancel on a synthetic `noHandle` object.
-private final class FakeSubscription: FfiSubscription, @unchecked Sendable {
+final class FakeSubscription: FfiSubscription, @unchecked Sendable {
     var cancelled = false
 
     init() {
@@ -41,7 +41,7 @@ private final class MockOAuthAuthorizer: OAuthAuthorizer {
 }
 
 /// Actor-isolated async gate for synchronizing mock nonisolated callbacks with `@MainActor` tests.
-private actor AsyncGate {
+actor AsyncGate {
     private var entered = false
     private var released = false
     private var enterWaiters: [CheckedContinuation<Void, Never>] = []
@@ -88,7 +88,7 @@ private actor AsyncGate {
     }
 }
 
-private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
+class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
     private let stateLock = NSLock()
     var restoreResult: Bool = false
     var loginRequest = FfiLoginRequest(
@@ -332,6 +332,40 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func roomSharedContentCounts(roomUuid: String) throws -> FfiSharedContentCounts {
         FfiSharedContentCounts(mediaCount: 0, filesCount: 0, linksCount: 0)
     }
+    func acquireRoomInterest(roomUuid: String, kind: FfiRoomKind) async throws -> UInt64 { 1 }
+    func releaseRoomInterest(leaseId: UInt64) async throws {}
+    func fetchRoomMessageContext(roomUuid: String, eventUuid: String, limit: UInt32) async throws -> FfiRoomMessageContextPage {
+        FfiRoomMessageContextPage(items: [], targetEventFound: false, startToken: nil, endToken: nil)
+    }
+    func listMySpaces() async throws -> [FfiSpaceSummary] { [] }
+    func cachedSpaces() throws -> [FfiSpaceSummary] { [] }
+    func getSpaceDetail(spaceUuid: String) async throws -> FfiSpaceDetail? { nil }
+    func listSpacePosts(spaceUuid: String, stageUuid: String?, kinds: [String]?, order: FfiPostOrder, first: UInt32, after: String?) async throws -> FfiPostPage {
+        FfiPostPage(items: [], endCursor: nil, hasNextPage: false)
+    }
+    func listPostResponses(postUuid: String, mineOnly: Bool, order: FfiPostOrder, first: UInt32, after: String?) async throws -> FfiPostPage {
+        FfiPostPage(items: [], endCursor: nil, hasNextPage: false)
+    }
+    func votePoll(postUuid: String, optionUuids: [String]) async throws -> FfiPostItem {
+        throw FfiError.InvalidArgument(message: "poll not mocked")
+    }
+    func listSpaceMembers(spaceUuid: String, terms: String?, first: UInt32, after: String?) async throws -> FfiSpaceMemberPage {
+        FfiSpaceMemberPage(items: [], endCursor: nil, hasNextPage: false)
+    }
+    func joinSpace(spaceUuid: String) async throws {}
+    func respondToMembershipRequest(requestUuid: String, event: String) async throws {}
+    func pinSpace(spaceUuid: String, pinned: Bool) throws {}
+    func listContinueWorking(limit: UInt32) async throws -> [FfiContinueWorkingItem] { [] }
+    func getSpaceLensState(spaceUuid: String) throws -> FfiSpaceLensState? { nil }
+    func setSpaceLensState(state: FfiSpaceLensState) throws {}
+    func openWopiDocument(documentUuid: String) async throws -> FfiWopiDocumentSession {
+        throw FfiError.InvalidArgument(message: "wopi not mocked")
+    }
+    func getPostDetail(postUuid: String) async throws -> FfiPostItem? { nil }
+    func listSpaceActivity(spaceUuid: String?, mineOnly: Bool, first: UInt32, after: String?) async throws -> FfiSpaceActivityPage {
+        FfiSpaceActivityPage(items: [], endCursor: nil, hasNextPage: false)
+    }
+    func recordRecentWorkItem(item: FfiContinueWorkingItem) throws {}
     func listRoomSharedContent(roomUuid: String, kind: FfiSharedContentKind, beforeTsMs: Int64?, limit: UInt32) throws -> [FfiSharedContentItem] {
         []
     }

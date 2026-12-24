@@ -118,6 +118,7 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
 struct AlkemioMacApp: App {
     @NSApplicationDelegateAdaptor(AlkemioMacAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @FocusedValue(\.activeMemoSession) private var activeMemoSession
     @State private var store: MessengerStore
 
@@ -189,6 +190,12 @@ struct AlkemioMacApp: App {
                     }
                     store.onOpenWhiteboardWindow = { docId in
                         openWindow(id: "whiteboard", value: docId)
+                    }
+                    store.onOpenWopiWindow = { docId in
+                        openWindow(id: "wopi-document", value: docId)
+                    }
+                    store.onCloseWopiWindow = { docId in
+                        dismissWindow(id: "wopi-document", value: docId)
                     }
                     store.onOpenCallWindow = {
                         openWindow(id: "call")
@@ -277,6 +284,19 @@ struct AlkemioMacApp: App {
             }
         }
         .defaultSize(width: 1080, height: 760)
+
+        WindowGroup(id: "wopi-document", for: String.self) { $documentId in
+            if let documentId, !documentId.isEmpty {
+                WopiDocumentWindowView(
+                    store: store,
+                    documentId: documentId,
+                    onClose: { store.onCloseWopiWindow?(documentId) }
+                )
+                .frame(minWidth: 720, minHeight: 540)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+            }
+        }
+        .defaultSize(width: 1120, height: 780)
 
         Window("Call", id: "call") {
             UndockedCallWindowView(store: store)
