@@ -2225,6 +2225,16 @@ Item {
                     function openSpaceDiscussion(rid, title, kind) { spaceDiscussionVisible = true }
                     function closeSpaceDiscussion() { spaceDiscussionVisible = false }
                     function openSpaceDocument(did, dt, title, url, rid) { lastOpenedDocId = did }
+                    function evaluatePollSelection(minC, maxC, allowsMulti, selCount) {
+                        const effMin = Math.max(1, minC)
+                        const effMax = allowsMulti ? maxC : 1
+                        return {
+                            canSubmit: selCount >= effMin && (effMax === 0 || selCount <= effMax),
+                            effectiveMin: effMin,
+                            effectiveMax: effMax,
+                            hintKind: (!allowsMulti || effMax === 1) ? "exact_one" : (effMax === effMin ? "exact_count" : "range")
+                        }
+                    }
                 }
             `, testRoot)
             verify(mockSpaceCtrl !== null)
@@ -2438,6 +2448,21 @@ Item {
                     function markAllNotificationsRead() {}
                     function refreshNotificationsFeed(a) {}
                     function submitPollVote(pid, ids) {}
+                    function evaluatePollSelection(minC, maxC, allowsMulti, selCount) {
+                        const effMin = Math.max(1, minC)
+                        const effMax = allowsMulti ? maxC : 1
+                        let hintKind = "exact_one"
+                        if (!allowsMulti || effMax === 1) hintKind = "exact_one"
+                        else if (effMax === 0) hintKind = "at_least"
+                        else if (effMax === effMin) hintKind = "exact_count"
+                        else hintKind = "range"
+                        return {
+                            canSubmit: selCount >= effMin && (effMax === 0 || selCount <= effMax),
+                            effectiveMin: effMin,
+                            effectiveMax: effMax,
+                            hintKind: hintKind
+                        }
+                    }
                 }
             `, testRoot)
             const feedComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
@@ -2532,8 +2557,20 @@ Item {
                 verify(linkTextObj.text.indexOf("&lt;b&gt;Check&lt;/b&gt;") >= 0)
                 verify(linkTextObj.text.indexOf("<b>") < 0)
                 verify(linkTextObj.text.indexOf("<a href=\"https://alkem.io/coastal/documents/doc-pdf-brief\">") >= 0)
-                linkTextObj.linkActivated("https://alkem.io/coastal/documents/doc-pdf-brief")
-                compare(activatedUrl, "https://alkem.io/coastal/documents/doc-pdf-brief")
+
+                // Opus R2 #3: Query-string `&` MUST NOT be corrupted to `&amp;` when clicked via Qt StyledText,
+                // AND case-insensitive `HTTPS://` matches cleanly!
+                activatedUrl = ""
+                linkTextObj.plainText = "HTTPS://alkem.io/a?x=1&y=2"
+                compare(linkTextObj.hasLinks, true)
+                compare(linkTextObj.textFormat, Text.StyledText)
+                verify(linkTextObj.text.indexOf("href=\"HTTPS://alkem.io/a?x=1&y=2\"") >= 0)
+                verify(linkTextObj.text.indexOf(">HTTPS://alkem.io/a?x=1&amp;y=2</a>") >= 0)
+                waitForRendering(linkTextObj)
+                compare(linkTextObj.linkAt(linkTextObj.width * 0.25, linkTextObj.height * 0.5),
+                        "HTTPS://alkem.io/a?x=1&y=2")
+                mouseClick(linkTextObj, linkTextObj.width * 0.25, linkTextObj.height * 0.5)
+                compare(activatedUrl, "HTTPS://alkem.io/a?x=1&y=2")
             } finally {
                 linkTextObj.destroy()
             }
@@ -2545,6 +2582,7 @@ Item {
                     property string documentId: "doc-pdf-test"
                     property string title: "<b>Coastal Brief.pdf</b>"
                     property string filename: "coastal-brief.pdf"
+                    property string localPath: "/tmp/coastal-brief.pdf"
                     property bool loading: false
                     property string errorText: ""
                     property int pageCount: 2
@@ -2607,6 +2645,27 @@ Item {
                 pDiscToggle.clicked()
                 compare(mockPdf.discussionVisible, true)
                 compare(pDiscDrawer.visible, true)
+
+                // Opus R2 #7: Zoomed PDF pages (200%) expand `contentWidth > width` and support horizontal scrolling!
+                const pList = findChild(pdfWin.contentItem, "pdfPageListView")
+                verify(pList !== null)
+                compare(pList.flickableDirection, Flickable.HorizontalAndVerticalFlick)
+                mockPdf.zoomFactor = 2.0
+                verify(pList.contentWidth > pList.width)
+                pList.contentX = 80
+                compare(pList.contentX, 80)
+
+                // Opus R2 #5: Error state surfaces explicit Retry + Save PDF… + Open in browser actions!
+                mockPdf.pageCount = 0
+                mockPdf.errorText = "PDF preview isn't available on this system."
+                mockPdf.hasWebUrl = true
+                const pErr = findChild(pdfWin.contentItem, "pdfErrorState")
+                const pErrSave = findChild(pdfWin.contentItem, "pdfErrorSaveBtn")
+                const pErrBrowser = findChild(pdfWin.contentItem, "pdfErrorBrowserBtn")
+                verify(pErr !== null && pErrSave !== null && pErrBrowser !== null)
+                compare(pErr.visible, true)
+                compare(pErrSave.visible, true)
+                compare(pErrBrowser.visible, true)
             } finally {
                 pdfWin.destroy()
                 mockPdf.destroy()

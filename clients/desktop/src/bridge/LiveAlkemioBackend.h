@@ -354,7 +354,8 @@ private:
     std::unique_ptr<QThread> m_eventThread;
     std::unique_ptr<QThread> m_docEventThread;
     QThreadPool m_workerPool;
-    QThreadPool m_callMediaPool; // Single-threaded FIFO queue for all LiveKit media commands
+    QThreadPool m_callMediaPool;    // Single-threaded FIFO queue for all LiveKit media commands
+    QThreadPool m_roomInterestPool; // Single-threaded FIFO queue for RoomInterest slot transitions
 
     mutable QMutex m_cacheMutex;
     QHash<QString, QString> m_nextBatchByRoom;

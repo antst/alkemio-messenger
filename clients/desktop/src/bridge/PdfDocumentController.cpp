@@ -4,20 +4,28 @@
 #include "bridge/UserFacingError.h"
 #include "bridge/WopiOriginPolicy.h"
 
-#include <QColor>
 #include <QFile>
 #include <QFileInfo>
-#include <QFont>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <QMutexLocker>
-#include <QPainter>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QStandardPaths>
+#include <QThreadPool>
 #include <QUrl>
 
 namespace alkemio::bridge {
+
+namespace {
+std::atomic_bool g_popplerDisabledForTests{false};
+} // namespace
+
+void PdfDocumentController::setPopplerDisabledForTests(bool disabled) {
+    g_popplerDisabledForTests.store(disabled, std::memory_order_release);
+}
 
 PdfDocumentController::PdfDocumentController(AlkemioBackend *backend,
                                              QString documentId,
@@ -37,17 +45,14 @@ PdfDocumentController::PdfDocumentController(AlkemioBackend *backend,
           std::move(discussionRoomId),
           m_title,
           this)),
-      m_openExternalUrlFn(std::move(openExternalUrlFn)) {
-#ifdef ALKEMIO_HAS_QT_PDF
-    m_pdfDoc = new QPdfDocument(this);
-#endif
+      m_openExternalUrlFn(std::move(openExternalUrlFn)),
+      m_renderState(std::make_shared<PdfRenderState>()) {
     connect(m_discussion, &DocumentDiscussionController::changed, this, &PdfDocumentController::discussionChanged);
-    PdfPageImageProvider::registerController(m_documentId, this);
+    PdfPageImageProvider::registerState(m_documentId, m_renderState);
 }
 
 PdfDocumentController::~PdfDocumentController() {
     closeSession();
-    PdfPageImageProvider::unregisterController(m_documentId, this);
 }
 
 QString PdfDocumentController::sizeLabel() const {
@@ -58,7 +63,7 @@ QString PdfDocumentController::sizeLabel() const {
 }
 
 bool PdfDocumentController::hasWebUrl() const {
-    return WopiOriginPolicy::isValidEditorUrl(QUrl(m_webUrl));
+    return !WopiOriginPolicy::safeBrowserUrl(m_webUrl, {}).isEmpty();
 }
 
 void PdfDocumentController::updateContext(const QString &fallbackTitle,
@@ -94,15 +99,17 @@ void PdfDocumentController::reloadPdf() {
     }
 
     QPointer<PdfDocumentController> self(this);
+    const std::shared_ptr<PdfRenderState> state = m_renderState;
     m_backend->fetchDocumentPdfJson(
-        m_documentId, [self, gen](BackendResult<QString> res) {
-            if (!self || self->m_closed || gen != self->m_loadGen) {
+        m_documentId, [self, state, gen](BackendResult<QString> res) {
+            if (!self || self->m_closed || state->closed.load(std::memory_order_acquire) ||
+                gen != self->m_loadGen) {
                 return;
             }
-            self->m_loading = false;
-            emit self->loadingChanged();
 
             if (!res.isOk() || !res.value) {
+                self->m_loading = false;
+                emit self->loadingChanged();
                 self->m_errorText = res.error ? UserFacingError::message(*res.error)
                                               : QStringLiteral("Couldn't open this PDF.");
                 emit self->errorChanged();
@@ -110,6 +117,8 @@ void PdfDocumentController::reloadPdf() {
             }
             const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
             if (!doc.isObject()) {
+                self->m_loading = false;
+                emit self->loadingChanged();
                 self->m_errorText = QStringLiteral("Couldn't open this PDF.");
                 emit self->errorChanged();
                 return;
@@ -136,92 +145,145 @@ void PdfDocumentController::reloadPdf() {
             if (self->m_discussion && !discRoom.isEmpty()) {
                 self->m_discussion->updateRoom(discRoom, self->m_title);
             }
-
-            QString loadErr;
-            if (!self->loadLocalPdfDocument(localPath, &loadErr)) {
-                self->m_errorText = loadErr.isEmpty()
-                                        ? QStringLiteral("Couldn't open this PDF.")
-                                        : loadErr;
-                emit self->errorChanged();
-                emit self->documentChanged();
-                return;
+            // Expose cached localPath immediately when valid so "Save PDF…" works even if rendering fails.
+            const QFileInfo fi(localPath);
+            if (!localPath.isEmpty() && fi.isAbsolute() && fi.exists() && fi.isFile()) {
+                self->m_localPath = localPath;
+            } else {
+                self->m_localPath.clear();
             }
-
-            if (!self->m_errorText.isEmpty()) {
-                self->m_errorText.clear();
-                emit self->errorChanged();
-            }
-            self->m_localPath = localPath;
-            self->m_currentPage = 1;
-            ++self->m_renderRevision;
             emit self->documentChanged();
-            emit self->viewChanged();
+
+            // Probe PDF metadata off the UI thread so pdfinfo / QPdfDocument::load never block UI.
+            QThreadPool::globalInstance()->start([self, state, gen, localPath]() {
+                if (state->closed.load(std::memory_order_acquire)) {
+                    return;
+                }
+
+                QString errMsg;
+                int probedPages = 0;
+#ifdef ALKEMIO_HAS_QT_PDF
+                std::unique_ptr<QPdfDocument> loadedDoc;
+#endif
+                const QFileInfo fileInfo(localPath);
+                if (localPath.isEmpty() || !fileInfo.isAbsolute() || !fileInfo.exists() || !fileInfo.isFile()) {
+                    errMsg = QStringLiteral("Couldn't open this PDF.");
+                } else {
+                    QFile f(localPath);
+                    if (!f.open(QIODevice::ReadOnly)) {
+                        errMsg = QStringLiteral("Couldn't open this PDF.");
+                    } else {
+                        const QByteArray header = f.read(16);
+                        f.close();
+                        if (!header.startsWith("%PDF-")) {
+                            errMsg = QStringLiteral("Couldn't open this PDF.");
+                        }
+                    }
+                }
+
+                if (errMsg.isEmpty()) {
+#ifdef ALKEMIO_HAS_QT_PDF
+                    auto docPtr = std::make_unique<QPdfDocument>();
+                    const auto status = docPtr->load(localPath);
+                    if (status == QPdfDocument::Error::None && docPtr->pageCount() > 0) {
+                        probedPages = docPtr->pageCount();
+                        loadedDoc = std::move(docPtr);
+                    }
+#endif
+                    if (probedPages <= 0) {
+                        const bool hasPdftoppm =
+                            !g_popplerDisabledForTests.load(std::memory_order_acquire) &&
+                            !QStandardPaths::findExecutable(QStringLiteral("pdftoppm")).isEmpty();
+                        if (hasPdftoppm) {
+                            probedPages = probePageCountPoppler(localPath);
+                        }
+                        if (probedPages <= 0) {
+                            errMsg = hasPdftoppm
+                                         ? QStringLiteral("Couldn't open this PDF.")
+                                         : QStringLiteral(
+                                               "PDF preview isn't available on this system. "
+                                               "Save the PDF or open it in your browser.");
+                        }
+                    }
+                }
+
+                if (state->closed.load(std::memory_order_acquire)) {
+                    return;
+                }
+
+                int nextRevision = 0;
+                if (errMsg.isEmpty() && probedPages > 0) {
+                    QMutexLocker locker(&state->mutex);
+                    if (state->closed.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    state->pageCache.clear();
+                    state->cacheTotalBytes = 0;
+                    state->localPath = localPath;
+                    state->pageCount = probedPages;
+                    state->renderRevision += 1;
+                    nextRevision = state->renderRevision;
+#ifdef ALKEMIO_HAS_QT_PDF
+                    state->pdfDoc = std::move(loadedDoc);
+#endif
+                } else {
+                    QMutexLocker locker(&state->mutex);
+                    state->pageCache.clear();
+                    state->cacheTotalBytes = 0;
+                    state->pageCount = 0;
+#ifdef ALKEMIO_HAS_QT_PDF
+                    state->pdfDoc.reset();
+#endif
+                }
+
+                if (!self) {
+                    return;
+                }
+                QMetaObject::invokeMethod(
+                    self,
+                    [self, state, gen, errMsg, probedPages, nextRevision]() {
+                        if (!self || self->m_closed ||
+                            state->closed.load(std::memory_order_acquire) ||
+                            gen != self->m_loadGen) {
+                            return;
+                        }
+                        self->m_loading = false;
+                        emit self->loadingChanged();
+
+                        if (!errMsg.isEmpty() || probedPages <= 0) {
+                            self->m_pageCount = 0;
+                            self->m_errorText =
+                                errMsg.isEmpty() ? QStringLiteral("Couldn't open this PDF.") : errMsg;
+                            emit self->errorChanged();
+                            emit self->documentChanged();
+                            return;
+                        }
+
+                        if (!self->m_errorText.isEmpty()) {
+                            self->m_errorText.clear();
+                            emit self->errorChanged();
+                        }
+                        self->m_pageCount = probedPages;
+                        self->m_currentPage = 1;
+                        self->m_renderRevision = nextRevision;
+                        emit self->documentChanged();
+                        emit self->viewChanged();
+                    },
+                    Qt::QueuedConnection);
+            });
         });
 }
 
-bool PdfDocumentController::loadLocalPdfDocument(const QString &path, QString *errOut) {
-    if (path.isEmpty() || !QFileInfo::exists(path)) {
-        if (errOut) {
-            *errOut = QStringLiteral("Couldn't open this PDF.");
-        }
-        return false;
+int PdfDocumentController::probePageCountPoppler(const QString &path) {
+    if (g_popplerDisabledForTests.load(std::memory_order_acquire)) {
+        return 0;
     }
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) {
-        if (errOut) {
-            *errOut = QStringLiteral("Couldn't open this PDF.");
-        }
-        return false;
+    const QFileInfo fi(path);
+    if (!fi.isAbsolute() || !fi.exists() || !fi.isFile()) {
+        return 0;
     }
-    const QByteArray header = f.read(16);
-    if (!header.startsWith("%PDF-")) {
-        if (errOut) {
-            *errOut = QStringLiteral("Couldn't open this PDF.");
-        }
-        return false;
-    }
-    f.close();
-
-    QMutexLocker locker(&m_renderMutex);
-    m_pageCache.clear();
-#ifdef ALKEMIO_HAS_QT_PDF
-    if (m_pdfDoc) {
-        const auto status = m_pdfDoc->load(path);
-        if (status != QPdfDocument::Error::None || m_pdfDoc->pageCount() <= 0) {
-            if (errOut) {
-                *errOut = QStringLiteral("Couldn't open this PDF.");
-            }
-            return false;
-        }
-        m_pageCount = m_pdfDoc->pageCount();
-        return true;
-    }
-#endif
-    const int pages = probePageCountPoppler(path);
-    if (pages > 0) {
-        m_pageCount = pages;
-        return true;
-    }
-    // Lightweight fallback page count parse (`/Type /Page` entries) if pdfinfo is absent
-    if (f.open(QIODevice::ReadOnly)) {
-        const QByteArray all = f.readAll();
-        const QRegularExpression re(QStringLiteral("/Type\\s*/Page\\b"));
-        int count = 0;
-        auto it = re.globalMatch(QString::fromLatin1(all));
-        while (it.hasNext()) {
-            it.next();
-            ++count;
-        }
-        m_pageCount = qMax(1, count);
-        return true;
-    }
-    m_pageCount = 1;
-    return true;
-}
-
-int PdfDocumentController::probePageCountPoppler(const QString &path) const {
     QProcess proc;
-    proc.start(QStringLiteral("pdfinfo"), {path});
+    proc.start(QStringLiteral("pdfinfo"), {QStringLiteral("--"), path});
     if (!proc.waitForFinished(3000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
         return 0;
     }
@@ -234,7 +296,14 @@ int PdfDocumentController::probePageCountPoppler(const QString &path) const {
     return 0;
 }
 
-QImage PdfDocumentController::renderPagePoppler(const QString &path, int pageIndex, int dpi) const {
+QImage PdfDocumentController::renderPagePoppler(const QString &path, int pageIndex, int dpi) {
+    if (g_popplerDisabledForTests.load(std::memory_order_acquire)) {
+        return {};
+    }
+    const QFileInfo fi(path);
+    if (!fi.isAbsolute() || !fi.exists() || !fi.isFile()) {
+        return {};
+    }
     const int page1 = pageIndex + 1;
     QProcess proc;
     proc.start(QStringLiteral("pdftoppm"),
@@ -243,6 +312,7 @@ QImage PdfDocumentController::renderPagePoppler(const QString &path, int pageInd
                 QStringLiteral("-f"), QString::number(page1),
                 QStringLiteral("-l"), QString::number(page1),
                 QStringLiteral("-singlefile"),
+                QStringLiteral("--"),
                 path});
     if (!proc.waitForFinished(8000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
         return {};
@@ -252,62 +322,78 @@ QImage PdfDocumentController::renderPagePoppler(const QString &path, int pageInd
     return img;
 }
 
-QImage PdfDocumentController::renderFallbackPageImage(int pageIndex, int widthPx, int heightPx) const {
-    QImage img(widthPx, heightPx, QImage::Format_ARGB32_Premultiplied);
-    img.fill(Qt::white);
-    QPainter p(&img);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.fillRect(QRect(48, 48, widthPx - 96, 6), QColor(QStringLiteral("#0B7285")));
-    QFont titleFont(QStringLiteral("Sans"), 18, QFont::DemiBold);
-    p.setFont(titleFont);
-    p.setPen(QColor(QStringLiteral("#1A1D21")));
-    p.drawText(QRect(48, 76, widthPx - 96, 48), Qt::AlignLeft | Qt::TextWordWrap, m_title);
-    QFont bodyFont(QStringLiteral("Sans"), 12);
-    p.setFont(bodyFont);
-    p.setPen(QColor(QStringLiteral("#5C6670")));
-    p.drawText(QRect(48, 136, widthPx - 96, 40),
-               Qt::AlignLeft,
-               QStringLiteral("Page %1 of %2").arg(pageIndex + 1).arg(qMax(1, m_pageCount)));
-    p.end();
-    return img;
+QImage PdfDocumentController::renderPageImage(int pageIndex, int zoomPercent) {
+    return renderPageFromState(m_renderState, pageIndex, zoomPercent);
 }
 
-QImage PdfDocumentController::renderPageImage(int pageIndex, int zoomPercent) {
-    QMutexLocker locker(&m_renderMutex);
-    if (m_closed || pageIndex < 0 || pageIndex >= m_pageCount || m_localPath.isEmpty()) {
+QImage PdfDocumentController::renderPageFromState(const std::shared_ptr<PdfRenderState> &state,
+                                                  int pageIndex,
+                                                  int zoomPercent) {
+    if (!state || state->closed.load(std::memory_order_acquire)) {
         return {};
     }
     const int clampedZoom = qBound(50, zoomPercent, 300);
-    const QString cacheKey = QStringLiteral("%1:%2:%3").arg(m_renderRevision).arg(pageIndex).arg(clampedZoom);
-    if (m_pageCache.contains(cacheKey)) {
-        return m_pageCache.value(cacheKey);
+
+    QString pathSnapshot;
+    int revSnapshot = 0;
+    QString cacheKey;
+    QImage img;
+
+    {
+        QMutexLocker locker(&state->mutex);
+        if (state->closed.load(std::memory_order_acquire) ||
+            pageIndex < 0 || pageIndex >= state->pageCount || state->localPath.isEmpty()) {
+            return {};
+        }
+        revSnapshot = state->renderRevision;
+        pathSnapshot = state->localPath;
+        cacheKey = QStringLiteral("%1:%2:%3").arg(revSnapshot).arg(pageIndex).arg(clampedZoom);
+
+        for (int i = 0; i < state->pageCache.size(); ++i) {
+            if (state->pageCache.at(i).key == cacheKey) {
+                return state->pageCache.at(i).image;
+            }
+        }
+
+#ifdef ALKEMIO_HAS_QT_PDF
+        if (state->pdfDoc && state->pdfDoc->status() == QPdfDocument::Status::Ready &&
+            pageIndex < state->pdfDoc->pageCount()) {
+            const QSizeF ptSize = state->pdfDoc->pagePointSize(pageIndex);
+            const double scale = (150.0 / 72.0) * (static_cast<double>(clampedZoom) / 100.0);
+            const QSize pxSize(qMax(1, static_cast<int>(ptSize.width() * scale)),
+                               qMax(1, static_cast<int>(ptSize.height() * scale)));
+            img = state->pdfDoc->render(pageIndex, pxSize);
+        }
+#endif
     }
 
-    QImage img;
-#ifdef ALKEMIO_HAS_QT_PDF
-    if (m_pdfDoc && m_pdfDoc->status() == QPdfDocument::Status::Ready &&
-        pageIndex < m_pdfDoc->pageCount()) {
-        const QSizeF ptSize = m_pdfDoc->pagePointSize(pageIndex);
-        const double scale = (150.0 / 72.0) * (static_cast<double>(clampedZoom) / 100.0);
-        const QSize pxSize(qMax(1, static_cast<int>(ptSize.width() * scale)),
-                           qMax(1, static_cast<int>(ptSize.height() * scale)));
-        img = m_pdfDoc->render(pageIndex, pxSize);
-    }
-#endif
-    if (img.isNull()) {
+    // Run Poppler subprocess WITHOUT holding `state->mutex`, so concurrent UI/close operations never block.
+    if (img.isNull() && !state->closed.load(std::memory_order_acquire)) {
         const int dpi = static_cast<int>(144.0 * (static_cast<double>(clampedZoom) / 100.0));
-        img = renderPagePoppler(m_localPath, pageIndex, dpi);
+        img = renderPagePoppler(pathSnapshot, pageIndex, dpi);
     }
-    if (img.isNull()) {
-        const int w = static_cast<int>(760.0 * (static_cast<double>(clampedZoom) / 100.0));
-        const int h = static_cast<int>(w * 1.414);
-        img = renderFallbackPageImage(pageIndex, w, h);
+
+    if (img.isNull() || state->closed.load(std::memory_order_acquire)) {
+        return {};
     }
-    if (!img.isNull()) {
-        if (m_pageCache.size() > 24) {
-            m_pageCache.clear();
+
+    {
+        QMutexLocker locker(&state->mutex);
+        if (state->closed.load(std::memory_order_acquire) || state->renderRevision != revSnapshot) {
+            return img;
         }
-        m_pageCache.insert(cacheKey, img);
+        const qint64 imgBytes = static_cast<qint64>(img.sizeInBytes());
+        if (imgBytes <= PdfRenderState::kMaxCacheBytes) {
+            while (!state->pageCache.isEmpty() &&
+                   (state->pageCache.size() >= PdfRenderState::kMaxCacheEntries ||
+                    state->cacheTotalBytes + imgBytes > PdfRenderState::kMaxCacheBytes)) {
+                state->cacheTotalBytes =
+                    qMax<qint64>(0, state->cacheTotalBytes - state->pageCache.first().bytes);
+                state->pageCache.removeFirst();
+            }
+            state->pageCache.push_back(PdfRenderState::CacheEntry{cacheKey, img, imgBytes});
+            state->cacheTotalBytes += imgBytes;
+        }
     }
     return img;
 }
@@ -343,7 +429,8 @@ void PdfDocumentController::zoomReset() {
 }
 
 bool PdfDocumentController::saveAsFile(const QString &destPathOrUrl) {
-    if (m_localPath.isEmpty() || !QFileInfo::exists(m_localPath)) {
+    const QFileInfo srcInfo(m_localPath);
+    if (m_localPath.isEmpty() || !srcInfo.isAbsolute() || !srcInfo.exists() || !srcInfo.isFile()) {
         return false;
     }
     QString destPath = destPathOrUrl.trimmed();
@@ -371,10 +458,14 @@ bool PdfDocumentController::saveAsFile(const QString &destPathOrUrl) {
 }
 
 void PdfDocumentController::openInBrowser() {
-    if (!m_openExternalUrlFn || !hasWebUrl()) {
+    if (!m_openExternalUrlFn) {
         return;
     }
-    m_openExternalUrlFn(m_webUrl);
+    const QString safeUrl = WopiOriginPolicy::safeBrowserUrl(m_webUrl, {});
+    if (safeUrl.isEmpty()) {
+        return;
+    }
+    m_openExternalUrlFn(safeUrl);
 }
 
 void PdfDocumentController::toggleDiscussion() {
@@ -389,16 +480,15 @@ void PdfDocumentController::closeSession() {
     }
     m_closed = true;
     ++m_loadGen;
+    if (m_renderState) {
+        // Non-blocking cancellation: mark atomic flag and unregister immediately without
+        // blocking the UI thread on any in-flight background worker.
+        m_renderState->closed.store(true, std::memory_order_release);
+        PdfPageImageProvider::unregisterState(m_documentId, m_renderState);
+    }
     if (m_discussion) {
         m_discussion->close();
     }
-    QMutexLocker locker(&m_renderMutex);
-    m_pageCache.clear();
-#ifdef ALKEMIO_HAS_QT_PDF
-    if (m_pdfDoc) {
-        m_pdfDoc->close();
-    }
-#endif
 }
 
 } // namespace alkemio::bridge

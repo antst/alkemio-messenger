@@ -3,13 +3,15 @@
 #include "bridge/AlkemioBackend.h"
 #include "bridge/DocumentDiscussionController.h"
 
-#include <QHash>
 #include <QImage>
 #include <QMutex>
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QVector>
+#include <atomic>
 #include <functional>
+#include <memory>
 
 #ifdef ALKEMIO_HAS_QT_PDF
 #include <QPdfDocument>
@@ -17,11 +19,37 @@
 
 namespace alkemio::bridge {
 
+/// Thread-safe render state shared between `PdfDocumentController` (UI thread) and
+/// `PdfPageImageProvider` / background worker threads via `std::shared_ptr`.
+/// Never destroyed while any worker is rendering, and `closed` is checked atomically
+/// so `closeSession()` never blocks the UI thread on an in-flight `pdftoppm` subprocess.
+struct PdfRenderState {
+    struct CacheEntry {
+        QString key;
+        QImage image;
+        qint64 bytes = 0;
+    };
+
+    static constexpr qint64 kMaxCacheBytes = 128LL * 1024LL * 1024LL; // 128 MiB hard cap
+    static constexpr int kMaxCacheEntries = 24;
+
+    mutable QMutex mutex;
+    QString localPath;
+    int pageCount = 0;
+    int renderRevision = 0;
+    std::atomic_bool closed{false};
+    QVector<CacheEntry> pageCache;
+    qint64 cacheTotalBytes = 0;
+#ifdef ALKEMIO_HAS_QT_PDF
+    std::unique_ptr<QPdfDocument> pdfDoc;
+#endif
+};
+
 /// Per-window controller for native in-app PDF pop-out rendering (`WP-M7-1c`, zero web-client fallback).
-/// Fetches the locally cached PDF via Rust `fetch_document_pdf_json`, renders pages natively via
-/// `Qt6::Pdf` (`QPdfDocument`) when available (with Poppler `pdftoppm`/`pdfinfo` fallback on Linux),
-/// and owns an independent attached `DocumentDiscussionController` bound to Rust `RoomInterest` slot
-/// `"pdf:<documentId>"`.
+/// Fetches the locally cached PDF via Rust `fetch_document_pdf_json`, loads metadata and renders pages
+/// off the UI thread via `Qt6::Pdf` (`QPdfDocument`) when available (or Poppler `pdfinfo`/`pdftoppm`),
+/// surfaces an explicit error state when no real PDF renderer is available, and owns an independent
+/// attached `DocumentDiscussionController` bound to Rust `RoomInterest` slot `"pdf:<documentId>"`.
 class PdfDocumentController final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString documentId READ documentId CONSTANT)
@@ -87,9 +115,17 @@ public:
     Q_INVOKABLE void toggleDiscussion();
     Q_INVOKABLE void closeSession();
 
-    /// Renders 0-based `pageIndex` at the requested zoom percentage (100 = 150 DPI).
-    /// Thread-safe: invoked by `PdfPageImageProvider`.
+    /// Renders 0-based `pageIndex` at the requested zoom percentage (100 = 144/150 DPI).
+    /// Thread-safe convenience wrapper delegating to `renderPageFromState`.
     QImage renderPageImage(int pageIndex, int zoomPercent);
+
+    /// Thread-safe static renderer used by `PdfPageImageProvider` without dereferencing the controller.
+    static QImage renderPageFromState(const std::shared_ptr<PdfRenderState> &state,
+                                      int pageIndex,
+                                      int zoomPercent);
+
+    /// Test hook: optionally disable Poppler subprocesses to verify real error-state handling.
+    static void setPopplerDisabledForTests(bool disabled);
 
 signals:
     void documentChanged();
@@ -100,10 +136,8 @@ signals:
     void statusToastChanged();
 
 private:
-    bool loadLocalPdfDocument(const QString &path, QString *errOut);
-    int probePageCountPoppler(const QString &path) const;
-    QImage renderPagePoppler(const QString &path, int pageIndex, int dpi) const;
-    QImage renderFallbackPageImage(int pageIndex, int widthPx, int heightPx) const;
+    static int probePageCountPoppler(const QString &path);
+    static QImage renderPagePoppler(const QString &path, int pageIndex, int dpi);
 
     QPointer<AlkemioBackend> m_backend;
     QString m_documentId;
@@ -124,12 +158,7 @@ private:
 
     DocumentDiscussionController *m_discussion = nullptr;
     std::function<void(const QString &)> m_openExternalUrlFn;
-
-    mutable QMutex m_renderMutex;
-    QHash<QString, QImage> m_pageCache;
-#ifdef ALKEMIO_HAS_QT_PDF
-    QPdfDocument *m_pdfDoc = nullptr;
-#endif
+    std::shared_ptr<PdfRenderState> m_renderState;
 };
 
 } // namespace alkemio::bridge

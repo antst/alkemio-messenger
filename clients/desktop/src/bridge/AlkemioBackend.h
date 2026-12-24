@@ -2,6 +2,8 @@
 
 #include "bridge/BackendTypes.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QObject>
 #include <functional>
 #include <optional>
@@ -514,9 +516,12 @@ public:
     }
     virtual void resolveAlkemioLinkJson(const QString &url,
                                         std::function<void(BackendResult<QString>)> cb) {
-        const QString escaped = url;
+        const QJsonObject obj{
+            {QStringLiteral("kind"), QStringLiteral("external_url")},
+            {QStringLiteral("url"), url},
+        };
         cb(BackendResult<QString>::ok(
-            QStringLiteral("{\"kind\":\"external_url\",\"url\":\"%1\"}").arg(escaped)));
+            QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact))));
     }
     virtual void resolveDocumentTargetJson(const QString & /*documentId*/,
                                            std::function<void(BackendResult<QString>)> cb) {

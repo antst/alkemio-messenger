@@ -806,7 +806,7 @@ Rectangle {
                                 Layout.fillWidth: true
                                 textFormat: Text.PlainText
                                 text: (modelData.author && modelData.author.display_name) ? String(modelData.author.display_name) : ""
-                                color: ClarityTokens.textSecondary
+                                color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                 font.pixelSize: ClarityTokens.fontSize_caption
                                 elide: Text.ElideRight
                             }
@@ -901,7 +901,9 @@ Rectangle {
                                 Layout.topMargin: 2
                                 iconUrl: root.iconForPost(modelData)
                                 size: 16
-                                color: selected ? ClarityTokens.accent : ClarityTokens.textSecondary
+                                color: selected
+                                       ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                       : ClarityTokens.textSecondary
                             }
 
                             ColumnLayout {
@@ -923,7 +925,7 @@ Rectangle {
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
                                     text: subMeta
-                                    color: ClarityTokens.textSecondary
+                                    color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                     elide: Text.ElideRight
                                 }

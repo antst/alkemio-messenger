@@ -138,14 +138,14 @@ Rectangle {
                             anchors.verticalCenter: parent.verticalCenter
                             iconUrl: root.kindBadgeIcon
                             size: 13
-                            color: ClarityTokens.accent
+                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
                         }
 
                         Text {
                             objectName: "activityDetailKindBadge"
                             anchors.verticalCenter: parent.verticalCenter
                             text: root.kindBadgeLabel
-                            color: ClarityTokens.accent
+                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
                             font.pixelSize: ClarityTokens.fontSize_caption
                             font.weight: Font.DemiBold
                         }
@@ -413,16 +413,18 @@ Rectangle {
                                             width: 6
                                             height: 6
                                             radius: 3
-                                            color: ClarityTokens.accent
+                                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
                                         }
 
                                         Text {
                                             objectName: "activityDetailReadStatusText"
                                             anchors.verticalCenter: parent.verticalCenter
                                             text: root.isRead ? ClarityStrings.feedStatusRead : ClarityStrings.feedStatusUnread
-                                            color: root.isRead ? ClarityTokens.textSecondary : ClarityTokens.accent
+                                            color: root.isRead
+                                                   ? ClarityTokens.textSecondary
+                                                   : (ClarityTokens.dark ? "#5CE1F5" : "#085968")
                                             font.pixelSize: ClarityTokens.fontSize_caption
-                                            font.weight: Font.Medium
+                                            font.weight: Font.DemiBold
                                         }
                                     }
                                 }
@@ -592,7 +594,7 @@ Rectangle {
                                 Text {
                                     visible: root.urlHost.length > 0
                                     text: root.urlHost
-                                    color: ClarityTokens.textTertiary
+                                    color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                     elide: Text.ElideRight
                                 }

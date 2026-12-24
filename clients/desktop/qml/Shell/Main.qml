@@ -514,6 +514,12 @@ ApplicationWindow {
                 AlkemioApp.seedActivityOfficeAndPdfForDemo()
                 AlkemioApp.selectNotification("notif-pdf-brief")
             }
+        } else if (AlkemioInitialScene === "activity-office-detail") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "notifications"
+                AlkemioApp.seedActivityOfficeAndPdfForDemo()
+                AlkemioApp.selectNotification("notif-office-budget")
+            }
         } else if (AlkemioInitialScene === "pdf-popout") {
             if (AlkemioApp) {
                 AlkemioApp.openDocument(

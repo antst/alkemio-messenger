@@ -43,9 +43,9 @@ Text {
 
     function tokenizeLinks(raw) {
         if (!raw || raw.length === 0) return { hasLinks: false, html: "" }
-        // Only match standalone `http://` or `https://` at start-of-string or after whitespace / `(` / `[`.
-        // Rejects attribute-embedded URLs like `<img src='https://evil.example/p.png'>`!
-        const re = /(^|[\s(\[])(https?:\/\/[^\s<>'"`]+)/g
+        // Only match standalone `http://` or `https://` (case-insensitive) at start-of-string
+        // or after whitespace / `(` / `[`. Rejects attribute-embedded URLs like `<img src='https://evil.example/p.png'>`!
+        const re = /(^|[\s(\[])(https?:\/\/[^\s<>'"`]+)/gi
         let hasLinks = false
         let lastIndex = 0
         let out = ""
@@ -59,8 +59,11 @@ Text {
             hasLinks = true
             const before = raw.slice(lastIndex, m.index) + prefix
             out += escapeHtml(before)
-            const escUrl = escapeHtml(cleanUrl)
-            out += "<a href=\"" + escUrl + "\">" + escUrl + "</a>"
+            // Qt's Text.StyledText does NOT decode `&amp;` inside `href`, so pass the raw matched URL
+            // (regex already excludes quotes, `<`, `>`, backticks, and whitespace) in `href`, while
+            // HTML-escaping the visible label and all surrounding text.
+            const labelUrl = escapeHtml(cleanUrl)
+            out += "<a href=\"" + cleanUrl + "\">" + labelUrl + "</a>"
             if (parts.tail.length > 0) {
                 out += escapeHtml(parts.tail)
             }

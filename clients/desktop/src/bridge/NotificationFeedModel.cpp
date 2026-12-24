@@ -346,9 +346,7 @@ bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item
                item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     }
     if (filter == QLatin1String("invitations")) {
-        return item.hasInvitationAction ||
-               item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
-               item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
+        return item.hasInvitationAction;
     }
     return true;
 }

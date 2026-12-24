@@ -674,6 +674,7 @@ LiveAlkemioBackend::LiveAlkemioBackend(QString dataRootDir,
       m_activeServerUrl(std::move(initialServerUrl)) {
     m_workerPool.setMaxThreadCount(4);
     m_callMediaPool.setMaxThreadCount(1);
+    m_roomInterestPool.setMaxThreadCount(1);
 }
 
 LiveAlkemioBackend::~LiveAlkemioBackend() {
@@ -688,6 +689,7 @@ void LiveAlkemioBackend::shutdownSync() {
         stopActiveClientLocked();
     }
     m_callMediaPool.waitForDone();
+    m_roomInterestPool.waitForDone();
     m_workerPool.waitForDone();
     {
         QMutexLocker lifecycleLock(&m_lifecycleMutex);
@@ -5486,7 +5488,7 @@ void LiveAlkemioBackend::setRoomInterestSlot(const QString &slot,
     }
     const cb::CppRoomKind cppKind = toCppRoomKind(kind);
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, slot, roomId, cppKind, cbFn = std::move(cbFn)]() mutable {
+    m_roomInterestPool.start([self, inst, slot, roomId, cppKind, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->set_room_interest_slot(
             slot.toStdString(), roomId.toStdString(), cppKind);
         if (!self) {
@@ -5516,7 +5518,7 @@ void LiveAlkemioBackend::clearAllRoomInterestSlots(std::function<void(BackendRes
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+    m_roomInterestPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->clear_all_room_interest_slots();
         if (!self) {
             return;

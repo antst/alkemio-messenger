@@ -24,6 +24,7 @@ ApplicationWindow {
     readonly property int zoomPercent: Math.round(zoomFactor * 100)
     readonly property int renderRevision: (docController && docController.renderRevision) ? Number(docController.renderRevision) : 0
     readonly property bool hasWebUrl: Boolean(docController && docController.hasWebUrl)
+    readonly property bool hasLocalFile: Boolean(docController && docController.localPath && String(docController.localPath).length > 0)
     readonly property bool hasDiscussion: Boolean(docController && docController.hasDiscussion)
     readonly property bool discussionVisible: Boolean(docController && docController.discussionVisible)
     readonly property var discussionCtrl: (docController && docController.discussion) ? docController.discussion : null
@@ -81,7 +82,7 @@ ApplicationWindow {
     Shortcut {
         sequence: StandardKey.SaveAs
         context: Qt.WindowShortcut
-        onActivated: if (win.pageCount > 0) savePdfDialog.open()
+        onActivated: if (win.pageCount > 0 || win.hasLocalFile) savePdfDialog.open()
     }
 
     FileDialog {
@@ -247,10 +248,13 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 color: ClarityTokens.surfaceSidebar
 
-                // Multi-page PDF viewer
+                // Multi-page PDF viewer (vertical + horizontal pan/scroll when zoomed > 100%)
                 ListView {
                     id: pdfPageList
                     objectName: "pdfPageListView"
+                    readonly property real basePageWidth: Math.min(760, Math.max(460, width - 80))
+                    readonly property real zoomedPageWidth: Math.round(basePageWidth * win.zoomFactor)
+
                     visible: !win.isLoading && win.errorText.length === 0 && win.pageCount > 0
                     anchors.fill: parent
                     clip: true
@@ -258,6 +262,8 @@ ApplicationWindow {
                     spacing: ClarityTokens.space_s20
                     topMargin: ClarityTokens.space_s24
                     bottomMargin: ClarityTokens.space_s24
+                    flickableDirection: Flickable.HorizontalAndVerticalFlick
+                    contentWidth: Math.max(width, zoomedPageWidth + 48)
                     boundsBehavior: Flickable.StopAtBounds
 
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -265,7 +271,7 @@ ApplicationWindow {
 
                     onContentYChanged: {
                         const midY = contentY + height * 0.35
-                        const idx = indexAt(width * 0.5, midY)
+                        const idx = indexAt(contentWidth * 0.5, midY)
                         if (idx >= 0 && win.docController) {
                             win.docController.setCurrentPage(idx + 1)
                         }
@@ -273,11 +279,10 @@ ApplicationWindow {
 
                     delegate: Item {
                         required property int index
-                        readonly property real baseWidth: Math.min(760, Math.max(460, pdfPageList.width - 80))
-                        readonly property real pageWidth: Math.round(baseWidth * win.zoomFactor)
+                        readonly property real pageWidth: pdfPageList.zoomedPageWidth
                         readonly property real pageHeight: Math.round(pageWidth * 1.414)
 
-                        width: Math.max(pdfPageList.width, pageWidth + 48)
+                        width: pdfPageList.contentWidth
                         height: pageCard.height
 
                         Rectangle {
@@ -298,7 +303,7 @@ ApplicationWindow {
                                 id: pageImg
                                 objectName: "pdfPageImage_" + index
                                 anchors.fill: parent
-                                asynchronous: false
+                                asynchronous: true
                                 cache: true
                                 smooth: true
                                 fillMode: Image.PreserveAspectFit
@@ -351,12 +356,12 @@ ApplicationWindow {
                     }
                 }
 
-                // Error state with retry
+                // Error state with retry + Save PDF / Open in browser fallbacks
                 ColumnLayout {
                     objectName: "pdfErrorState"
                     visible: !win.isLoading && win.errorText.length > 0
                     anchors.centerIn: parent
-                    width: Math.min(420, parent.width - ClarityTokens.space_s32)
+                    width: Math.min(460, parent.width - ClarityTokens.space_s32)
                     spacing: ClarityTokens.space_s12
 
                     Text {
@@ -369,13 +374,37 @@ ApplicationWindow {
                         wrapMode: Text.Wrap
                     }
 
-                    ClarityButton {
-                        objectName: "pdfRetryBtn"
+                    RowLayout {
                         Layout.alignment: Qt.AlignHCenter
-                        variant: "primary"
-                        implicitHeight: 34
-                        text: ClarityStrings.officeReload
-                        onClicked: if (win.docController) win.docController.reloadPdf()
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityButton {
+                            objectName: "pdfRetryBtn"
+                            variant: "primary"
+                            implicitHeight: 34
+                            text: ClarityStrings.officeReload
+                            onClicked: if (win.docController) win.docController.reloadPdf()
+                        }
+
+                        ClarityButton {
+                            objectName: "pdfErrorSaveBtn"
+                            visible: win.hasLocalFile
+                            variant: "secondary"
+                            implicitHeight: 34
+                            iconSource: ClarityIcons.docExport
+                            text: ClarityStrings.pdfDownload
+                            onClicked: savePdfDialog.open()
+                        }
+
+                        ClarityButton {
+                            objectName: "pdfErrorBrowserBtn"
+                            visible: win.hasWebUrl
+                            variant: "secondary"
+                            implicitHeight: 34
+                            iconSource: ClarityIcons.messageExternalLink
+                            text: ClarityStrings.officeOpenInBrowser
+                            onClicked: if (win.docController) win.docController.openInBrowser()
+                        }
                     }
                 }
             }

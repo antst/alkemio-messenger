@@ -251,15 +251,7 @@ Rectangle {
                         if (root.appController && typeof root.appController.evaluatePollSelection === "function") {
                             return root.appController.evaluatePollSelection(minC, maxC, allowsMulti, selectedIds.length)
                         }
-                        const effMin = Math.max(1, minC)
-                        const effMax = allowsMulti ? maxC : 1
-                        const ok = selectedIds.length >= effMin && (effMax === 0 || selectedIds.length <= effMax)
-                        let hintKind = "exact_one"
-                        if (!allowsMulti || effMax === 1) hintKind = "exact_one"
-                        else if (effMax === 0) hintKind = "at_least"
-                        else if (effMax === effMin) hintKind = "exact_count"
-                        else hintKind = "range"
-                        return { canSubmit: ok, effectiveMin: effMin, effectiveMax: effMax, hintKind: hintKind }
+                        return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" }
                     }
 
                     function toggleOption(oid) {
@@ -508,7 +500,7 @@ Rectangle {
                             textFormat: Text.PlainText
                             text: briefDelegate.modelData && briefDelegate.modelData.count !== undefined
                                   ? String(briefDelegate.modelData.count) : ""
-                            color: ClarityTokens.textTertiary
+                            color: ClarityTokens.textSecondary
                             font.pixelSize: ClarityTokens.fontSize_caption
                         }
 
@@ -644,16 +636,18 @@ Rectangle {
                                             Layout.fillWidth: true
                                             textFormat: Text.PlainText
                                             text: (briefDelegate.modelData && briefDelegate.modelData.category) ? String(briefDelegate.modelData.category) : ""
-                                            color: !briefDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary
+                                            color: briefDelegate.isSelected
+                                                   ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                                   : (!briefDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary)
                                             font.pixelSize: ClarityTokens.fontSize_caption
-                                            font.weight: !briefDelegate.isRead ? Font.DemiBold : Font.Medium
+                                            font.weight: (briefDelegate.isSelected || !briefDelegate.isRead) ? Font.DemiBold : Font.Medium
                                             elide: Text.ElideRight
                                         }
 
                                         Text {
                                             textFormat: Text.PlainText
                                             text: (briefDelegate.modelData && briefDelegate.modelData.timestampText) ? String(briefDelegate.modelData.timestampText) : ""
-                                            color: ClarityTokens.textSecondary
+                                            color: briefDelegate.isSelected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                             font.pixelSize: ClarityTokens.fontSize_caption
                                         }
 
@@ -661,7 +655,9 @@ Rectangle {
                                             visible: briefDelegate.trailingIcon.length > 0
                                             iconUrl: briefDelegate.trailingIcon
                                             size: 13
-                                            color: briefDelegate.isSelected ? ClarityTokens.accent : ClarityTokens.textTertiary
+                                            color: briefDelegate.isSelected
+                                                   ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                                   : ClarityTokens.textSecondary
                                         }
                                     }
 
@@ -918,16 +914,18 @@ Rectangle {
                                         text: notifDelegate.category.length > 0
                                               ? notifDelegate.category
                                               : notifDelegate.actorName
-                                        color: !notifDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary
+                                        color: notifDelegate.isSelected
+                                               ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                               : (!notifDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary)
                                         font.pixelSize: ClarityTokens.fontSize_caption
-                                        font.weight: !notifDelegate.isRead ? Font.DemiBold : Font.Medium
+                                        font.weight: (notifDelegate.isSelected || !notifDelegate.isRead) ? Font.DemiBold : Font.Medium
                                         elide: Text.ElideRight
                                     }
 
                                     Text {
                                         textFormat: Text.PlainText
                                         text: notifDelegate.timestampText
-                                        color: ClarityTokens.textSecondary
+                                        color: notifDelegate.isSelected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                     }
 
@@ -936,8 +934,8 @@ Rectangle {
                                         iconUrl: notifDelegate.trailingIcon
                                         size: 13
                                         color: notifDelegate.isSelected
-                                               ? ClarityTokens.accent
-                                               : ClarityTokens.textTertiary
+                                               ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                               : ClarityTokens.textSecondary
                                     }
                                 }
 
@@ -959,7 +957,7 @@ Rectangle {
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
                                     text: notifDelegate.body
-                                    color: ClarityTokens.textSecondary
+                                    color: notifDelegate.isSelected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                     wrapMode: Text.Wrap
                                     maximumLineCount: 2

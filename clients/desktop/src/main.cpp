@@ -100,6 +100,7 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("spaces-review-mode") ||
                             scene == QLatin1String("activity-briefing") ||
                             scene == QLatin1String("activity-office-pdf") ||
+                            scene == QLatin1String("activity-office-detail") ||
                             scene == QLatin1String("wopi-office") ||
                             scene == QLatin1String("wopi-office-readonly") ||
                             scene == QLatin1String("pdf-popout") ||
@@ -233,7 +234,7 @@ int main(int argc, char *argv[]) {
         const bool captureWopiWin =
             (scene == QLatin1String("wopi-office") || scene == QLatin1String("wopi-office-readonly"));
         const bool capturePdfWin = (scene == QLatin1String("pdf-popout"));
-        QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, captureCallWin, captureWopiWin, capturePdfWin, capturePath]() {
+        auto doCapture = [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, captureCallWin, captureWopiWin, capturePdfWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {
                 if (auto *sw = rootWindow->findChild<QQuickWindow *>(QStringLiteral("settingsWindow"))) {
@@ -266,7 +267,34 @@ int main(int argc, char *argv[]) {
             std::cout << "Captured " << frame.width() << "x" << frame.height()
                       << " -> " << capturePath.toStdString() << "\n";
             QCoreApplication::exit(0);
-        });
+        };
+        if (capturePdfWin) {
+            auto *poll = new QTimer(&app);
+            poll->setInterval(50);
+            auto attempts = std::make_shared<int>(0);
+            QObject::connect(poll, &QTimer::timeout, &app, [poll, attempts, doCapture]() {
+                ++(*attempts);
+                bool ready = false;
+                for (QWindow *w : QGuiApplication::topLevelWindows()) {
+                    if (auto *qw = qobject_cast<QQuickWindow *>(w);
+                        qw && qw->objectName() == QLatin1String("pdfDocumentWindow")) {
+                        if (auto *img = qw->findChild<QObject *>(QStringLiteral("pdfPageImage_0"))) {
+                            if (img->property("status").toInt() == 1) { // Image.Ready
+                                ready = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (ready || *attempts >= 60) {
+                    poll->stop();
+                    QTimer::singleShot(80, poll, doCapture);
+                }
+            });
+            poll->start();
+        } else {
+            QTimer::singleShot(360, &app, doCapture);
+        }
     }
 
     return app.exec();

@@ -573,8 +573,9 @@ QString RustCoreHelpers::safeWopiBrowserUrl(const QString &canonicalWebUrl, cons
 #ifdef ALKEMIO_HAS_CPP_BRIDGE
     return toQStr(cb::safe_wopi_browser_url(canonicalWebUrl.toStdString(), editorUrl.toStdString()));
 #else
+    Q_UNUSED(canonicalWebUrl);
     Q_UNUSED(editorUrl);
-    return canonicalWebUrl;
+    return {};
 #endif
 }
 

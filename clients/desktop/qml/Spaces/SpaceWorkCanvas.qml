@@ -72,15 +72,7 @@ Rectangle {
         if (root.appController && typeof root.appController.evaluatePollSelection === "function") {
             return root.appController.evaluatePollSelection(minC, maxC, allowsMultiple, selectedPollOptionIds.length)
         }
-        const effMin = Math.max(1, minC)
-        const effMax = allowsMultiple ? maxC : 1
-        const ok = selectedPollOptionIds.length >= effMin && (effMax === 0 || selectedPollOptionIds.length <= effMax)
-        let hintKind = "exact_one"
-        if (!allowsMultiple || effMax === 1) hintKind = "exact_one"
-        else if (effMax === 0) hintKind = "at_least"
-        else if (effMax === effMin) hintKind = "exact_count"
-        else hintKind = "range"
-        return { canSubmit: ok, effectiveMin: effMin, effectiveMax: effMax, hintKind: hintKind }
+        return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" }
     }
 
     function togglePollOption(optId) {
@@ -842,8 +834,9 @@ Rectangle {
                                             visible: modelData.votes !== undefined
                                             textFormat: Text.PlainText
                                             text: String(pct) + "% (" + String(modelData.votes) + ")"
-                                            color: ClarityTokens.textSecondary
+                                            color: isChosen ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                             font.pixelSize: ClarityTokens.fontSize_caption
+                                            font.weight: isChosen ? Font.Medium : Font.Normal
                                         }
                                     }
 

@@ -8,6 +8,8 @@
 #include "bridge/UserFacingError.h"
 #include "bridge/WopiOriginPolicy.h"
 #include "bridge/WopiDocumentController.h"
+#include "bridge/PdfDocumentController.h"
+#include "bridge/PdfPageImageProvider.h"
 #include "bridge/DocumentDiscussionController.h"
 #include "bridge/WhiteboardDocumentController.h"
 #include "calls/CallVideoSurface.h"
@@ -5902,6 +5904,8 @@ private slots:
         QCOMPARE(ctrl.documentKind(QStringLiteral("doc-pdf-brief")), QStringLiteral("pdf"));
         auto *pdf = qobject_cast<PdfDocumentController *>(ctrl.documentController(QStringLiteral("doc-pdf-brief")));
         QVERIFY(pdf != nullptr);
+        // Metadata probing runs off the UI thread (Opus R2 #1) — wait cleanly for completion!
+        QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
         QCOMPARE(pdf->pageCount(), 2);
         QCOMPARE(pdf->currentPage(), 1);
         QCOMPARE(pdf->hasWebUrl(), true);
@@ -5910,11 +5914,26 @@ private slots:
         QCOMPARE(pdf->hasDiscussion(), true);
         QCOMPARE(ctrl.documentDiscussionRoomId(QStringLiteral("doc-pdf-brief")), QStringLiteral("room-doc-pdf-brief"));
 
-        // Native PDF page rendering (both pages non-null!), zoom, page nav, and Save As
+        // Native PDF page rendering (Opus R2 #5: real non-blank rendered pixels, never placeholder!)
+        auto countNonWhitePixels = [](const QImage &im) {
+            const QImage rgb = im.convertToFormat(QImage::Format_RGB32);
+            int nonWhite = 0;
+            for (int y = 0; y < rgb.height(); y += 2) {
+                const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+                for (int x = 0; x < rgb.width(); x += 2) {
+                    if (qRed(line[x]) < 245 || qGreen(line[x]) < 245 || qBlue(line[x]) < 245) {
+                        ++nonWhite;
+                    }
+                }
+            }
+            return nonWhite;
+        };
         const QImage p0 = pdf->renderPageImage(0, 100);
         const QImage p1 = pdf->renderPageImage(1, 100);
         QVERIFY(!p0.isNull() && p0.width() > 100 && p0.height() > 100);
         QVERIFY(!p1.isNull() && p1.width() > 100 && p1.height() > 100);
+        QVERIFY2(countNonWhitePixels(p0) > 500, "Page 0 must contain real rendered PDF content!");
+        QVERIFY2(countNonWhitePixels(p1) > 500, "Page 1 must contain real rendered PDF content!");
         pdf->zoomIn();
         QCOMPARE(pdf->zoomFactor(), 1.25);
         pdf->zoomOut();
@@ -5929,6 +5948,26 @@ private slots:
         QVERIFY(savedFile.open(QIODevice::ReadOnly));
         QVERIFY(savedFile.read(8).startsWith("%PDF-1.4"));
 
+        // Opus R2 #5: When no real renderer is available, surface real error state (NO fake placeholder!)
+        // while keeping `localPath` available so Save PDF… still works!
+        {
+            struct PopplerResetGuard {
+                ~PopplerResetGuard() { PdfDocumentController::setPopplerDisabledForTests(false); }
+            } guard;
+            PdfDocumentController::setPopplerDisabledForTests(true);
+            pdf->reloadPdf();
+            QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+            QCOMPARE(pdf->pageCount(), 0);
+            QVERIFY(!pdf->errorText().isEmpty());
+            QVERIFY(!pdf->localPath().isEmpty());
+            QVERIFY(pdf->renderPageImage(0, 100).isNull());
+        }
+        // Reloading with Poppler restored recovers cleanly!
+        pdf->reloadPdf();
+        QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+        QCOMPARE(pdf->pageCount(), 2);
+        QVERIFY(pdf->errorText().isEmpty());
+
         // Independent PDF Discussion drawer uses Rust named RoomInterest slot `"pdf:<docId>"` & tears down cleanly!
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
         pdf->toggleDiscussion();
@@ -5939,6 +5978,44 @@ private slots:
         ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
         QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
+
+        // Opus R2 #2: PdfPageImageProvider safely returns null after controller close & destruction (zero UAF!)
+        {
+            PdfPageImageProvider provider;
+            QSize sz;
+            const QImage afterDestroy = provider.requestImage(
+                QStringLiteral("doc-pdf-brief/0/100/1"), &sz, QSize());
+            QVERIFY(afterDestroy.isNull());
+        }
+
+        // Opus R2 #6: Admin notice whose kind contains "invit" with `hasInvitationAction = false`
+        // MUST NOT appear in Invitations filter or carry `isInvitation = true`!
+        {
+            AlkemioNotificationItemDto adminNotice;
+            adminNotice.id = QStringLiteral("notif-admin-invite-resp");
+            adminNotice.category = QStringLiteral("space");
+            adminNotice.kind = QStringLiteral("space_admin_community_invitation_response");
+            adminNotice.title = QStringLiteral("Community accepted invitation");
+            adminNotice.hasInvitationAction = false;
+
+            AlkemioNotificationItemDto realInvite;
+            realInvite.id = QStringLiteral("notif-real-invite");
+            realInvite.category = QStringLiteral("space");
+            realInvite.kind = QStringLiteral("invitation_received");
+            realInvite.hasInvitationAction = true;
+            realInvite.invitationRequestId = QStringLiteral("req-1");
+            realInvite.invitationSpaceId = QStringLiteral("space-1");
+            realInvite.invitationAcceptEvent = QStringLiteral("ACCEPT");
+            realInvite.invitationRejectEvent = QStringLiteral("REJECT");
+
+            NotificationFeedModel filterProbe;
+            AlkemioNotificationsPageDto page;
+            page.items = {adminNotice, realInvite};
+            filterProbe.setPage(page, false);
+            filterProbe.setFilter(QStringLiteral("invitations"));
+            QCOMPARE(filterProbe.rowCount(), 1);
+            QCOMPARE(filterProbe.visibleNotificationIdAt(0), QStringLiteral("notif-real-invite"));
+        }
 
         // PDF without canonical web URL hides Open in Browser and never opens an empty/unsafe URL
         platformPtr->lastOpenedUrl = QUrl();

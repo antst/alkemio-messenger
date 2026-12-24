@@ -849,9 +849,7 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
     }
     const QString targetType = notificationTargetType(item->id);
     const bool isActionableSpaceInvitation = m_notifications.isItemActionableSpaceInvitation(*item);
-    const bool isInvitation = isActionableSpaceInvitation ||
-                              item->kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
-                              item->category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
+    const bool isInvitation = item->hasInvitationAction;
     const bool isMention = item->kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
                            item->category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     const bool isSpaceUpdate = !item->hasDocumentTarget && !hasChatTarget && !isInvitation &&
@@ -6674,8 +6672,23 @@ void AlkemioController::setNamedRoomInterestSlot(const QString &slot,
     QPointer<AlkemioController> self(this);
     m_backend->setRoomInterestSlot(
         slot, roomId, kind,
-        [self, isUpdatesSlot, sessionGen, roomId](BackendResult<Unit> res) {
-            if (!self || self->m_sessionGen != sessionGen || !res.isOk() || roomId.isEmpty()) {
+        [self, isUpdatesSlot, slot, sessionGen, roomId](BackendResult<Unit> res) {
+            if (!self || self->m_sessionGen != sessionGen) {
+                return;
+            }
+            if (!res.isOk()) {
+                if (!roomId.isEmpty()) {
+                    if (isUpdatesSlot && self->m_spaceUpdatesRoomId == roomId) {
+                        self->m_spaceUpdatesSlotActive = false;
+                        emit self->spaceUpdatesChanged();
+                    } else if (slot == QLatin1String("main") &&
+                               self->m_spaceDiscussionRoomId == roomId) {
+                        self->m_spaceDiscussionSlotActive = false;
+                    }
+                }
+                return;
+            }
+            if (roomId.isEmpty()) {
                 return;
             }
             if (isUpdatesSlot) {
