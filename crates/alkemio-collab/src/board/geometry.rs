@@ -477,9 +477,13 @@ pub(super) fn paint_ops(el: &Element, target: BoardRect, asset: Option<&str>) ->
                 height: h,
             };
             let status = raw.string("status");
+            // In Excalidraw's Yjs sync, newly pasted/uploaded images frequently keep
+            // `status: "pending"` on the element map even after `files[fileId]` already holds a
+            // valid backend storage UUID. Render the image whenever `asset` is resolved unless
+            // the element is explicitly in `"error"` state.
             let Some(file) = raw
                 .string("fileId")
-                .filter(|_| asset.is_some() && !matches!(status, Some("error" | "pending")))
+                .filter(|_| asset.is_some() && status != Some("error"))
             else {
                 return vec![Op::Placeholder {
                     kind: u8::from(status == Some("error")),

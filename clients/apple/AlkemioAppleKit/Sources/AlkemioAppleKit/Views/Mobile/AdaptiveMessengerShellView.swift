@@ -230,6 +230,22 @@ public struct AdaptiveMessengerShellView: View {
                 onClose: { store.closeWopiDocument(documentId: target.id) }
             )
         }
+        .fullScreenCoverIfSupported(
+            item: Binding<IdentifiableDocumentID?>(
+                get: { store.presentedIOSPdfDocId.map(IdentifiableDocumentID.init) },
+                set: { if $0 == nil, let docId = store.presentedIOSPdfDocId { store.closePdfDocument(documentId: docId) } }
+            )
+        ) { target in
+            PdfDocumentWindowView(
+                store: store,
+                documentId: target.id,
+                isCompactPhone: horizontalSizeClass == .compact,
+                onClose: { store.closePdfDocument(documentId: target.id) }
+            )
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            store.handleInAppURL(url) ? .handled : .systemAction
+        })
         .alert(
             ClarityStrings.timelineDeleteMessage,
             isPresented: Binding(

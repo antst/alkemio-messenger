@@ -65,7 +65,9 @@ AbstractButton {
                 anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
                 text: root.text
-                color: (root.selected || root.ownReaction) ? ClarityTokens.accent : ClarityTokens.textSecondary
+                color: (root.selected || root.ownReaction)
+                       ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                       : ClarityTokens.textSecondary
                 font.pixelSize: ClarityTokens.fontSize_secondary
                 font.weight: (root.selected || root.ownReaction) ? Font.DemiBold : Font.Medium
             }
@@ -75,7 +77,11 @@ AbstractButton {
                 anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
                 text: root.badgeCount > 99 ? "99+" : String(root.badgeCount)
-                color: root.mutedBadge ? ClarityTokens.textTertiary : ClarityTokens.accent
+                color: root.mutedBadge
+                       ? ClarityTokens.textSecondary
+                       : ((root.selected || root.ownReaction)
+                              ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                              : ClarityTokens.accent)
                 font.pixelSize: ClarityTokens.fontSize_badge
                 font.weight: ClarityTokens.fontWeight_badge
             }

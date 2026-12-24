@@ -245,14 +245,106 @@ pub fn evaluate_message_notification(input: &NotificationPolicyInput<'_>) -> Not
     }
 }
 
-/// Native Alkemio collaborative document (Memo or Whiteboard) resolved from a notification's
-/// `payload.refs` (`Document` or `Post.content` `DocumentContent`).
+/// Native Alkemio document (Memo, Whiteboard, Collabora Office, or PDF) resolved from a
+/// notification's `payload.refs` (`Document` or `Post.content` `DocumentContent`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationDocumentTarget {
     pub id: DocumentId,
     pub kind: DocumentKind,
     pub title: String,
     pub url: Option<String>,
+    #[serde(default)]
+    pub discussion_room_id: Option<RoomId>,
+}
+
+/// Server-authoritative actionable Space invitation resolved from `viewer.pendingInvitations`.
+/// UI clients render Accept/Decline buttons strictly when `Some(...)`, eliminating per-client
+/// kind heuristics, verb guessing, and N+1 `getSpaceDetail` probing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationAction {
+    pub request_id: Uuid,
+    pub space_id: Option<Uuid>,
+    pub accept_event: String,
+    pub reject_event: String,
+}
+
+/// Finite Activity briefing section (`ADR-0018`), classified once in Rust across all 5 clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityBriefingSection {
+    NeedsYou,
+    Moved,
+    StillOpen,
+    #[default]
+    Earlier,
+}
+
+/// Resolves canonical `(accept_event, reject_event)` strictly from `MembershipRequest.availableEvents`.
+/// Matches only `"accept"` and `"reject"` (case-insensitive) — NEVER maps Decline to `"cancel"`.
+/// Returns `None` unless BOTH an accept and reject verb are available for this viewer.
+pub fn resolve_invitation_verbs_from_events(
+    available_events: &[String],
+) -> Option<(String, String)> {
+    let accept = available_events
+        .iter()
+        .find(|e| e.trim().eq_ignore_ascii_case("accept"))?
+        .trim()
+        .to_ascii_uppercase();
+    let reject = available_events
+        .iter()
+        .find(|e| e.trim().eq_ignore_ascii_case("reject"))?
+        .trim()
+        .to_ascii_uppercase();
+    Some((accept, reject))
+}
+
+/// Classifies an `AlkemioNotificationItem` into its finite Activity briefing section once in Rust.
+/// Matches shipped Activity Briefing semantics (`ADR-0018`):
+/// - Actionable = open `invitation_action` (not in `answered_request_ids`), OR mention / reply /
+///   comment / callout / assign, OR open poll (excluding `poll_vote_cast_on_own_poll` / `poll_closed`
+///   and posts in `voted_poll_post_ids`).
+/// - `!is_read && actionable && !completed` -> `NeedsYou`
+/// - `!is_read` -> `Moved`
+/// - `is_read && actionable && !completed` -> `StillOpen`
+/// - otherwise -> `Earlier`
+pub fn classify_activity_briefing_section(
+    item: &AlkemioNotificationItem,
+    answered_request_ids: &std::collections::HashSet<Uuid>,
+    voted_poll_post_ids: &std::collections::HashSet<Uuid>,
+    completed_queue_item_ids: &std::collections::HashSet<Uuid>,
+) -> ActivityBriefingSection {
+    let is_completed = completed_queue_item_ids.contains(&item.id);
+    let has_open_invitation = item
+        .invitation_action
+        .as_ref()
+        .is_some_and(|act| !answered_request_ids.contains(&act.request_id));
+    let kind_lc = item.kind.trim().to_ascii_lowercase();
+    let cat_lc = item.category.trim().to_ascii_lowercase();
+    let is_actionable_interaction = kind_lc.contains("mention")
+        || kind_lc.contains("reply")
+        || kind_lc.contains("comment")
+        || kind_lc.contains("callout")
+        || kind_lc.contains("assign")
+        || cat_lc.contains("mention");
+    let is_open_poll = kind_lc.contains("poll")
+        && !kind_lc.contains("poll_vote_cast_on_own_poll")
+        && !kind_lc.contains("poll_closed")
+        && item
+            .target_post_id
+            .is_none_or(|pid| !voted_poll_post_ids.contains(&pid));
+    let actionable = has_open_invitation || is_actionable_interaction || is_open_poll;
+
+    if !item.is_read {
+        if actionable && !is_completed {
+            ActivityBriefingSection::NeedsYou
+        } else {
+            ActivityBriefingSection::Moved
+        }
+    } else if actionable && !is_completed {
+        ActivityBriefingSection::StillOpen
+    } else {
+        ActivityBriefingSection::Earlier
+    }
 }
 
 /// Non-chat Alkemio in-app notification item resolved from GraphQL `Notification.payload.refs`
@@ -272,8 +364,8 @@ pub struct AlkemioNotificationItem {
     pub created_at_ms: i64,
     /// Validated `https://` (or local `http://`) Alkemio web URL opened in the default browser.
     pub browser_url: Option<String>,
-    /// Native Yjs Memo or Whiteboard target when this notification references a readable
-    /// collaborative document (`engine == "yjs"`, `RICHTEXT` or `EXCALIDRAW`).
+    /// Native document target (Memo, Whiteboard, Collabora Office, or PDF) when this notification
+    /// references a readable Alkemio document.
     #[serde(default)]
     pub document_target: Option<NotificationDocumentTarget>,
     /// Referenced Matrix room UUIDs (used to deduplicate notifications already shown in Chats).
@@ -292,6 +384,12 @@ pub struct AlkemioNotificationItem {
     /// Referenced MembershipRequest UUID (`payload.refs.requests`) for inline accept/decline.
     #[serde(default)]
     pub target_request_id: Option<Uuid>,
+    /// Server-authoritative open invitation action populated from `viewer.pendingInvitations`.
+    #[serde(default)]
+    pub invitation_action: Option<InvitationAction>,
+    /// Finite Activity briefing bucket computed by Rust (`NeedsYou` / `Moved` / `StillOpen` / `Earlier`).
+    #[serde(default)]
+    pub briefing_section: ActivityBriefingSection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,22 +464,17 @@ pub fn classify_push_url(raw_url: &str, homeserver_url: &str) -> PushRouteTarget
     let Some(resolved) = resolve_same_origin_url(raw_url, homeserver_url) else {
         return PushRouteTarget::None;
     };
-    let Ok(parsed) = Url::parse(&resolved) else {
+    let Ok(origin) = Url::parse(homeserver_url.trim()) else {
         return PushRouteTarget::None;
     };
-
-    // Check `/?chat=<uuid>` query param first (canonical Alkemio push URL for chats).
-    for (k, v) in parsed.query_pairs() {
-        if k == "chat"
-            && let Ok(uuid) = Uuid::parse_str(v.trim())
-        {
-            return PushRouteTarget::OpenChat {
-                room_id: RoomId(uuid),
-            };
+    match crate::classify_local_alkemio_url(&origin, &resolved) {
+        crate::LocalUrlClassification::Chat(room_id) => PushRouteTarget::OpenChat { room_id },
+        crate::LocalUrlClassification::SameOriginPath { canonical_url, .. }
+        | crate::LocalUrlClassification::External(canonical_url) => {
+            PushRouteTarget::OpenExternalUrl { url: canonical_url }
         }
+        crate::LocalUrlClassification::Invalid => PushRouteTarget::None,
     }
-
-    PushRouteTarget::OpenExternalUrl { url: resolved }
 }
 
 #[cfg(test)]
@@ -569,6 +662,108 @@ mod tests {
             PushRouteTarget::OpenExternalUrl {
                 url: "http://localhost:3000/hub/dev".into()
             }
+        );
+    }
+
+    #[test]
+    fn classify_activity_briefing_section_matches_shipped_semantics() {
+        use std::collections::HashSet;
+
+        let make_item = |kind: &str, is_read: bool| AlkemioNotificationItem {
+            id: Uuid::new_v4(),
+            category: "SPACES".into(),
+            kind: kind.into(),
+            title: "T".into(),
+            body: "B".into(),
+            actor_name: None,
+            actor_avatar_mxc: None,
+            actor_avatar_monogram: "A".into(),
+            actor_avatar_color_index: 0,
+            is_read,
+            created_at_ms: 1000,
+            browser_url: None,
+            document_target: None,
+            referenced_room_ids: Vec::new(),
+            target_message_id: None,
+            target_space_id: None,
+            target_post_id: None,
+            target_request_id: None,
+            invitation_action: None,
+            briefing_section: ActivityBriefingSection::Earlier,
+        };
+        let empty = HashSet::new();
+
+        // Read comment/callout/assign stays in StillOpen until completed.
+        let read_callout = make_item("callout_opened", true);
+        assert_eq!(
+            classify_activity_briefing_section(&read_callout, &empty, &empty, &empty),
+            ActivityBriefingSection::StillOpen
+        );
+        let mut completed = HashSet::new();
+        completed.insert(read_callout.id);
+        assert_eq!(
+            classify_activity_briefing_section(&read_callout, &empty, &empty, &completed),
+            ActivityBriefingSection::Earlier
+        );
+
+        // Unread comment/assign -> NeedsYou unless completed in queue -> Moved.
+        let unread_comment = make_item("comment_created", false);
+        assert_eq!(
+            classify_activity_briefing_section(&unread_comment, &empty, &empty, &empty),
+            ActivityBriefingSection::NeedsYou
+        );
+        let mut done_unread = HashSet::new();
+        done_unread.insert(unread_comment.id);
+        assert_eq!(
+            classify_activity_briefing_section(&unread_comment, &empty, &empty, &done_unread),
+            ActivityBriefingSection::Moved
+        );
+
+        // Passive poll notifications (poll_vote_cast_on_own_poll / poll_closed) are NOT actionable.
+        let own_vote = make_item("poll_vote_cast_on_own_poll", false);
+        assert_eq!(
+            classify_activity_briefing_section(&own_vote, &empty, &empty, &empty),
+            ActivityBriefingSection::Moved
+        );
+        let closed_poll = make_item("poll_closed", true);
+        assert_eq!(
+            classify_activity_briefing_section(&closed_poll, &empty, &empty, &empty),
+            ActivityBriefingSection::Earlier
+        );
+
+        // Open poll -> NeedsYou (unread) / StillOpen (read), moves out once voted.
+        let poll_post = Uuid::new_v4();
+        let mut open_poll = make_item("poll_opened", true);
+        open_poll.target_post_id = Some(poll_post);
+        assert_eq!(
+            classify_activity_briefing_section(&open_poll, &empty, &empty, &empty),
+            ActivityBriefingSection::StillOpen
+        );
+        let mut voted = HashSet::new();
+        voted.insert(poll_post);
+        assert_eq!(
+            classify_activity_briefing_section(&open_poll, &empty, &voted, &empty),
+            ActivityBriefingSection::Earlier
+        );
+
+        // Invitation moves out once answered.
+        let req_id = Uuid::new_v4();
+        let mut invite = make_item("invitation_received", false);
+        invite.invitation_action = Some(InvitationAction {
+            request_id: req_id,
+            space_id: None,
+            accept_event: "ACCEPT".into(),
+            reject_event: "REJECT".into(),
+        });
+        assert_eq!(
+            classify_activity_briefing_section(&invite, &empty, &empty, &empty),
+            ActivityBriefingSection::NeedsYou
+        );
+        let mut answered = HashSet::new();
+        answered.insert(req_id);
+        assert_eq!(
+            classify_activity_briefing_section(&invite, &answered, &empty, &empty),
+            ActivityBriefingSection::Moved
         );
     }
 }

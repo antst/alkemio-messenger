@@ -711,6 +711,11 @@ Item {
                     onCloseRequested: function() {
                         if (root.appController) root.appController.closeSpaceDiscussion()
                     }
+                    onLinkClicked: (url) => {
+                        if (root.appController && typeof root.appController.openLink === "function") {
+                            root.appController.openLink(url)
+                        }
+                    }
                 }
 
                 SpaceOutlineDrawer {
@@ -1928,17 +1933,20 @@ Item {
                                                             implicitHeight: isCode ? codeBlockCard.implicitHeight : paraText.implicitHeight
                                                             height: implicitHeight
 
-                                                            Text {
+                                                            ClarityLinkText {
                                                                 id: paraText
                                                                 visible: !parent.isCode
                                                                 width: parent.width
-                                                                textFormat: Text.PlainText
-                                                                text: parent.isCode ? "" : parent.modelData.text
+                                                                plainText: parent.isCode ? "" : parent.modelData.text
                                                                 color: ClarityTokens.textPrimary
                                                                 font.pixelSize: ClarityTokens.fontSize_body
                                                                 lineHeight: ClarityTokens.lineHeight_body
                                                                 lineHeightMode: Text.FixedHeight
-                                                                wrapMode: Text.Wrap
+                                                                onLinkClicked: (url) => {
+                                                                    if (root.appController && typeof root.appController.openLink === "function") {
+                                                                        root.appController.openLink(url)
+                                                                    }
+                                                                }
                                                             }
 
                                                             Rectangle {

@@ -23,11 +23,13 @@ class DocumentDiscussionController final : public QObject {
 
 public:
     explicit DocumentDiscussionController(AlkemioBackend *backend,
+                                          QString slotName,
                                           QString roomId,
                                           QString title,
                                           QObject *parent = nullptr);
     ~DocumentDiscussionController() override;
 
+    QString slotName() const { return m_slotName; }
     QString roomId() const { return m_roomId; }
     QString title() const { return m_title; }
     bool hasRoom() const { return !m_roomId.isEmpty(); }
@@ -51,12 +53,11 @@ private:
     void refreshTimeline();
 
     QPointer<AlkemioBackend> m_backend;
+    QString m_slotName;
     QString m_roomId;
     QString m_title;
     bool m_visible = false;
     bool m_closed = false;
-    quint64 m_leaseId = 0;
-    quint64 m_leaseGen = 0;
     TimelineModel *m_timeline = nullptr;
 };
 

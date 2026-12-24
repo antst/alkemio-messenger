@@ -6,6 +6,7 @@
 
 #include <QFileInfo>
 #include <QProcessEnvironment>
+#include <QUuid>
 
 namespace alkemio::bridge {
 
@@ -396,6 +397,185 @@ QString RustCoreHelpers::formatFileSizeLabel(std::uint64_t bytes) {
     return toQStr(cb::format_file_size_label(bytes));
 #else
     return QStringLiteral("%1 B").arg(bytes);
+#endif
+}
+
+namespace {
+
+std::string normalizeUuidForRust(const QString &raw) {
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    const QUuid parsed = QUuid::fromString(trimmed);
+    if (!parsed.isNull()) {
+        return parsed.toString(QUuid::WithoutBraces).toStdString();
+    }
+    // Deterministic v5 UUID for synthetic mock/test IDs so non-UUID fixtures execute
+    // through the exact same Rust domain classifier without fallback divergence.
+    static const QUuid kMockNs(QStringLiteral("6ba7b810-9dad-11d1-80b4-00c04fd430c8"));
+    return QUuid::createUuidV5(kMockNs, trimmed).toString(QUuid::WithoutBraces).toStdString();
+}
+
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+QString mapBriefingSection(cb::CppActivityBriefingSection s) {
+    switch (s) {
+    case cb::CppActivityBriefingSection::NeedsYou: return QStringLiteral("needs_you");
+    case cb::CppActivityBriefingSection::Moved: return QStringLiteral("moved");
+    case cb::CppActivityBriefingSection::StillOpen: return QStringLiteral("still_open");
+    case cb::CppActivityBriefingSection::Earlier: return QStringLiteral("earlier");
+    }
+    return QStringLiteral("earlier");
+}
+#endif
+
+} // namespace
+
+QString RustCoreHelpers::classifyActivityBriefingSection(const AlkemioNotificationItemDto &item,
+                                                         const QStringList &answeredRequestIds,
+                                                         const QStringList &votedPollPostIds,
+                                                         const QStringList &completedQueueItemIds) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    cb::CppAlkemioNotificationItem cppItem{};
+    cppItem.id = normalizeUuidForRust(item.id);
+    cppItem.category = item.category.toStdString();
+    cppItem.kind = item.kind.toStdString();
+    cppItem.title = item.title.toStdString();
+    cppItem.body = item.body.toStdString();
+    cppItem.actor_name = item.actorName.toStdString();
+    cppItem.actor_avatar_mxc = item.actorAvatarMxc.toStdString();
+    cppItem.actor_avatar_monogram = item.actorAvatarMonogram.toStdString();
+    cppItem.actor_avatar_color_index = item.actorAvatarColorIndex;
+    cppItem.is_read = item.isRead;
+    cppItem.created_at_ms = item.createdAtMs;
+    cppItem.browser_url = item.browserUrl.toStdString();
+    cppItem.has_document_target = item.hasDocumentTarget;
+    cppItem.document_id = item.documentId.toStdString();
+    cppItem.document_kind = cb::CppDocumentKind::Other;
+    cppItem.document_title = item.documentTitle.toStdString();
+    cppItem.document_url = item.documentUrl.toStdString();
+    cppItem.document_discussion_room_id = item.documentDiscussionRoomId.toStdString();
+    cppItem.target_room_id = item.targetRoomId.toStdString();
+    cppItem.target_message_id = item.targetMessageId.toStdString();
+    cppItem.target_space_id = normalizeUuidForRust(item.targetSpaceId);
+    cppItem.target_post_id = normalizeUuidForRust(item.targetPostId);
+    cppItem.target_request_id = normalizeUuidForRust(item.targetRequestId);
+    cppItem.has_invitation_action = item.hasInvitationAction;
+    cppItem.invitation_request_id = normalizeUuidForRust(item.invitationRequestId);
+    cppItem.invitation_space_id = normalizeUuidForRust(item.invitationSpaceId);
+    cppItem.invitation_accept_event = item.invitationAcceptEvent.toStdString();
+    cppItem.invitation_reject_event = item.invitationRejectEvent.toStdString();
+    cppItem.briefing_section = cb::CppActivityBriefingSection::Earlier;
+
+    auto toRustVec = [](const QStringList &list) {
+        std::vector<rust::String> out;
+        out.reserve(static_cast<std::size_t>(list.size()));
+        for (const auto &s : list) {
+            const std::string norm = normalizeUuidForRust(s);
+            if (!norm.empty()) {
+                out.emplace_back(norm);
+            }
+        }
+        return out;
+    };
+    const auto ans = toRustVec(answeredRequestIds);
+    const auto vot = toRustVec(votedPollPostIds);
+    const auto cmp = toRustVec(completedQueueItemIds);
+    const auto sec = cb::classify_activity_briefing_section(
+        cppItem,
+        rust::Slice<const rust::String>(ans.data(), ans.size()),
+        rust::Slice<const rust::String>(vot.data(), vot.size()),
+        rust::Slice<const rust::String>(cmp.data(), cmp.size()));
+    return mapBriefingSection(sec);
+#else
+    Q_UNUSED(answeredRequestIds);
+    Q_UNUSED(votedPollPostIds);
+    Q_UNUSED(completedQueueItemIds);
+    if (!item.briefingSection.isEmpty()) {
+        return item.briefingSection;
+    }
+    return item.isRead ? QStringLiteral("earlier") : QStringLiteral("moved");
+#endif
+}
+
+PollSelectionEvaluationDto RustCoreHelpers::evaluatePollSelection(std::uint32_t minChoices,
+                                                                  std::uint32_t maxChoices,
+                                                                  bool allowsMultiple,
+                                                                  std::uint32_t selectedCount) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    const auto e = cb::evaluate_poll_selection(minChoices, maxChoices, allowsMultiple, selectedCount);
+    QString hintKind = QStringLiteral("exact_one");
+    switch (e.hint_kind) {
+    case cb::CppPollChoiceHintKind::ExactOne: hintKind = QStringLiteral("exact_one"); break;
+    case cb::CppPollChoiceHintKind::ExactCount: hintKind = QStringLiteral("exact_count"); break;
+    case cb::CppPollChoiceHintKind::Range: hintKind = QStringLiteral("range"); break;
+    case cb::CppPollChoiceHintKind::AtLeast: hintKind = QStringLiteral("at_least"); break;
+    }
+    return PollSelectionEvaluationDto{
+        .canSubmit = e.can_submit,
+        .effectiveMin = e.effective_min,
+        .effectiveMax = e.effective_max,
+        .hintKind = hintKind,
+    };
+#else
+    const std::uint32_t effMin = qMax<std::uint32_t>(1, minChoices);
+    const std::uint32_t effMax = allowsMultiple ? maxChoices : 1;
+    const bool ok = selectedCount >= effMin && (effMax == 0 || selectedCount <= effMax);
+    QString hint = QStringLiteral("exact_one");
+    if (!allowsMultiple || effMax == 1) hint = QStringLiteral("exact_one");
+    else if (effMax == 0) hint = QStringLiteral("at_least");
+    else if (effMax == effMin) hint = QStringLiteral("exact_count");
+    else hint = QStringLiteral("range");
+    return PollSelectionEvaluationDto{ok, effMin, effMax, hint};
+#endif
+}
+
+int RustCoreHelpers::evaluateWopiNavigation(const QString &editorUrl,
+                                            const QString &targetUrl,
+                                            bool isMainFrame,
+                                            bool isUserInitiated) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    switch (cb::evaluate_wopi_navigation(
+        editorUrl.toStdString(), targetUrl.toStdString(), isMainFrame, isUserInitiated)) {
+    case cb::CppWopiNavigationDecision::AllowInFrame: return 0;
+    case cb::CppWopiNavigationDecision::OpenExternalBrowser: return 1;
+    case cb::CppWopiNavigationDecision::Block: return 2;
+    }
+    return 2;
+#else
+    Q_UNUSED(editorUrl);
+    Q_UNUSED(targetUrl);
+    Q_UNUSED(isMainFrame);
+    Q_UNUSED(isUserInitiated);
+    return 2;
+#endif
+}
+
+std::int64_t RustCoreHelpers::computeWopiRefreshDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return cb::compute_wopi_refresh_delay_ms(expiresAtMs, nowMs);
+#else
+    Q_UNUSED(expiresAtMs);
+    Q_UNUSED(nowMs);
+    return 0;
+#endif
+}
+
+std::int64_t RustCoreHelpers::computeWopiRetryDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return cb::compute_wopi_retry_delay_ms(expiresAtMs, nowMs);
+#else
+    return expiresAtMs > nowMs ? 60'000 : 0;
+#endif
+}
+
+QString RustCoreHelpers::safeWopiBrowserUrl(const QString &canonicalWebUrl, const QString &editorUrl) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return toQStr(cb::safe_wopi_browser_url(canonicalWebUrl.toStdString(), editorUrl.toStdString()));
+#else
+    Q_UNUSED(canonicalWebUrl);
+    Q_UNUSED(editorUrl);
+    return {};
 #endif
 }
 

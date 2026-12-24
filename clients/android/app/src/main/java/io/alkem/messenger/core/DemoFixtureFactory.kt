@@ -37,6 +37,7 @@ import uniffi.alkemio_ffi.Collaborator
 import uniffi.alkemio_ffi.DocumentIntent
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
+import uniffi.alkemio_ffi.FfiActivityBriefingSection
 import uniffi.alkemio_ffi.FfiActorCapabilities
 import uniffi.alkemio_ffi.FfiActorKind
 import uniffi.alkemio_ffi.FfiActorProfile
@@ -45,6 +46,7 @@ import uniffi.alkemio_ffi.FfiAppBadgeMode
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiCachedPdfDocument
 import uniffi.alkemio_ffi.FfiCallConnectionState
 import uniffi.alkemio_ffi.FfiCallLayoutMode
 import uniffi.alkemio_ffi.FfiChatFolder
@@ -53,6 +55,7 @@ import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiContinueWorkingItem
 import uniffi.alkemio_ffi.FfiEventContentView
 import uniffi.alkemio_ffi.FfiInlineSpan
+import uniffi.alkemio_ffi.FfiInvitationAction
 import uniffi.alkemio_ffi.FfiJoiningSpacePreview
 import uniffi.alkemio_ffi.FfiLinkContentView
 import uniffi.alkemio_ffi.FfiMediaKind
@@ -80,7 +83,6 @@ import uniffi.alkemio_ffi.FfiSpaceAudience
 import uniffi.alkemio_ffi.FfiSpaceCan
 import uniffi.alkemio_ffi.FfiSpaceDetail
 import uniffi.alkemio_ffi.FfiSpaceDocumentSummary
-import uniffi.alkemio_ffi.FfiSpaceDocumentType
 import uniffi.alkemio_ffi.FfiSpaceKind
 import uniffi.alkemio_ffi.FfiSpaceMemberItem
 import uniffi.alkemio_ffi.FfiSpaceMembershipStatus
@@ -987,6 +989,7 @@ object DemoFixtureFactory {
                 title = "Climate Lab Policy Sprint",
                 url = "https://example.org/climate-lab/collaboration/policy-sprint",
             ),
+            briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
         FfiAlkemioNotificationItem(
             id = "notif-2",
@@ -1007,6 +1010,7 @@ object DemoFixtureFactory {
                 title = "Clarity Mobile System Map",
                 url = "https://example.org/design-systems/collaboration/system-map",
             ),
+            briefingSection = FfiActivityBriefingSection.MOVED,
         ),
         FfiAlkemioNotificationItem(
             id = "notif-3",
@@ -1026,6 +1030,7 @@ object DemoFixtureFactory {
             targetMessageId = "disc-m2",
             targetSpaceId = "space-climate-lab",
             targetPostId = "post-callout-1",
+            briefingSection = FfiActivityBriefingSection.EARLIER,
         ),
         FfiAlkemioNotificationItem(
             id = "notif-4",
@@ -1043,6 +1048,13 @@ object DemoFixtureFactory {
             documentTarget = null,
             targetSpaceId = "space-open-energy",
             targetRequestId = "req-open-energy-1",
+            invitationAction = FfiInvitationAction(
+                requestId = "req-open-energy-1",
+                spaceId = "space-open-energy",
+                acceptEvent = "ACCEPT",
+                rejectEvent = "REJECT",
+            ),
+            briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
     )
 
@@ -1068,6 +1080,59 @@ object DemoFixtureFactory {
             documentTarget = null,
             targetSpaceId = "space-climate-lab",
             targetPostId = "post-poll-1",
+            briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
+        ),
+    ) + notifications()
+
+    /**
+     * Activity notifications showcasing Collabora Office & PDF native document cards (`WP-M7-1c`).
+     */
+    fun activityDocsNotifications(): List<FfiAlkemioNotificationItem> = listOf(
+        FfiAlkemioNotificationItem(
+            id = "notif-doc-pdf-1",
+            category = "Document",
+            kind = "mention",
+            title = "Marcus Chen · Climate Lab Charter 2026.pdf",
+            body = "Shared the updated municipal charter PDF for review before Thursday's vote: https://example.org/spaces/climate-lab/pdf/charter.pdf",
+            actorName = "Marcus Chen",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "MC",
+            actorAvatarColorIndex = 1u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 180_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/charter-pdf",
+            documentTarget = FfiNotificationDocumentTarget(
+                id = "doc-pdf-charter",
+                kind = DocumentKind.PDF,
+                title = "Climate Lab Charter 2026.pdf",
+                url = "https://example.org/spaces/climate-lab/posts/charter-pdf",
+                discussionRoomId = "room-doc-discussion",
+            ),
+            targetSpaceId = "space-climate-lab",
+            briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
+        ),
+        FfiAlkemioNotificationItem(
+            id = "notif-doc-office-1",
+            category = "Document",
+            kind = "post_published",
+            title = "Sofia Lind · Q2 Regional Impact Budget.xlsx",
+            body = "Updated city co-financing projections in Collabora Calc with Discussion attached.",
+            actorName = "Sofia Lind",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "SL",
+            actorAvatarColorIndex = 4u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 900_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+            documentTarget = FfiNotificationDocumentTarget(
+                id = "doc-office-budget",
+                kind = DocumentKind.OFFICE_SHEET,
+                title = "Q2 Regional Impact Budget.xlsx",
+                url = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+                discussionRoomId = "room-doc-discussion",
+            ),
+            targetSpaceId = "space-climate-lab",
+            briefingSection = FfiActivityBriefingSection.MOVED,
         ),
     ) + notifications()
 
@@ -1357,6 +1422,7 @@ object DemoFixtureFactory {
         scene: String? = null,
         appearanceOverride: FfiAppearancePreference? = null,
         demoImagePath: String? = null,
+        demoPdfPath: String? = null,
     ): AlkemioUiState {
         val prefs = defaultPreferences().let {
             if (appearanceOverride != null) it.copy(appearance = appearanceOverride) else it
@@ -1390,14 +1456,18 @@ object DemoFixtureFactory {
             -> MobileRootTab.Spaces
             "phone-activity",
             "phone-activity-detail-space",
+            "phone-activity-detail-office",
             "phone-activity-briefing",
+            "phone-activity-docs",
             -> MobileRootTab.Activity
             "phone-settings" -> MobileRootTab.Settings
             else -> MobileRootTab.Chats
         }
         val showTabletActivity = scene == "tablet-activity-empty" ||
             scene == "tablet-activity-detail-memo" ||
-            scene == "tablet-activity-briefing"
+            scene == "tablet-activity-briefing" ||
+            scene == "tablet-activity-docs" ||
+            scene == "tablet-activity-docs-office"
         val showTabletSpaces = scene == "tablet-spaces-switcher" ||
             scene == "tablet-space-lens" ||
             scene == "tablet-space-poll-selected" ||
@@ -1406,6 +1476,10 @@ object DemoFixtureFactory {
         val selectedNotifId = when (scene) {
             "tablet-activity-detail-memo" -> "notif-1"
             "tablet-activity-briefing" -> "notif-poll-1"
+            "tablet-activity-docs" -> "notif-doc-pdf-1"
+            "tablet-activity-docs-office",
+            "phone-activity-detail-office",
+            -> "notif-doc-office-1"
             "phone-activity-detail-space" -> "notif-3"
             else -> null
         }
@@ -1452,10 +1526,10 @@ object DemoFixtureFactory {
             "phone-space-review-comments-full",
             "tablet-space-review-comments",
             -> ActiveDiscussionState(
+                slot = ROOM_INTEREST_SLOT_MAIN,
                 roomId = "room-post-comments",
                 kind = FfiRoomKind.COMMENTS,
                 title = "Municipal Mobility Proposals",
-                leaseId = 1uL,
                 isConnecting = false,
                 timeline = discussionTimeline("room-post-comments"),
                 highlightedMessageId = "disc-m2",
@@ -1470,16 +1544,31 @@ object DemoFixtureFactory {
             "phone-wopi-view-only",
             "tablet-wopi-view-only",
             -> ActiveDiscussionState(
+                slot = wopiRoomInterestSlot("doc-office-budget"),
                 roomId = "room-doc-discussion",
                 kind = FfiRoomKind.COMMENTS,
                 title = "Q2 Regional Impact Budget.xlsx",
-                leaseId = 2uL,
                 isConnecting = false,
                 timeline = discussionTimeline("room-post-comments"),
                 highlightedMessageId = "disc-m2",
                 canSend = true,
                 canReact = true,
                 ownerTag = "wopi",
+            )
+            "phone-pdf-viewer",
+            "phone-pdf-viewer-discussion",
+            "tablet-pdf-viewer",
+            -> ActiveDiscussionState(
+                slot = pdfRoomInterestSlot("doc-pdf-charter"),
+                roomId = "room-doc-discussion",
+                kind = FfiRoomKind.COMMENTS,
+                title = "Climate Lab Charter 2026.pdf",
+                isConnecting = false,
+                timeline = discussionTimeline("room-doc-discussion"),
+                highlightedMessageId = "disc-m2",
+                canSend = true,
+                canReact = true,
+                ownerTag = "pdf",
             )
             else -> null
         }
@@ -1490,12 +1579,12 @@ object DemoFixtureFactory {
             -> ActiveWopiDocumentState(
                 documentId = "doc-office-budget",
                 title = "Q2 Regional Impact Budget.xlsx",
-                docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                docType = DocumentKind.OFFICE_SHEET,
                 browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
                 session = wopiSession(
                     documentId = "doc-office-budget",
                     title = "Q2 Regional Impact Budget.xlsx",
-                    docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    docType = DocumentKind.OFFICE_SHEET,
                     canEdit = true,
                 ),
                 isLoading = false,
@@ -1509,18 +1598,39 @@ object DemoFixtureFactory {
             -> ActiveWopiDocumentState(
                 documentId = "doc-office-budget",
                 title = "Q2 Regional Impact Budget.xlsx",
-                docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                docType = DocumentKind.OFFICE_SHEET,
                 browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
                 session = wopiSession(
                     documentId = "doc-office-budget",
                     title = "Q2 Regional Impact Budget.xlsx",
-                    docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    docType = DocumentKind.OFFICE_SHEET,
                     canEdit = false,
                 ),
                 isLoading = false,
                 discussionRoomId = "room-doc-discussion",
                 discussionTitle = "Q2 Regional Impact Budget.xlsx",
                 showDiscussion = false,
+                returnTitle = "Climate Lab",
+            )
+            else -> null
+        }
+        val demoPdf = when (scene) {
+            "phone-pdf-viewer",
+            "phone-pdf-viewer-discussion",
+            "tablet-pdf-viewer",
+            -> ActivePdfDocumentState(
+                documentId = "doc-pdf-charter",
+                title = "Climate Lab Charter 2026.pdf",
+                browserUrl = "https://example.org/spaces/climate-lab/posts/charter-pdf",
+                cached = cachedPdfDocument(
+                    documentId = "doc-pdf-charter",
+                    title = "Climate Lab Charter 2026.pdf",
+                    localPath = demoPdfPath ?: "/tmp/demo-charter-2026.pdf",
+                ),
+                isLoading = false,
+                discussionRoomId = "room-doc-discussion",
+                discussionTitle = "Climate Lab Charter 2026.pdf",
+                showDiscussion = scene == "tablet-pdf-viewer" || scene == "phone-pdf-viewer-discussion",
                 returnTitle = "Climate Lab",
             )
             else -> null
@@ -1608,10 +1718,16 @@ object DemoFixtureFactory {
         } else {
             null
         }
-        val notifications = if (scene == "phone-activity-briefing" || scene == "tablet-activity-briefing") {
-            briefingNotifications()
-        } else {
-            notifications()
+        val notifications = when (scene) {
+            "phone-activity-briefing",
+            "tablet-activity-briefing",
+            -> briefingNotifications()
+            "phone-activity-docs",
+            "phone-activity-detail-office",
+            "tablet-activity-docs",
+            "tablet-activity-docs-office",
+            -> activityDocsNotifications()
+            else -> notifications()
         }
         val activityPolls = if (scene == "phone-activity-briefing" || scene == "tablet-activity-briefing") {
             spacePosts("space-climate-lab")
@@ -1706,7 +1822,8 @@ object DemoFixtureFactory {
             showPhoneDiscussionSheet = scene == "phone-space-review-comments" ||
                 scene == "phone-space-review-comments-peek" ||
                 scene == "phone-space-review-comments-full" ||
-                scene == "phone-wopi-office-discussion",
+                scene == "phone-wopi-office-discussion" ||
+                scene == "phone-pdf-viewer-discussion",
             phoneDiscussionDetentIndex = when (scene) {
                 "phone-space-review-comments-peek" -> 0
                 "phone-space-review-comments-full" -> 2
@@ -1715,6 +1832,7 @@ object DemoFixtureFactory {
             activityQueueActive = scene == "tablet-activity-briefing",
             activityPollsByPostId = activityPolls,
             activeWopiDocument = demoWopi,
+            activePdfDocument = demoPdf,
             activeCall = activeCall,
             isCallChatVisible = scene == "call-stage-share-chat" || scene == "call-stage-phone-chat",
             callRoomTimeline = if (activeCall != null) timeline(activeCall.roomId) else emptyList(),
@@ -1793,6 +1911,15 @@ object DemoFixtureFactory {
             spaceTitle = "Climate Lab",
             isLocalDraft = false,
             touchedAtMs = BASE_TS_MS - 180_000L,
+        ),
+        FfiContinueWorkingItem(
+            objectId = "doc-pdf-charter",
+            kind = FfiWorkObjectKind.PDF,
+            title = "Climate Lab Charter 2026.pdf",
+            spaceId = "space-climate-lab",
+            spaceTitle = "Climate Lab",
+            isLocalDraft = false,
+            touchedAtMs = BASE_TS_MS - 420_000L,
         ),
         FfiContinueWorkingItem(
             objectId = "post-callout-1",
@@ -2062,7 +2189,7 @@ object DemoFixtureFactory {
                 can = defaultCan,
                 document = FfiSpaceDocumentSummary(
                     id = "doc-office-budget",
-                    docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    docType = DocumentKind.OFFICE_SHEET,
                     engine = "collabora",
                     title = "Q2 Regional Impact Budget.xlsx",
                     url = "https://office.example.org/browser/dist/cool.html?WOPISrc=https://example.org/wopi/files/doc-office-budget",
@@ -2281,7 +2408,7 @@ object DemoFixtureFactory {
             senderAvatarMonogram = "PP",
             senderAvatarColorIndex = 2u,
             timestampMs = BASE_TS_MS - 1_800_000L,
-            bodyPlain = "> Estimated 34% peak-load reduction across 18 articulated routes.\n\nCan we validate grid-interconnect lead times before Thursday's vote?",
+            bodyPlain = "> Estimated 34% peak-load reduction across 18 articulated routes.\n\nCan we validate grid-interconnect lead times and review https://example.org/spaces/climate-lab/pdf/charter.pdf before Thursday's vote?",
             bodyHtml = null,
             richBlocks = emptyList(),
             mentionedUserIds = emptyList(),
@@ -2305,7 +2432,7 @@ object DemoFixtureFactory {
     fun wopiSession(
         documentId: String = "doc-office-budget",
         title: String = "Q2 Regional Impact Budget.xlsx",
-        docType: FfiSpaceDocumentType = FfiSpaceDocumentType.OFFICE_SHEET,
+        docType: DocumentKind = DocumentKind.OFFICE_SHEET,
         canEdit: Boolean = true,
     ): FfiWopiDocumentSession = FfiWopiDocumentSession(
         documentId = documentId,
@@ -2317,6 +2444,20 @@ object DemoFixtureFactory {
         expiresAtMs = BASE_TS_MS + 3_600_000L,
         editDeniedReason = if (canEdit) null else "You have view-only access to this document.",
         canEdit = canEdit,
+    )
+
+    fun cachedPdfDocument(
+        documentId: String = "doc-pdf-charter",
+        title: String = "Climate Lab Charter 2026.pdf",
+        localPath: String = "/tmp/demo-charter-2026.pdf",
+    ): FfiCachedPdfDocument = FfiCachedPdfDocument(
+        documentId = documentId,
+        title = title,
+        localPath = localPath,
+        filename = title,
+        sizeBytes = 428_512uL,
+        url = "https://example.org/spaces/climate-lab/posts/charter-pdf",
+        discussionRoomId = "room-doc-discussion",
     )
 
     /**
@@ -2427,8 +2568,8 @@ object DemoFixtureFactory {
                         zigzag = false,
                     ),
                     AkdlOp.Stroke(tealInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
-                    AkdlOp.TextLine(2, 16.0, charcoal, 12.0, 46.0, 186.0, AkdlDecoder.ALIGN_CENTER, "Rust Core Engine"),
-                    AkdlOp.TextLine(3, 12.0, mutedSlate, 12.0, 68.0, 186.0, AkdlDecoder.ALIGN_CENTER, "AKDL v1/v2 · Yjs CRDT"),
+                    AkdlOp.TextLine(2, 16.0, charcoal, 105.0, 46.0, 186.0, AkdlDecoder.ALIGN_CENTER, "Rust Core Engine"),
+                    AkdlOp.TextLine(3, 12.0, mutedSlate, 105.0, 68.0, 186.0, AkdlDecoder.ALIGN_CENTER, "AKDL v1/v2 · Yjs CRDT"),
                 ),
             ),
             // AKDL v2 zigzag tile-filled diamond: Sync Gate
@@ -2455,8 +2596,8 @@ object DemoFixtureFactory {
                         zigzag = true,
                     ),
                     AkdlOp.Stroke(amberInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
-                    AkdlOp.TextLine(2, 14.0, charcoal, 24.0, 60.0, 132.0, AkdlDecoder.ALIGN_CENTER, "Sync Gate"),
-                    AkdlOp.TextLine(2, 12.0, mutedSlate, 24.0, 78.0, 132.0, AkdlDecoder.ALIGN_CENTER, "mode=view"),
+                    AkdlOp.TextLine(2, 14.0, charcoal, 90.0, 60.0, 132.0, AkdlDecoder.ALIGN_CENTER, "Sync Gate"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 90.0, 78.0, 132.0, AkdlDecoder.ALIGN_CENTER, "mode=view"),
                 ),
             ),
             // Solid-filled ellipse: Android Skia Canvas
@@ -2476,8 +2617,8 @@ object DemoFixtureFactory {
                     AkdlOp.Close,
                     AkdlOp.Fill(indigoSoft),
                     AkdlOp.Stroke(indigoInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
-                    AkdlOp.TextLine(2, 15.0, charcoal, 24.0, 52.0, 192.0, AkdlDecoder.ALIGN_CENTER, "Android Canvas"),
-                    AkdlOp.TextLine(2, 12.0, mutedSlate, 24.0, 72.0, 192.0, AkdlDecoder.ALIGN_CENTER, "Clipped BitmapShader"),
+                    AkdlOp.TextLine(2, 15.0, charcoal, 120.0, 52.0, 192.0, AkdlDecoder.ALIGN_CENTER, "Android Canvas"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 120.0, 72.0, 192.0, AkdlDecoder.ALIGN_CENTER, "Clipped BitmapShader"),
                 ),
             ),
             // Dashed connector Core -> Sync Gate
@@ -2553,9 +2694,9 @@ object DemoFixtureFactory {
                 ops = roundedRectOps(128.0, 132.0, 10.0) + listOf(
                     AkdlOp.Fill(AkdlDecoder.rgbaToArgb(241, 243, 246, 255)),
                     AkdlOp.Stroke(charcoal, 1.8, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
-                    AkdlOp.TextLine(2, 14.0, charcoal, 10.0, 46.0, 108.0, AkdlDecoder.ALIGN_CENTER, "Phone"),
-                    AkdlOp.TextLine(2, 12.0, mutedSlate, 10.0, 68.0, 108.0, AkdlDecoder.ALIGN_CENTER, "Pinch & pan"),
-                    AkdlOp.TextLine(2, 12.0, mutedSlate, 10.0, 86.0, 108.0, AkdlDecoder.ALIGN_CENTER, "View only"),
+                    AkdlOp.TextLine(2, 14.0, charcoal, 64.0, 46.0, 108.0, AkdlDecoder.ALIGN_CENTER, "Phone"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 64.0, 68.0, 108.0, AkdlDecoder.ALIGN_CENTER, "Pinch & pan"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 64.0, 86.0, 108.0, AkdlDecoder.ALIGN_CENTER, "View only"),
                 ),
             ),
             // Frame 2: Embed placeholder card

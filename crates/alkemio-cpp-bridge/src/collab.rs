@@ -12,6 +12,12 @@ impl From<DocumentKind> for CppDocumentKind {
         match value {
             DocumentKind::Memo => Self::Memo,
             DocumentKind::Whiteboard => Self::Whiteboard,
+            DocumentKind::OfficeText => Self::OfficeText,
+            DocumentKind::OfficeSheet => Self::OfficeSheet,
+            DocumentKind::OfficeSlides => Self::OfficeSlides,
+            DocumentKind::OfficeDrawing => Self::OfficeDrawing,
+            DocumentKind::Pdf => Self::Pdf,
+            DocumentKind::Other => Self::Other,
         }
     }
 }

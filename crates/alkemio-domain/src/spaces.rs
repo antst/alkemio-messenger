@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{DocumentId, RoomId, RoomKind, TimelineItem};
+use crate::{DocumentId, DocumentKind, RoomId, RoomKind, TimelineItem};
 
 /// Alkemio Space entity kind (`boot.graphql` `enum SpaceKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,47 +237,11 @@ impl PostContentKind {
     }
 }
 
-/// Document type across native CRDT (`Memo`/`Whiteboard`), Collabora WOPI Office, and PDF (`document_faces.graphql`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpaceDocumentType {
-    Memo,
-    Whiteboard,
-    OfficeText,
-    OfficeSheet,
-    OfficeSlides,
-    OfficeDrawing,
-    Pdf,
-    Other,
-}
-
-impl SpaceDocumentType {
-    pub fn from_wire(doc_type: &str) -> Self {
-        match doc_type.trim().to_ascii_uppercase().as_str() {
-            "RICHTEXT" => Self::Memo,
-            "EXCALIDRAW" => Self::Whiteboard,
-            "OFFICE_TEXT" => Self::OfficeText,
-            "OFFICE_SHEET" => Self::OfficeSheet,
-            "OFFICE_SLIDES" => Self::OfficeSlides,
-            "OFFICE_DRAWING" => Self::OfficeDrawing,
-            "PDF" => Self::Pdf,
-            _ => Self::Other,
-        }
-    }
-
-    pub const fn is_office_wopi(self) -> bool {
-        matches!(
-            self,
-            Self::OfficeText | Self::OfficeSheet | Self::OfficeSlides | Self::OfficeDrawing
-        )
-    }
-}
-
 /// Document summary attached to a `DocumentContent` Post.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceDocumentSummary {
     pub id: DocumentId,
-    pub doc_type: SpaceDocumentType,
+    pub doc_type: DocumentKind,
     pub engine: String,
     pub title: String,
     pub url: Option<String>,
@@ -291,7 +255,7 @@ pub struct SpaceDocumentSummary {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WopiDocumentSession {
     pub document_id: DocumentId,
-    pub doc_type: SpaceDocumentType,
+    pub doc_type: DocumentKind,
     pub title: String,
     /// Validated HTTPS (or loopback HTTP for local dev) Collabora WOPI editor URL.
     pub editor_url: String,
@@ -454,7 +418,7 @@ pub struct SpaceActivityItem {
     pub space_title: Option<String>,
     pub subject_id: Option<Uuid>,
     pub subject_type: Option<String>,
-    pub subject_doc_type: Option<SpaceDocumentType>,
+    pub subject_doc_type: Option<DocumentKind>,
     pub subject_title: Option<String>,
     pub created_at_ms: i64,
 }
@@ -490,7 +454,199 @@ pub enum WorkObjectKind {
     Memo,
     Whiteboard,
     OfficeDoc,
+    Pdf,
     Space,
+}
+
+/// Choice-bound display hint mode for inline & detail Polls (shared across all 5 clients).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PollChoiceHintKind {
+    ExactOne,
+    ExactCount,
+    Range,
+    AtLeast,
+}
+
+/// Pure Rust evaluation of poll selection bounds (`max_choices == 0` with `allows_multiple` = unlimited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollSelectionEvaluation {
+    pub can_submit: bool,
+    pub effective_min: u32,
+    /// `0` means unlimited multi-select.
+    pub effective_max: u32,
+    pub hint_kind: PollChoiceHintKind,
+}
+
+pub fn evaluate_poll_selection(
+    min_choices: u32,
+    max_choices: u32,
+    allows_multiple: bool,
+    selected_count: u32,
+) -> PollSelectionEvaluation {
+    let effective_min = if !allows_multiple {
+        1
+    } else {
+        min_choices.max(1)
+    };
+    let effective_max = if !allows_multiple {
+        1
+    } else if max_choices == 0 {
+        0
+    } else {
+        max_choices.max(effective_min)
+    };
+    let can_submit =
+        selected_count >= effective_min && (effective_max == 0 || selected_count <= effective_max);
+    let hint_kind = if effective_max == 1 && effective_min == 1 {
+        PollChoiceHintKind::ExactOne
+    } else if effective_max == 0 {
+        PollChoiceHintKind::AtLeast
+    } else if effective_min == effective_max {
+        PollChoiceHintKind::ExactCount
+    } else {
+        PollChoiceHintKind::Range
+    };
+    PollSelectionEvaluation {
+        can_submit,
+        effective_min,
+        effective_max,
+        hint_kind,
+    }
+}
+
+/// Navigation decision for an isolated Collabora Online (`WOPI`) WebView (`ADR-0018`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WopiNavigationDecision {
+    AllowInFrame,
+    OpenExternalBrowser,
+    Block,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// Single security-audited WOPI navigation policy shared across WKWebView, Android WebView, and QtWebEngine.
+/// - Rejects any URL carrying embedded credentials (`user:pass@`).
+/// - Allows exact same-origin (`scheme`, `host`, `port`) navigations and `about:blank` / same-origin `blob:` inside the frame.
+/// - Blocks all cross-origin subframe loads and non-user-initiated redirects.
+/// - Opens cross-origin `https:` links externally ONLY when `is_main_frame && is_user_initiated`
+///   (and loopback `http:` links ONLY when `editor_url` itself is loopback `http:`).
+pub fn evaluate_wopi_navigation(
+    editor_url: &str,
+    target_url: &str,
+    is_main_frame: bool,
+    is_user_initiated: bool,
+) -> WopiNavigationDecision {
+    let Ok(editor) = url::Url::parse(editor_url.trim()) else {
+        return WopiNavigationDecision::Block;
+    };
+    if !editor.username().is_empty() || editor.password().is_some() {
+        return WopiNavigationDecision::Block;
+    }
+    let editor_is_loopback_http =
+        editor.scheme() == "http" && editor.host_str().is_some_and(is_loopback_host);
+    if editor.scheme() != "https" && !editor_is_loopback_http {
+        return WopiNavigationDecision::Block;
+    }
+
+    let trimmed_target = target_url.trim();
+    if trimmed_target.eq_ignore_ascii_case("about:blank") {
+        return WopiNavigationDecision::AllowInFrame;
+    }
+    let Ok(target) = url::Url::parse(trimmed_target) else {
+        return WopiNavigationDecision::Block;
+    };
+    if !target.username().is_empty() || target.password().is_some() {
+        return WopiNavigationDecision::Block;
+    }
+    if target.scheme() == "blob" {
+        return if trimmed_target
+            .strip_prefix("blob:")
+            .and_then(|inner| url::Url::parse(inner).ok())
+            .is_some_and(|inner| {
+                inner.username().is_empty()
+                    && inner.password().is_none()
+                    && inner.origin() == editor.origin()
+            }) {
+            WopiNavigationDecision::AllowInFrame
+        } else {
+            WopiNavigationDecision::Block
+        };
+    }
+    if !matches!(target.scheme(), "https" | "http") {
+        return WopiNavigationDecision::Block;
+    }
+    if target.origin() == editor.origin() {
+        return WopiNavigationDecision::AllowInFrame;
+    }
+    if !is_main_frame || !is_user_initiated {
+        return WopiNavigationDecision::Block;
+    }
+    if target.scheme() == "https" {
+        return WopiNavigationDecision::OpenExternalBrowser;
+    }
+    if editor_is_loopback_http && target.host_str().is_some_and(is_loopback_host) {
+        return WopiNavigationDecision::OpenExternalBrowser;
+    }
+    WopiNavigationDecision::Block
+}
+
+/// Proactive WOPI token refresh delay in milliseconds (20-minute lead before expiry).
+/// Returns `None` when the token is missing, expired, or has `<= 120s` remaining (preventing spin loops);
+/// for short-lived tokens (`2..20 min` remaining), schedules one refresh at half the remaining lifetime.
+pub fn compute_wopi_refresh_delay_ms(expires_at_ms: i64, now_ms: i64) -> Option<u64> {
+    const LEAD_MS: i64 = 20 * 60 * 1000;
+    const MIN_SAFE_REMAINING_MS: i64 = 2 * 60 * 1000;
+    if expires_at_ms <= now_ms {
+        return None;
+    }
+    let remaining = expires_at_ms.saturating_sub(now_ms);
+    if remaining <= MIN_SAFE_REMAINING_MS {
+        return None;
+    }
+    if remaining <= LEAD_MS {
+        return Some((remaining / 2) as u64);
+    }
+    Some((remaining - LEAD_MS) as u64)
+}
+
+/// Natural token-lifetime-bounded retry delay (60s) when a background WOPI refresh fails.
+/// Returns `None` once the current token has expired (no arbitrary retry count cap).
+pub fn compute_wopi_retry_delay_ms(expires_at_ms: i64, now_ms: i64) -> Option<u64> {
+    if expires_at_ms > now_ms {
+        Some(60_000)
+    } else {
+        None
+    }
+}
+
+/// Validates a canonical Alkemio web URL for the WOPI `"Open in browser"` button.
+/// NEVER returns `editor_url` or any URL carrying `access_token=` / `WOPISrc=` / credentials.
+pub fn safe_wopi_browser_url(canonical_web_url: Option<&str>, editor_url: &str) -> Option<String> {
+    let raw = canonical_web_url?.trim();
+    if raw.is_empty() || raw == editor_url.trim() {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let is_loopback_http =
+        parsed.scheme() == "http" && parsed.host_str().is_some_and(is_loopback_host);
+    if parsed.scheme() != "https" && !is_loopback_http {
+        return None;
+    }
+    if parsed
+        .query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("access_token") || k.eq_ignore_ascii_case("wopisrc"))
+    {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 /// Single entry in the "Continue working" shelf merged from local drafts, local recents,
@@ -613,10 +769,103 @@ mod tests {
             PostContentKind::Unknown
         );
 
-        assert!(SpaceDocumentType::from_wire("OFFICE_SHEET").is_office_wopi());
-        assert!(SpaceDocumentType::from_wire("OFFICE_TEXT").is_office_wopi());
-        assert!(!SpaceDocumentType::from_wire("RICHTEXT").is_office_wopi());
-        assert!(!SpaceDocumentType::from_wire("EXCALIDRAW").is_office_wopi());
+        assert!(DocumentKind::from_wire("OFFICE_SHEET").is_office_wopi());
+        assert!(DocumentKind::from_wire("OFFICE_TEXT").is_office_wopi());
+        assert!(DocumentKind::from_wire("PDF").is_pdf());
+        assert!(!DocumentKind::from_wire("RICHTEXT").is_office_wopi());
+        assert!(!DocumentKind::from_wire("EXCALIDRAW").is_office_wopi());
+        assert_eq!(
+            DocumentKind::from_engine_and_type("yjs", "RICHTEXT"),
+            Some(DocumentKind::Memo)
+        );
+        assert_eq!(
+            DocumentKind::from_engine_and_type("wopi", "OFFICE_SHEET"),
+            Some(DocumentKind::OfficeSheet)
+        );
+        assert_eq!(
+            DocumentKind::from_engine_and_type("file", "PDF"),
+            Some(DocumentKind::Pdf)
+        );
+    }
+
+    #[test]
+    fn poll_selection_and_wopi_policy_helpers_match_contracts() {
+        let s1 = evaluate_poll_selection(1, 1, false, 1);
+        assert!(s1.can_submit);
+        assert_eq!(s1.hint_kind, PollChoiceHintKind::ExactOne);
+
+        let u0 = evaluate_poll_selection(2, 0, true, 1);
+        assert!(!u0.can_submit);
+        assert_eq!(u0.hint_kind, PollChoiceHintKind::AtLeast);
+        assert_eq!(u0.effective_max, 0);
+        assert!(evaluate_poll_selection(2, 0, true, 5).can_submit);
+
+        let r = evaluate_poll_selection(1, 3, true, 2);
+        assert!(r.can_submit);
+        assert_eq!(r.hint_kind, PollChoiceHintKind::Range);
+        assert!(!evaluate_poll_selection(1, 3, true, 4).can_submit);
+
+        let editor = "https://office.alkem.io/browser/dist/cool.html?WOPISrc=abc&access_token=tok";
+        assert_eq!(
+            evaluate_wopi_navigation(
+                editor,
+                "https://office.alkem.io/loleaflet/next",
+                true,
+                false
+            ),
+            WopiNavigationDecision::AllowInFrame
+        );
+        assert_eq!(
+            evaluate_wopi_navigation(editor, "https://user:pass@office.alkem.io/cool", true, true),
+            WopiNavigationDecision::Block
+        );
+        assert_eq!(
+            evaluate_wopi_navigation(editor, "https://example.org/docs", true, false),
+            WopiNavigationDecision::Block
+        );
+        assert_eq!(
+            evaluate_wopi_navigation(editor, "https://example.org/docs", false, true),
+            WopiNavigationDecision::Block
+        );
+        assert_eq!(
+            evaluate_wopi_navigation(editor, "https://example.org/docs", true, true),
+            WopiNavigationDecision::OpenExternalBrowser
+        );
+        assert_eq!(
+            evaluate_wopi_navigation(editor, "http://127.0.0.1:8080/local", true, true),
+            WopiNavigationDecision::Block
+        );
+        assert_eq!(
+            evaluate_wopi_navigation(
+                "http://127.0.0.1:9980/cool.html",
+                "http://127.0.0.1:3000/a",
+                true,
+                true
+            ),
+            WopiNavigationDecision::OpenExternalBrowser
+        );
+
+        let now = 1_000_000_000i64;
+        assert_eq!(
+            compute_wopi_refresh_delay_ms(now + 3_600_000, now),
+            Some(2_400_000)
+        );
+        assert_eq!(
+            compute_wopi_refresh_delay_ms(now + 600_000, now),
+            Some(300_000)
+        );
+        assert_eq!(compute_wopi_refresh_delay_ms(now + 60_000, now), None);
+        assert_eq!(compute_wopi_retry_delay_ms(now + 60_000, now), Some(60_000));
+        assert_eq!(compute_wopi_retry_delay_ms(now - 1, now), None);
+        assert_eq!(safe_wopi_browser_url(Some(editor), editor), None);
+        assert_eq!(
+            safe_wopi_browser_url(Some("https://alkem.io/s/doc?access_token=secret"), editor),
+            None
+        );
+        assert_eq!(
+            safe_wopi_browser_url(Some("https://alkem.io/coastal/docs/budget"), editor).as_deref(),
+            Some("https://alkem.io/coastal/docs/budget")
+        );
     }
 
     #[test]

@@ -259,6 +259,17 @@ public:
                              std::function<void(BackendResult<quint64>)> cb) override;
     void releaseRoomInterest(quint64 leaseId,
                              std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomInterestSlot(const QString &slot,
+                             const QString &roomId,
+                             RoomKind kind,
+                             std::function<void(BackendResult<Unit>)> cb) override;
+    void clearAllRoomInterestSlots(std::function<void(BackendResult<Unit>)> cb) override;
+    void resolveAlkemioLinkJson(const QString &url,
+                                std::function<void(BackendResult<QString>)> cb) override;
+    void resolveDocumentTargetJson(const QString &documentId,
+                                   std::function<void(BackendResult<QString>)> cb) override;
+    void fetchDocumentPdfJson(const QString &documentId,
+                              std::function<void(BackendResult<QString>)> cb) override;
     void fetchRoomMessageContext(const QString &roomId,
                                  const QString &eventId,
                                  int limit,
@@ -343,7 +354,8 @@ private:
     std::unique_ptr<QThread> m_eventThread;
     std::unique_ptr<QThread> m_docEventThread;
     QThreadPool m_workerPool;
-    QThreadPool m_callMediaPool; // Single-threaded FIFO queue for all LiveKit media commands
+    QThreadPool m_callMediaPool;    // Single-threaded FIFO queue for all LiveKit media commands
+    QThreadPool m_roomInterestPool; // Single-threaded FIFO queue for RoomInterest slot transitions
 
     mutable QMutex m_cacheMutex;
     QHash<QString, QString> m_nextBatchByRoom;

@@ -32,7 +32,7 @@ public struct RichMessageView: View {
 
     public var body: some View {
         if blocks.isEmpty {
-            Text(fallbackPlain)
+            Text(Self.autolinkedAttributedString(from: fallbackPlain))
                 .font(.system(size: fontSize))
                 .desktopTextSelectionEnabled()
         } else {
@@ -409,6 +409,33 @@ public extension FfiTimelineItem {
                 return label
             }
         }.joined()
+    }
+}
+
+extension RichMessageView {
+    private static let urlDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue
+    )
+
+    /// Converts plain text into an `AttributedString` with clickable `http`/`https` autolinks
+    /// styled with `ClarityTokens.Colors.accent`, routing taps through SwiftUI's `openURL` environment.
+    public static func autolinkedAttributedString(from plain: String) -> AttributedString {
+        var result = AttributedString(plain)
+        guard !plain.isEmpty, let detector = urlDetector else { return result }
+        let nsRange = NSRange(plain.startIndex..<plain.endIndex, in: plain)
+        for match in detector.matches(in: plain, options: [], range: nsRange) {
+            guard let url = match.url,
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  let swiftRange = Range(match.range, in: plain),
+                  let attrStart = AttributedString.Index(swiftRange.lowerBound, within: result),
+                  let attrEnd = AttributedString.Index(swiftRange.upperBound, within: result)
+            else { continue }
+            result[attrStart..<attrEnd].link = url
+            result[attrStart..<attrEnd].foregroundColor = ClarityTokens.Colors.accent
+            result[attrStart..<attrEnd].underlineStyle = .single
+        }
+        return result
     }
 }
 

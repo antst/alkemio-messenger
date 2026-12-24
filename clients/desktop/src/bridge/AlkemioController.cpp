@@ -290,7 +290,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         refreshCallTimeline(/*fetchHistoryIfEmpty=*/false);
                     }
                     if (!m_spaceUpdatesRoomId.isEmpty() && roomId == m_spaceUpdatesRoomId &&
-                        m_spaceUpdatesLease.leaseId != 0) {
+                        m_spaceUpdatesSlotActive) {
                         m_spaceUpdatesTimeline.setItems(m_backend->cachedTimeline(roomId));
                     }
                     if (m_spaceDiscussionVisible && !m_spaceDiscussionRoomId.isEmpty() &&
@@ -809,6 +809,9 @@ QString AlkemioController::notificationTargetType(const QString &notificationId)
         if (isOfficeDocKind(item->documentKind)) {
             return item->documentKind;
         }
+        if (item->documentKind == QLatin1String("pdf")) {
+            return QStringLiteral("pdf");
+        }
     }
     const QString effectiveUrl = !item->documentUrl.trimmed().isEmpty()
                                      ? item->documentUrl.trimmed()
@@ -845,30 +848,8 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         }
     }
     const QString targetType = notificationTargetType(item->id);
-    const bool isInvitation = NotificationFeedModel::isActionableSpaceInvitationKind(item->kind);
-    bool isActionableSpaceInvitation = m_notifications.isItemActionableSpaceInvitation(*item);
-    QStringList effectiveRequestEvents = item->requestAvailableEvents;
-    if (isActionableSpaceInvitation && !m_activeSpaceDetail.isEmpty()) {
-        const QVariantMap mem = m_activeSpaceDetail.value(QStringLiteral("membership")).toMap();
-        if (mem.value(QStringLiteral("request_id")).toString() == item->targetRequestId) {
-            const QStringList hydratedEvents = mem.value(QStringLiteral("request_available_events")).toStringList();
-            bool hasActionVerb = false;
-            for (const auto &ev : hydratedEvents) {
-                const QString lower = ev.trimmed().toLower();
-                if (lower.contains(QLatin1String("accept")) ||
-                    lower.contains(QLatin1String("reject")) ||
-                    lower.contains(QLatin1String("cancel"))) {
-                    hasActionVerb = true;
-                    break;
-                }
-            }
-            if (!hasActionVerb) {
-                isActionableSpaceInvitation = false;
-            } else {
-                effectiveRequestEvents = hydratedEvents;
-            }
-        }
-    }
+    const bool isActionableSpaceInvitation = m_notifications.isItemActionableSpaceInvitation(*item);
+    const bool isInvitation = item->hasInvitationAction;
     const bool isMention = item->kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
                            item->category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     const bool isSpaceUpdate = !item->hasDocumentTarget && !hasChatTarget && !isInvitation &&
@@ -877,10 +858,11 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
                                 item->kind.contains(QLatin1String("post"), Qt::CaseInsensitive) ||
                                 item->kind.contains(QLatin1String("comment"), Qt::CaseInsensitive));
     const bool hasCopyableLink = isValidHttpUrl(effectiveUrl);
+    const QString bucket = m_notifications.classifyBucketForItem(*item);
 
     return {
         {QStringLiteral("notificationId"), item->id},
-        {QStringLiteral("category"), isInvitation ? QStringLiteral("Invitation") : item->category},
+        {QStringLiteral("category"), isActionableSpaceInvitation ? QStringLiteral("Invitation") : item->category},
         {QStringLiteral("kind"), item->kind},
         {QStringLiteral("title"), item->title},
         {QStringLiteral("body"), item->body},
@@ -897,14 +879,20 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         {QStringLiteral("documentKind"), item->documentKind},
         {QStringLiteral("documentTitle"), item->documentTitle},
         {QStringLiteral("documentUrl"), item->documentUrl},
+        {QStringLiteral("documentDiscussionRoomId"), item->documentDiscussionRoomId},
         {QStringLiteral("targetRoomId"), item->targetRoomId},
         {QStringLiteral("targetMessageId"), item->targetMessageId},
         {QStringLiteral("targetSpaceId"), item->targetSpaceId},
         {QStringLiteral("targetPostId"), item->targetPostId},
         {QStringLiteral("targetRequestId"), item->targetRequestId},
-        {QStringLiteral("requestAvailableEvents"), effectiveRequestEvents},
+        {QStringLiteral("hasInvitationAction"), isActionableSpaceInvitation},
+        {QStringLiteral("invitationRequestId"), item->invitationRequestId},
+        {QStringLiteral("invitationSpaceId"), item->invitationSpaceId},
+        {QStringLiteral("invitationAcceptEvent"), item->invitationAcceptEvent},
+        {QStringLiteral("invitationRejectEvent"), item->invitationRejectEvent},
         {QStringLiteral("isActionableSpaceInvitation"), isActionableSpaceInvitation},
-        {QStringLiteral("sectionBucket"), m_notifications.classifyBucketForItem(*item)},
+        {QStringLiteral("briefingSection"), bucket},
+        {QStringLiteral("sectionBucket"), bucket},
         {QStringLiteral("effectiveUrl"), effectiveUrl},
         {QStringLiteral("hasCopyableLink"), hasCopyableLink},
         {QStringLiteral("hasChatTarget"), hasChatTarget},
@@ -1894,7 +1882,6 @@ void AlkemioController::refreshNotificationsFeed(bool loadMore) {
             return;
         }
         self->m_notifications.setPage(*res.value, loadMore);
-        self->verifyOpenInvitationsAfterFeedLoad();
         if (!self->m_selectedNotificationId.isEmpty()) {
             if (!self->m_notifications.notificationById(self->m_selectedNotificationId).has_value()) {
                 self->m_activityDwellTimer.stop();
@@ -1982,22 +1969,18 @@ void AlkemioController::openNotificationItem(const QString &notificationId,
     }
     const QString effectiveUrl = !documentUrl.trimmed().isEmpty() ? documentUrl.trimmed() : browserUrl.trimmed();
     if (!forceBrowser && hasDocumentTarget && !documentId.trimmed().isEmpty()) {
-        if (documentKind == QLatin1String("memo") || documentKind == QLatin1String("whiteboard")) {
-            openDocument(documentId.trimmed(), documentKind, documentTitle, effectiveUrl);
-            return;
-        }
-        if (isOfficeDocKind(documentKind)) {
-            const auto notif = m_notifications.notificationById(notificationId);
-            const QString discRoom = notif ? notif->targetRoomId : QString();
-            openWopiDocument(documentId.trimmed(), documentKind, documentTitle, effectiveUrl, discRoom);
-            return;
-        }
+        const auto notif = m_notifications.notificationById(notificationId);
+        const QString discRoom = (notif && !notif->documentDiscussionRoomId.isEmpty())
+                                     ? notif->documentDiscussionRoomId
+                                     : (notif ? notif->targetRoomId : QString());
+        openDocument(documentId.trimmed(), documentKind, documentTitle, effectiveUrl, discRoom);
+        return;
     }
     if (!effectiveUrl.isEmpty()) {
         if (forceBrowser) {
             openExternalUrl(effectiveUrl);
         } else {
-            handlePushUrl(effectiveUrl);
+            openLink(effectiveUrl);
         }
     }
 }
@@ -2112,12 +2095,32 @@ void AlkemioController::copyNotificationLink(const QString &url) {
 void AlkemioController::openDocument(const QString &documentId,
                                      const QString &documentKind,
                                      const QString &title,
-                                     const QString &browserUrl) {
+                                     const QString &browserUrl,
+                                     const QString &discussionRoomId) {
     const QString docId = documentId.trimmed();
     if (docId.isEmpty()) {
         return;
     }
-    if (documentKind == QLatin1String("whiteboard")) {
+    const QString kind = documentKind.trimmed().toLower();
+
+    auto ensureAttachedDocDiscussion = [this](const QString &dId, const QString &slotPrefix,
+                                              const QString &rId, const QString &docTitle) {
+        const QString cleanRoom = rId.trimmed();
+        if (cleanRoom.isEmpty()) {
+            return;
+        }
+        m_documentDiscussionRoomIds.insert(dId, cleanRoom);
+        if (auto *existing = m_documentDiscussionControllers.value(dId, nullptr)) {
+            existing->updateRoom(cleanRoom, docTitle);
+            return;
+        }
+        auto *disc = new DocumentDiscussionController(
+            m_backend.get(), slotPrefix + dId, cleanRoom, docTitle, this);
+        m_documentDiscussionControllers.insert(dId, disc);
+    };
+
+    if (kind == QLatin1String("whiteboard")) {
+        ensureAttachedDocDiscussion(docId, QStringLiteral("board:"), discussionRoomId, title);
         if (m_whiteboardControllers.contains(docId)) {
             emit documentWindowRequested(docId);
             return;
@@ -2165,16 +2168,65 @@ void AlkemioController::openDocument(const QString &documentId,
         startOpenSession();
         return;
     }
-    if (isOfficeDocKind(documentKind)) {
-        openWopiDocument(docId, documentKind, title, browserUrl, QString());
+    if (isOfficeDocKind(kind)) {
+        openWopiDocument(docId, kind, title, browserUrl, discussionRoomId);
         return;
     }
-    if (documentKind != QLatin1String("memo")) {
+    if (kind == QLatin1String("pdf")) {
+        openPdfDocument(docId, title, browserUrl, discussionRoomId);
+        return;
+    }
+    if (kind.isEmpty() || kind == QLatin1String("other")) {
+        if (m_backend) {
+            const std::uint64_t sessionGen = m_sessionGen;
+            QPointer<AlkemioController> self(this);
+            m_backend->resolveDocumentTargetJson(
+                docId, [self, sessionGen, docId, title, browserUrl, discussionRoomId](BackendResult<QString> res) {
+                    if (!self || self->m_sessionGen != sessionGen) {
+                        return;
+                    }
+                    if (!res.isOk() || !res.value) {
+                        if (!browserUrl.trimmed().isEmpty()) {
+                            self->openExternalUrl(browserUrl);
+                        }
+                        return;
+                    }
+                    const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+                    if (!doc.isObject()) {
+                        if (!browserUrl.trimmed().isEmpty()) {
+                            self->openExternalUrl(browserUrl);
+                        }
+                        return;
+                    }
+                    const QJsonObject obj = doc.object();
+                    const QString resolvedKind = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+                    const QString resolvedTitle = obj.value(QStringLiteral("title")).toString().trimmed();
+                    const QString resolvedUrl = obj.value(QStringLiteral("url")).toString().trimmed();
+                    const QString resolvedDisc = obj.value(QStringLiteral("discussion_room_id")).toString().trimmed();
+                    const QString effTitle = !resolvedTitle.isEmpty() ? resolvedTitle : title;
+                    const QString effUrl = !resolvedUrl.isEmpty() ? resolvedUrl : browserUrl;
+                    const QString effDisc = !resolvedDisc.isEmpty() ? resolvedDisc : discussionRoomId;
+                    if (resolvedKind == QLatin1String("memo") || resolvedKind == QLatin1String("whiteboard") ||
+                        resolvedKind == QLatin1String("pdf") || isOfficeDocKind(resolvedKind)) {
+                        self->openDocument(docId, resolvedKind, effTitle, effUrl, effDisc);
+                    } else if (!effUrl.isEmpty()) {
+                        self->openExternalUrl(effUrl);
+                    }
+                });
+            return;
+        }
         if (!browserUrl.trimmed().isEmpty()) {
             openExternalUrl(browserUrl);
         }
         return;
     }
+    if (kind != QLatin1String("memo")) {
+        if (!browserUrl.trimmed().isEmpty()) {
+            openExternalUrl(browserUrl);
+        }
+        return;
+    }
+    ensureAttachedDocDiscussion(docId, QStringLiteral("memo:"), discussionRoomId, title);
     if (m_documentControllers.contains(docId)) {
         emit documentWindowRequested(docId);
         return;
@@ -2219,6 +2271,120 @@ void AlkemioController::openDocument(const QString &documentId,
         });
 }
 
+void AlkemioController::openLink(const QString &url) {
+    const QString trimmed = url.trimmed();
+    const QUrl parsed(trimmed);
+    if (!parsed.isValid() ||
+        (parsed.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0 &&
+         parsed.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) != 0)) {
+        return;
+    }
+    if (!m_backend) {
+        openExternalUrl(trimmed);
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->resolveAlkemioLinkJson(
+        trimmed, [self, sessionGen, trimmed](BackendResult<QString> res) {
+            if (!self || self->m_sessionGen != sessionGen) {
+                return;
+            }
+            if (!res.isOk() || !res.value) {
+                self->openExternalUrl(trimmed);
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+            if (!doc.isObject()) {
+                self->openExternalUrl(trimmed);
+                return;
+            }
+            const QJsonObject obj = doc.object();
+            const QString kind = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+            if (kind == QLatin1String("chat")) {
+                const QString roomId = obj.value(QStringLiteral("room_id")).toString().trimmed();
+                if (!roomId.isEmpty()) {
+                    self->setActiveNavSection(QStringLiteral("chats"));
+                    self->selectFolder(QStringLiteral("all"));
+                    self->selectRoom(roomId);
+                    emit self->windowActivateRequested();
+                }
+                return;
+            }
+            if (kind == QLatin1String("document")) {
+                const QJsonObject target = obj.value(QStringLiteral("target")).toObject();
+                const QString docId = target.value(QStringLiteral("id")).toString().trimmed();
+                const QString docKind = target.value(QStringLiteral("kind")).toString().trimmed().toLower();
+                const QString docTitle = target.value(QStringLiteral("title")).toString().trimmed();
+                const QString docUrl = target.value(QStringLiteral("url")).toString().trimmed();
+                const QString discRoom = target.value(QStringLiteral("discussion_room_id")).toString().trimmed();
+                if (!docId.isEmpty()) {
+                    self->openDocument(docId, docKind, docTitle, docUrl.isEmpty() ? trimmed : docUrl, discRoom);
+                } else {
+                    self->openExternalUrl(docUrl.isEmpty() ? trimmed : docUrl);
+                }
+                return;
+            }
+            if (kind == QLatin1String("post")) {
+                const QString spaceId = obj.value(QStringLiteral("space_id")).toString().trimmed();
+                const QString postId = obj.value(QStringLiteral("post_id")).toString().trimmed();
+                // Arm Return strip back to current section when jumping into a Space post
+                if (self->m_activeNavSection == QLatin1String("notifications")) {
+                    self->m_returnTarget = {
+                        {QStringLiteral("title"), QStringLiteral("Activity")},
+                        {QStringLiteral("navSection"), QStringLiteral("notifications")},
+                        {QStringLiteral("notificationId"), self->m_selectedNotificationId},
+                    };
+                    emit self->returnTargetChanged();
+                } else if (self->m_activeNavSection == QLatin1String("chats") && !self->m_selectedRoomId.isEmpty()) {
+                    self->m_returnTarget = {
+                        {QStringLiteral("title"), self->selectedRoomTitle()},
+                        {QStringLiteral("navSection"), QStringLiteral("chats")},
+                        {QStringLiteral("roomId"), self->m_selectedRoomId},
+                    };
+                    emit self->returnTargetChanged();
+                }
+                if (!spaceId.isEmpty()) {
+                    self->activateSpaceLens(spaceId);
+                } else if (self->m_activeNavSection != QLatin1String("spaces")) {
+                    self->setActiveNavSection(QStringLiteral("spaces"));
+                }
+                if (!postId.isEmpty()) {
+                    self->selectSpacePost(postId);
+                }
+                emit self->windowActivateRequested();
+                return;
+            }
+            if (kind == QLatin1String("space")) {
+                const QString spaceId = obj.value(QStringLiteral("space_id")).toString().trimmed();
+                if (!spaceId.isEmpty()) {
+                    self->activateSpaceLens(spaceId);
+                    emit self->windowActivateRequested();
+                    return;
+                }
+            }
+            const QString extUrl = obj.value(QStringLiteral("url")).toString().trimmed();
+            self->openExternalUrl(extUrl.isEmpty() ? trimmed : extUrl);
+        });
+}
+
+QVariantMap AlkemioController::evaluatePollSelection(int minChoices,
+                                                     int maxChoices,
+                                                     bool allowsMultiple,
+                                                     int selectedCount) const {
+    const auto eval = RustCoreHelpers::evaluatePollSelection(
+        static_cast<std::uint32_t>(qMax(0, minChoices)),
+        static_cast<std::uint32_t>(qMax(0, maxChoices)),
+        allowsMultiple,
+        static_cast<std::uint32_t>(qMax(0, selectedCount)));
+    return {
+        {QStringLiteral("canSubmit"), eval.canSubmit},
+        {QStringLiteral("effectiveMin"), static_cast<int>(eval.effectiveMin)},
+        {QStringLiteral("effectiveMax"), static_cast<int>(eval.effectiveMax)},
+        {QStringLiteral("hintKind"), eval.hintKind},
+    };
+}
+
 QObject *AlkemioController::documentController(const QString &documentId) const {
     if (auto *memo = m_documentControllers.value(documentId, nullptr)) {
         return memo;
@@ -2226,10 +2392,16 @@ QObject *AlkemioController::documentController(const QString &documentId) const 
     if (auto *board = m_whiteboardControllers.value(documentId, nullptr)) {
         return board;
     }
-    return m_wopiControllers.value(documentId, nullptr);
+    if (auto *wopi = m_wopiControllers.value(documentId, nullptr)) {
+        return wopi;
+    }
+    return m_pdfControllers.value(documentId, nullptr);
 }
 
 QString AlkemioController::documentKind(const QString &documentId) const {
+    if (m_pdfControllers.contains(documentId)) {
+        return QStringLiteral("pdf");
+    }
     if (m_wopiControllers.contains(documentId)) {
         return QStringLiteral("wopi");
     }
@@ -2243,10 +2415,19 @@ QString AlkemioController::documentKind(const QString &documentId) const {
 }
 
 QString AlkemioController::documentDiscussionRoomId(const QString &documentId) const {
+    if (auto *pdf = m_pdfControllers.value(documentId, nullptr)) {
+        return pdf->discussion() ? pdf->discussion()->roomId() : QString();
+    }
+    if (auto *wopi = m_wopiControllers.value(documentId, nullptr)) {
+        return wopi->discussionRoomId();
+    }
     return m_documentDiscussionRoomIds.value(documentId);
 }
 
 QObject *AlkemioController::documentDiscussionController(const QString &documentId) const {
+    if (auto *pdf = m_pdfControllers.value(documentId, nullptr)) {
+        return pdf->discussion();
+    }
     return m_documentDiscussionControllers.value(documentId, nullptr);
 }
 
@@ -2254,6 +2435,7 @@ QStringList AlkemioController::openDocumentIds() const {
     QStringList ids = m_documentControllers.keys();
     ids.append(m_whiteboardControllers.keys());
     ids.append(m_wopiControllers.keys());
+    ids.append(m_pdfControllers.keys());
     return ids;
 }
 
@@ -2296,6 +2478,13 @@ void AlkemioController::closeDocumentWindow(const QString &documentId) {
         emit documentWindowClosed(documentId);
         emit openDocumentIdsChanged();
         wopi->deleteLater();
+        return;
+    }
+    if (auto *pdf = m_pdfControllers.take(documentId)) {
+        pdf->closeSession();
+        emit documentWindowClosed(documentId);
+        emit openDocumentIdsChanged();
+        pdf->deleteLater();
     }
 }
 
@@ -2382,7 +2571,7 @@ void AlkemioController::handlePushUrl(const QString &rawUrl) {
         }
         break;
     case PushRouteKind::OpenExternalUrl:
-        openExternalUrl(target.url.isEmpty() ? rawUrl : target.url);
+        openLink(target.url.isEmpty() ? rawUrl : target.url);
         break;
     case PushRouteKind::None:
         break;
@@ -5098,7 +5287,6 @@ void AlkemioController::refreshSpaces() {
             if (doc.isArray()) {
                 self->m_mySpaces = doc.array().toVariantList();
                 self->rebuildPinnedSpaces();
-                self->settleInvitationsForKnownMemberSpaces();
             }
         }
         emit self->spacesChanged();
@@ -5137,7 +5325,7 @@ void AlkemioController::activateSpaceLens(const QString &spaceId) {
     if (switchingSpace) {
         // Release any active Discussion / Updates leases from the previous Space cleanly!
         closeSpaceDiscussion();
-        releaseSlotInterest(m_spaceUpdatesLease);
+        setNamedRoomInterestSlot(QStringLiteral("main-updates"), QString(), RoomKind::Updates);
         m_spaceUpdatesRoomId.clear();
         m_spaceUpdatesTimeline.setItems({});
         emit spaceUpdatesChanged();
@@ -5191,7 +5379,7 @@ void AlkemioController::activateSpaceLens(const QString &spaceId) {
 
 void AlkemioController::clearSpaceLens() {
     closeSpaceDiscussion();
-    releaseSlotInterest(m_spaceUpdatesLease);
+    setNamedRoomInterestSlot(QStringLiteral("main-updates"), QString(), RoomKind::Updates);
     m_spaceUpdatesRoomId.clear();
     m_spaceUpdatesTimeline.setItems({});
     emit spaceUpdatesChanged();
@@ -5545,151 +5733,6 @@ void AlkemioController::rebindDiscussionForActiveResponse() {
     }
 }
 
-bool AlkemioController::isSpaceKnownActiveMember(const QString &spaceId) const {
-    if (spaceId.isEmpty()) {
-        return false;
-    }
-    for (const auto &sv : std::as_const(m_mySpaces)) {
-        const QVariantMap sm = sv.toMap();
-        if (sm.value(QStringLiteral("id")).toString() != spaceId) {
-            continue;
-        }
-        const QString memStatus = sm.value(QStringLiteral("membership_status")).toString().trimmed().toLower();
-        const QString spaceStatus = sm.value(QStringLiteral("status")).toString().trimmed().toLower();
-        const bool activeMember = memStatus.isEmpty() || memStatus == QLatin1String("member");
-        const bool activeSpace = spaceStatus != QLatin1String("archived") &&
-                                 spaceStatus != QLatin1String("inactive");
-        return activeMember && activeSpace;
-    }
-    return false;
-}
-
-void AlkemioController::settleInvitationsForKnownMemberSpaces() {
-    QStringList toSettle;
-    for (const auto &it : m_notifications.allItems()) {
-        if (it.kind.trimmed().toLower() != QLatin1String("invitation_received")) {
-            continue;
-        }
-        if (it.targetSpaceId.isEmpty() || it.targetRequestId.isEmpty() ||
-            m_notifications.isRequestSettled(it.targetRequestId)) {
-            continue;
-        }
-        if (isSpaceKnownActiveMember(it.targetSpaceId)) {
-            toSettle.append(it.targetRequestId);
-        }
-    }
-    if (toSettle.isEmpty()) {
-        return;
-    }
-    m_notifications.markRequestsSettled(toSettle);
-    if (!m_selectedNotificationId.isEmpty()) {
-        emit selectedNotificationChanged();
-    }
-}
-
-void AlkemioController::verifyOpenInvitationsAfterFeedLoad() {
-    if (!m_backend) {
-        return;
-    }
-    QHash<QString, QStringList> pendingBySpace;
-    for (const auto &it : m_notifications.allItems()) {
-        // Strictly check `invitation_received`; leave `vc_invited` untouched.
-        if (it.kind.trimmed().toLower() != QLatin1String("invitation_received")) {
-            continue;
-        }
-        if (it.targetSpaceId.isEmpty() || it.targetRequestId.isEmpty() ||
-            m_notifications.isRequestSettled(it.targetRequestId)) {
-            continue;
-        }
-        pendingBySpace[it.targetSpaceId].append(it.targetRequestId);
-    }
-    if (pendingBySpace.isEmpty()) {
-        return;
-    }
-
-    QStringList immediateSettled;
-    QStringList spacesToFetch;
-    for (auto it = pendingBySpace.cbegin(); it != pendingBySpace.cend(); ++it) {
-        if (isSpaceKnownActiveMember(it.key())) {
-            immediateSettled.append(it.value());
-        } else {
-            spacesToFetch.append(it.key());
-        }
-    }
-    if (!immediateSettled.isEmpty()) {
-        m_notifications.markRequestsSettled(immediateSettled);
-        if (!m_selectedNotificationId.isEmpty()) {
-            emit selectedNotificationChanged();
-        }
-    }
-
-    const std::uint64_t sessionGen = m_sessionGen;
-    const std::uint64_t feedGen = m_feedRequestGen;
-    QPointer<AlkemioController> self(this);
-    for (const QString &spaceId : std::as_const(spacesToFetch)) {
-        m_backend->getSpaceDetailJson(
-            spaceId, [self, sessionGen, feedGen, spaceId](BackendResult<QString> res) {
-                if (!self || self->m_sessionGen != sessionGen || self->m_feedRequestGen != feedGen ||
-                    !res.isOk()) {
-                    return;
-                }
-                const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
-                if (!doc.isObject()) {
-                    return;
-                }
-                const QJsonObject rootObj = doc.object();
-                const QJsonValue memVal = rootObj.value(QStringLiteral("membership"));
-                if (!memVal.isObject()) {
-                    // Missing or null `membership` (e.g. private Space READ_META) -> unknown; keep actionable!
-                    return;
-                }
-                const QVariantMap mem = memVal.toObject().toVariantMap();
-                const QVariantMap can = rootObj.value(QStringLiteral("can")).toObject().toVariantMap();
-                const bool canRead = can.value(QStringLiteral("read")).toBool();
-                const QString memStatus = mem.value(QStringLiteral("status")).toString().trimmed().toLower();
-                const QString liveReqId = mem.value(QStringLiteral("request_id")).toString().trimmed();
-                const QStringList liveEvents = mem.value(QStringLiteral("request_available_events")).toStringList();
-                // Private top-level Space where READ_META stripped membership -> unknown; do NOT settle!
-                if (!canRead &&
-                    (memStatus.isEmpty() || memStatus == QLatin1String("none")) &&
-                    liveReqId.isEmpty() &&
-                    liveEvents.isEmpty()) {
-                    return;
-                }
-                bool liveHasAcceptOrReject = false;
-                for (const auto &ev : liveEvents) {
-                    const QString lower = ev.trimmed().toLower();
-                    if (lower.contains(QLatin1String("accept")) || lower.contains(QLatin1String("reject"))) {
-                        liveHasAcceptOrReject = true;
-                        break;
-                    }
-                }
-                const bool isMember = (memStatus == QLatin1String("member"));
-                QStringList settled;
-                for (const auto &item : self->m_notifications.allItems()) {
-                    if (item.kind.trimmed().toLower() != QLatin1String("invitation_received") ||
-                        item.targetSpaceId != spaceId || item.targetRequestId.isEmpty()) {
-                        continue;
-                    }
-                    const bool positiveSettled =
-                        isMember ||
-                        (!liveReqId.isEmpty() && liveReqId != item.targetRequestId) ||
-                        (liveReqId == item.targetRequestId && !liveEvents.isEmpty() && !liveHasAcceptOrReject) ||
-                        (canRead && (item.targetRequestId != liveReqId || !liveHasAcceptOrReject));
-                    if (positiveSettled) {
-                        settled.append(item.targetRequestId);
-                    }
-                }
-                if (!settled.isEmpty()) {
-                    self->m_notifications.markRequestsSettled(settled);
-                    if (!self->m_selectedNotificationId.isEmpty()) {
-                        emit self->selectedNotificationChanged();
-                    }
-                }
-            });
-    }
-}
-
 int AlkemioController::activeResponseIndex() const {
     if (m_activeResponseId.isEmpty()) {
         return -1;
@@ -5740,6 +5783,7 @@ void AlkemioController::submitPollVote(const QString &postId, const QStringList 
                     break;
                 }
             }
+            self->m_notifications.markPollVotedLocally(pid);
         }
         emit self->pollVoteFinished(pid, true);
     });
@@ -5824,7 +5868,11 @@ void AlkemioController::openContinueWorkingItem(const QVariantMap &item) {
         return;
     }
     if (kind == QLatin1String("office_doc") || isOfficeDocKind(kind)) {
-        openWopiDocument(oid, QStringLiteral("office_sheet"), title, QString(), QString());
+        openDocument(oid, isOfficeDocKind(kind) ? kind : QStringLiteral("office_sheet"), title);
+        return;
+    }
+    if (kind == QLatin1String("pdf")) {
+        openDocument(oid, QStringLiteral("pdf"), title);
         return;
     }
     if (!spaceId.isEmpty()) {
@@ -5844,65 +5892,23 @@ void AlkemioController::openSpaceDocument(const QString &documentId,
     const QString type = docType.trimmed().toLower();
     if (docId.isEmpty()) {
         if (!webUrl.trimmed().isEmpty()) {
-            openExternalUrl(webUrl);
+            openLink(webUrl);
         }
         return;
     }
     const QString spaceTitle = m_activeSpaceDetail.value(QStringLiteral("summary")).toMap()
                                    .value(QStringLiteral("display_name")).toString();
-    auto ensureAttachedDocDiscussion = [this](const QString &dId, const QString &rId, const QString &docTitle) {
-        const QString cleanRoom = rId.trimmed();
-        if (cleanRoom.isEmpty()) {
-            return;
-        }
-        m_documentDiscussionRoomIds.insert(dId, cleanRoom);
-        if (auto *existing = m_documentDiscussionControllers.value(dId, nullptr)) {
-            existing->updateRoom(cleanRoom, docTitle);
-            return;
-        }
-        auto *disc = new DocumentDiscussionController(m_backend.get(), cleanRoom, docTitle, this);
-        m_documentDiscussionControllers.insert(dId, disc);
-    };
-    auto cleanupOrphanDocDiscussion = [this](const QString &dId, bool hadExistingDisc) {
-        if (hadExistingDisc) {
-            return;
-        }
-        m_documentDiscussionRoomIds.remove(dId);
-        if (auto *disc = m_documentDiscussionControllers.take(dId)) {
-            disc->close();
-            disc->deleteLater();
-        }
-    };
     if (type == QLatin1String("whiteboard")) {
         recordRecentWork(docId, QStringLiteral("whiteboard"), title, m_activeSpaceLensId, spaceTitle);
-        // Register DocumentDiscussionController BEFORE openDocument() so synchronous
-        // `documentWindowRequested` handlers see `documentDiscussionController(docId) != nullptr`!
-        const bool hadExistingDisc = m_documentDiscussionControllers.contains(docId);
-        ensureAttachedDocDiscussion(docId, discussionRoomId, title);
-        openDocument(docId, QStringLiteral("whiteboard"), title, webUrl);
-        if (!m_whiteboardControllers.contains(docId)) {
-            cleanupOrphanDocDiscussion(docId, hadExistingDisc);
-        }
-        return;
-    }
-    if (type == QLatin1String("memo")) {
+    } else if (type == QLatin1String("memo")) {
         recordRecentWork(docId, QStringLiteral("memo"), title, m_activeSpaceLensId, spaceTitle);
-        const bool hadExistingDisc = m_documentDiscussionControllers.contains(docId);
-        ensureAttachedDocDiscussion(docId, discussionRoomId, title);
-        openDocument(docId, QStringLiteral("memo"), title, webUrl);
-        if (!m_documentControllers.contains(docId)) {
-            cleanupOrphanDocDiscussion(docId, hadExistingDisc);
-        }
-        return;
-    }
-    if (isOfficeDocKind(type)) {
+    } else if (isOfficeDocKind(type)) {
         recordRecentWork(docId, QStringLiteral("office_doc"), title, m_activeSpaceLensId, spaceTitle);
-        openWopiDocument(docId, type, title, webUrl, discussionRoomId);
-        return;
+    } else if (type == QLatin1String("pdf")) {
+        recordRecentWork(docId, QStringLiteral("pdf"), title, m_activeSpaceLensId, spaceTitle);
     }
-    if (!webUrl.trimmed().isEmpty()) {
-        openExternalUrl(webUrl);
-    }
+    // Single DRY entrypoint for Memo, Whiteboard, Collabora Office, and Native PDF!
+    openDocument(docId, type, title, webUrl, discussionRoomId);
 }
 
 void AlkemioController::openWopiDocument(const QString &documentId,
@@ -5939,6 +5945,38 @@ void AlkemioController::openWopiDocument(const QString &documentId,
     wopi->reloadSession();
 }
 
+void AlkemioController::openPdfDocument(const QString &documentId,
+                                        const QString &title,
+                                        const QString &webUrl,
+                                        const QString &discussionRoomId) {
+    const QString docId = documentId.trimmed();
+    if (docId.isEmpty()) {
+        return;
+    }
+    if (auto *existing = m_pdfControllers.value(docId, nullptr)) {
+        existing->updateContext(title, webUrl, discussionRoomId);
+        emit documentWindowRequested(docId);
+        return;
+    }
+    QPointer<AlkemioController> self(this);
+    auto *pdf = new PdfDocumentController(
+        m_backend.get(),
+        docId,
+        title,
+        webUrl,
+        discussionRoomId,
+        [self](const QString &url) {
+            if (self) {
+                self->openExternalUrl(url);
+            }
+        },
+        this);
+    m_pdfControllers.insert(docId, pdf);
+    emit openDocumentIdsChanged();
+    emit documentWindowRequested(docId);
+    pdf->reloadPdf();
+}
+
 void AlkemioController::openSpaceDiscussion(const QString &roomId,
                                             const QString &title,
                                             const QString &roomKind) {
@@ -5959,13 +5997,13 @@ void AlkemioController::openSpaceDiscussion(const QString &roomId,
     if (m_backend) {
         m_spaceDiscussionTimeline.setItems(m_backend->cachedTimeline(rid));
     }
-    acquireSlotInterest(m_spaceDiscussionLease, rid, kind);
+    setNamedRoomInterestSlot(QStringLiteral("main"), rid, kind);
     emit spaceDiscussionChanged();
 }
 
 void AlkemioController::closeSpaceDiscussion() {
     ++m_spaceContextGen;
-    releaseSlotInterest(m_spaceDiscussionLease);
+    setNamedRoomInterestSlot(QStringLiteral("main"), QString(), RoomKind::Comments);
     const bool hadState = m_spaceDiscussionVisible || !m_spaceDiscussionRoomId.isEmpty() ||
                           !m_spaceDiscussionHighlightedMessageId.isEmpty();
     m_spaceDiscussionVisible = false;
@@ -6106,7 +6144,7 @@ void AlkemioController::openCommentDeepLink(const QString &roomId,
     m_spaceDiscussionVisible = true;
     m_spaceDiscussionHighlightedMessageId = eid;
     m_spaceDiscussionShowingContextSlice = !eid.isEmpty();
-    acquireSlotInterest(m_spaceDiscussionLease, rid, RoomKind::Comments);
+    setNamedRoomInterestSlot(QStringLiteral("main"), rid, RoomKind::Comments);
     emit spaceDiscussionChanged();
 
     if (eid.isEmpty()) {
@@ -6204,6 +6242,7 @@ void AlkemioController::activityQueueDone() {
     } else if (queueBefore.size() > 1 && idx > 0) {
         nextId = queueBefore.first();
     }
+    m_notifications.markQueueItemCompletedLocally(currentId);
     markNotificationRead(currentId);
     if (!nextId.isEmpty() && nextId != currentId) {
         selectNotification(nextId);
@@ -6264,6 +6303,15 @@ void AlkemioController::seedActivityStillOpenForDemo() {
         return;
     }
     m_backend->seedActivityStillOpenItemForDemo();
+    refreshNotificationsFeed(false);
+    refreshActivityOpenPolls();
+}
+
+void AlkemioController::seedActivityOfficeAndPdfForDemo() {
+    if (!m_backend || !m_backend->isSimulatedCallsBackend()) {
+        return;
+    }
+    m_backend->seedActivityOfficeAndPdfForDemo();
     refreshNotificationsFeed(false);
     refreshActivityOpenPolls();
 }
@@ -6608,63 +6656,52 @@ void AlkemioController::recordRecentWork(const QString &objectId,
     });
 }
 
-void AlkemioController::acquireSlotInterest(RoomInterestSlot &slot, const QString &roomId, RoomKind kind) {
-    if (!m_backend || roomId.isEmpty()) {
+void AlkemioController::setNamedRoomInterestSlot(const QString &slot,
+                                                 const QString &roomId,
+                                                 RoomKind kind) {
+    if (!m_backend) {
         return;
     }
-    if (slot.leaseId != 0 && slot.roomId == roomId && slot.kind == kind) {
-        return;
+    const bool isUpdatesSlot = (slot == QLatin1String("main-updates"));
+    if (isUpdatesSlot) {
+        m_spaceUpdatesSlotActive = !roomId.isEmpty();
+    } else if (slot == QLatin1String("main")) {
+        m_spaceDiscussionSlotActive = !roomId.isEmpty();
     }
-    releaseSlotInterest(slot);
-    const quint64 gen = ++slot.gen;
-    slot.roomId = roomId;
-    slot.kind = kind;
     const std::uint64_t sessionGen = m_sessionGen;
-    const bool isUpdatesSlot = (&slot == &m_spaceUpdatesLease);
     QPointer<AlkemioController> self(this);
-    QPointer<AlkemioBackend> backendPtr(m_backend.get());
-    m_backend->acquireRoomInterest(
-        roomId, kind,
-        [self, backendPtr, isUpdatesSlot, gen, sessionGen, roomId](BackendResult<quint64> res) {
-            if (!res.isOk() || !res.value || *res.value == 0) {
-                return;
-            }
-            const quint64 leaseId = *res.value;
+    m_backend->setRoomInterestSlot(
+        slot, roomId, kind,
+        [self, isUpdatesSlot, slot, sessionGen, roomId](BackendResult<Unit> res) {
             if (!self || self->m_sessionGen != sessionGen) {
-                if (backendPtr) {
-                    backendPtr->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
+                return;
+            }
+            if (!res.isOk()) {
+                if (!roomId.isEmpty()) {
+                    if (isUpdatesSlot && self->m_spaceUpdatesRoomId == roomId) {
+                        self->m_spaceUpdatesSlotActive = false;
+                        emit self->spaceUpdatesChanged();
+                    } else if (slot == QLatin1String("main") &&
+                               self->m_spaceDiscussionRoomId == roomId) {
+                        self->m_spaceDiscussionSlotActive = false;
+                    }
                 }
                 return;
             }
-            RoomInterestSlot &targetSlot = isUpdatesSlot ? self->m_spaceUpdatesLease : self->m_spaceDiscussionLease;
-            if (targetSlot.gen != gen || targetSlot.roomId != roomId) {
-                if (backendPtr) {
-                    backendPtr->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
-                }
+            if (roomId.isEmpty()) {
                 return;
             }
-            targetSlot.leaseId = leaseId;
             if (isUpdatesSlot) {
-                if (self->m_backend) {
+                if (self->m_backend && self->m_spaceUpdatesSlotActive &&
+                    self->m_spaceUpdatesRoomId == roomId) {
                     self->m_spaceUpdatesTimeline.setItems(self->m_backend->cachedTimeline(roomId));
                 }
                 emit self->spaceUpdatesChanged();
-            } else if (!self->m_spaceDiscussionShowingContextSlice && self->m_backend) {
+            } else if (!self->m_spaceDiscussionShowingContextSlice && self->m_backend &&
+                       self->m_spaceDiscussionVisible && self->m_spaceDiscussionRoomId == roomId) {
                 self->m_spaceDiscussionTimeline.setItems(self->m_backend->cachedTimeline(roomId));
             }
         });
-}
-
-void AlkemioController::releaseSlotInterest(RoomInterestSlot &slot) {
-    ++slot.gen;
-    slot.roomId.clear();
-    if (slot.leaseId != 0 && m_backend) {
-        const quint64 leaseId = slot.leaseId;
-        slot.leaseId = 0;
-        m_backend->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
-    } else {
-        slot.leaseId = 0;
-    }
 }
 
 void AlkemioController::syncSpaceUpdatesInterest() {
@@ -6676,10 +6713,10 @@ void AlkemioController::syncSpaceUpdatesInterest() {
         if (m_backend) {
             m_spaceUpdatesTimeline.setItems(m_backend->cachedTimeline(m_spaceUpdatesRoomId));
         }
-        acquireSlotInterest(m_spaceUpdatesLease, m_spaceUpdatesRoomId, RoomKind::Updates);
+        setNamedRoomInterestSlot(QStringLiteral("main-updates"), m_spaceUpdatesRoomId, RoomKind::Updates);
     } else {
-        const bool wasConnected = (m_spaceUpdatesLease.leaseId != 0);
-        releaseSlotInterest(m_spaceUpdatesLease);
+        const bool wasConnected = m_spaceUpdatesSlotActive;
+        setNamedRoomInterestSlot(QStringLiteral("main-updates"), QString(), RoomKind::Updates);
         if (wasConnected) {
             emit spaceUpdatesChanged();
         }
@@ -6687,8 +6724,11 @@ void AlkemioController::syncSpaceUpdatesInterest() {
 }
 
 void AlkemioController::releaseAllRoomInterests() {
-    releaseSlotInterest(m_spaceUpdatesLease);
-    releaseSlotInterest(m_spaceDiscussionLease);
+    m_spaceUpdatesSlotActive = false;
+    m_spaceDiscussionSlotActive = false;
+    if (m_backend) {
+        m_backend->clearAllRoomInterestSlots([](BackendResult<Unit>) {});
+    }
 }
 
 void AlkemioController::resetSpacesState() {

@@ -1659,7 +1659,6 @@ Item {
                     isMention: false,
                     isSpaceUpdate: true
                 }
-                const hintBox = findChild(detail, "activityDetailContextHint")
                 const actorNameTxt = findChild(detail, "activityDetailActorName")
                 const openSpaceBtn = findChild(detail, "activityDetailOpenSpaceBtn")
                 const acceptBtn = findChild(detail, "activityDetailAcceptInviteBtn")
@@ -1668,11 +1667,12 @@ Item {
                 compare(kindBadge.text, ClarityStrings.feedKindSpace)
                 compare(primaryBtn.text, ClarityStrings.feedOpenInBrowserAction)
                 compare(browserBtn.visible, false)
-                compare(hintBox.visible, true)
+                // Stale web-only Space hint is removed in WP-M7-1c!
+                verify(findChild(detail, "activityDetailContextHint") === null)
                 compare(openSpaceBtn.visible, false)
                 compare(toggleBtn.text, ClarityStrings.feedMarkUnread)
 
-                // 4b. ui-qa-qt-r2 #6: Space update WITH targetSpaceId shows "Open in Space" CTA and hides stale web-only hint!
+                // 4b. Space update WITH targetSpaceId shows "Open in Space" CTA (using ClarityStrings.spacesOpenInSpace)
                 mockActivity.selectedNotification = {
                     notificationId: "notif-4",
                     category: "Space",
@@ -1691,18 +1691,17 @@ Item {
                     targetSpaceId: "space-coastal",
                     targetPostId: "post-coastal-callout",
                     hasDocumentTarget: false,
+                    hasInvitationAction: false,
                     isInvitation: false,
-                    isActionableSpaceInvitation: false,
                     isMention: false,
                     isSpaceUpdate: true
                 }
                 compare(openSpaceBtn.visible, true)
-                compare(hintBox.visible, false)
+                compare(openSpaceBtn.text, ClarityStrings.spacesOpenInSpace)
                 compare(primaryBtn.visible, true)
                 compare(primaryBtn.variant, "secondary")
 
-                // 4c. Opus R3 #1: Exact invitee allowlist (read & unread invitation_received actionable;
-                //     organization_invited_to_space & admin response notices NOT actionable!)
+                // 4c. WP-M7-1c DRY: Invitation Accept/Decline driven strictly by authoritative `hasInvitationAction`!
                 mockActivity.selectedNotificationId = "notif-inv-read"
                 mockActivity.selectedNotification = {
                     notificationId: "notif-inv-read",
@@ -1721,9 +1720,12 @@ Item {
                     targetType: "browser",
                     targetSpaceId: "space-coastal-harbor",
                     targetRequestId: "req-harbor-still-open",
-                    requestAvailableEvents: ["ACCEPT", "REJECT"],
+                    hasInvitationAction: true,
+                    invitationRequestId: "req-harbor-still-open",
+                    invitationSpaceId: "space-coastal-harbor",
+                    invitationAcceptEvent: "ACCEPT",
+                    invitationRejectEvent: "REJECT",
                     isInvitation: true,
-                    isActionableSpaceInvitation: true,
                     isMention: false,
                     isSpaceUpdate: false
                 }
@@ -1747,12 +1749,39 @@ Item {
                     targetType: "browser",
                     targetSpaceId: "space-coastal",
                     targetRequestId: "req-already-accepted",
+                    hasInvitationAction: false,
                     isInvitation: false,
-                    isActionableSpaceInvitation: false,
                     isMention: false,
                     isSpaceUpdate: true
                 }
                 compare(acceptBtn.visible, false)
+
+                // 4d. WP-M7-1c: Native PDF Activity card shows "PDF" badge + "Open PDF" primary CTA + "Open in Browser" secondary!
+                mockActivity.selectedNotificationId = "notif-pdf-brief"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-pdf-brief",
+                    category: "Document",
+                    kind: "post_published",
+                    title: "Coastal Adaptation Grant Brief.pdf",
+                    body: "Uploaded final matching brief.",
+                    actorName: "Sofia Morales",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "SM",
+                    actorAvatarColorIndex: 4,
+                    isRead: false,
+                    timestampText: "20m ago",
+                    fullTimestampText: "Today · 14:10",
+                    effectiveUrl: "https://alkem.io/coastal/documents/doc-pdf-brief",
+                    targetType: "pdf",
+                    hasDocumentTarget: true,
+                    hasInvitationAction: false,
+                    isInvitation: false,
+                    isMention: false,
+                    isSpaceUpdate: false
+                }
+                compare(kindBadge.text, ClarityStrings.pdfKindLabel)
+                compare(primaryBtn.text, ClarityStrings.pdfOpenDocument)
+                compare(browserBtn.visible, true)
 
                 // 5. Chat notification target shows Open Chat primary CTA
                 mockActivity.selectedNotificationId = "notif-chat"
@@ -2196,6 +2225,16 @@ Item {
                     function openSpaceDiscussion(rid, title, kind) { spaceDiscussionVisible = true }
                     function closeSpaceDiscussion() { spaceDiscussionVisible = false }
                     function openSpaceDocument(did, dt, title, url, rid) { lastOpenedDocId = did }
+                    function evaluatePollSelection(minC, maxC, allowsMulti, selCount) {
+                        const effMin = Math.max(1, minC)
+                        const effMax = allowsMulti ? maxC : 1
+                        return {
+                            canSubmit: selCount >= effMin && (effMax === 0 || selCount <= effMax),
+                            effectiveMin: effMin,
+                            effectiveMax: effMax,
+                            hintKind: (!allowsMulti || effMax === 1) ? "exact_one" : (effMax === effMin ? "exact_count" : "range")
+                        }
+                    }
                 }
             `, testRoot)
             verify(mockSpaceCtrl !== null)
@@ -2409,6 +2448,21 @@ Item {
                     function markAllNotificationsRead() {}
                     function refreshNotificationsFeed(a) {}
                     function submitPollVote(pid, ids) {}
+                    function evaluatePollSelection(minC, maxC, allowsMulti, selCount) {
+                        const effMin = Math.max(1, minC)
+                        const effMax = allowsMulti ? maxC : 1
+                        let hintKind = "exact_one"
+                        if (!allowsMulti || effMax === 1) hintKind = "exact_one"
+                        else if (effMax === 0) hintKind = "at_least"
+                        else if (effMax === effMin) hintKind = "exact_count"
+                        else hintKind = "range"
+                        return {
+                            canSubmit: selCount >= effMin && (effMax === 0 || selCount <= effMax),
+                            effectiveMin: effMin,
+                            effectiveMax: effMax,
+                            hintKind: hintKind
+                        }
+                    }
                 }
             `, testRoot)
             const feedComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
@@ -2477,6 +2531,144 @@ Item {
                 compare(checkedEmojiPlainText, true)
             } finally {
                 pill.destroy()
+            }
+
+            // 6. WP-M7-1c: ClarityLinkText XSS security + clickable standalone autolinks in Comments
+            const linkTextObj = Qt.createQmlObject(`
+                import QtQuick 6.8
+                import Alkemio.Clarity
+                ClarityLinkText { width: 320 }
+            `, testRoot)
+            verify(linkTextObj !== null)
+            try {
+                let activatedUrl = ""
+                linkTextObj.linkClicked.connect((u) => { activatedUrl = u })
+
+                // Untrusted HTML with attribute-embedded URL stays strictly Text.PlainText!
+                linkTextObj.plainText = "<img src='https://evil.example/p.png'> Check D14"
+                compare(linkTextObj.hasLinks, false)
+                compare(linkTextObj.textFormat, Text.PlainText)
+                compare(linkTextObj.text, "<img src='https://evil.example/p.png'> Check D14")
+
+                // Standalone URL with surrounding untrusted HTML escapes tags first, links ONLY the URL!
+                linkTextObj.plainText = "<b>Check</b> https://alkem.io/coastal/documents/doc-pdf-brief."
+                compare(linkTextObj.hasLinks, true)
+                compare(linkTextObj.textFormat, Text.StyledText)
+                verify(linkTextObj.text.indexOf("&lt;b&gt;Check&lt;/b&gt;") >= 0)
+                verify(linkTextObj.text.indexOf("<b>") < 0)
+                verify(linkTextObj.text.indexOf("<a href=\"https://alkem.io/coastal/documents/doc-pdf-brief\">") >= 0)
+
+                // Opus R2 #3: Query-string `&` MUST NOT be corrupted to `&amp;` when clicked via Qt StyledText,
+                // AND case-insensitive `HTTPS://` matches cleanly!
+                activatedUrl = ""
+                linkTextObj.plainText = "HTTPS://alkem.io/a?x=1&y=2"
+                compare(linkTextObj.hasLinks, true)
+                compare(linkTextObj.textFormat, Text.StyledText)
+                verify(linkTextObj.text.indexOf("href=\"HTTPS://alkem.io/a?x=1&y=2\"") >= 0)
+                verify(linkTextObj.text.indexOf(">HTTPS://alkem.io/a?x=1&amp;y=2</a>") >= 0)
+                waitForRendering(linkTextObj)
+                compare(linkTextObj.linkAt(linkTextObj.width * 0.25, linkTextObj.height * 0.5),
+                        "HTTPS://alkem.io/a?x=1&y=2")
+                mouseClick(linkTextObj, linkTextObj.width * 0.25, linkTextObj.height * 0.5)
+                compare(activatedUrl, "HTTPS://alkem.io/a?x=1&y=2")
+            } finally {
+                linkTextObj.destroy()
+            }
+
+            // 7. WP-M7-1c: Native PdfDocumentWindow chrome, Page X of Y, zoom, Open-in-browser gating & Discussion drawer
+            const mockPdf = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string documentId: "doc-pdf-test"
+                    property string title: "<b>Coastal Brief.pdf</b>"
+                    property string filename: "coastal-brief.pdf"
+                    property string localPath: "/tmp/coastal-brief.pdf"
+                    property bool loading: false
+                    property string errorText: ""
+                    property int pageCount: 2
+                    property int currentPage: 1
+                    property real zoomFactor: 1.0
+                    property int renderRevision: 0
+                    property bool hasWebUrl: true
+                    property bool hasDiscussion: true
+                    property bool discussionVisible: false
+                    property var discussion: QtObject {
+                        property string roomId: "room-doc-pdf-brief"
+                        property var timeline: null
+                        function sendMessage(t) {}
+                    }
+                    property int zoomInCount: 0
+                    property int zoomOutCount: 0
+                    property int zoomResetCount: 0
+                    function zoomIn() { zoomInCount += 1; zoomFactor = 1.25 }
+                    function zoomOut() { zoomOutCount += 1; zoomFactor = 1.0 }
+                    function zoomReset() { zoomResetCount += 1; zoomFactor = 1.0 }
+                    function setCurrentPage(p) { currentPage = p }
+                    function reloadPdf() {}
+                    function openInBrowser() {}
+                    function toggleDiscussion() { discussionVisible = !discussionVisible }
+                    function closeSession() {}
+                }
+            `, testRoot)
+            const pdfWinComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Documents/PdfDocumentWindow.qml")
+            compare(pdfWinComp.status, Component.Ready)
+            const pdfWin = pdfWinComp.createObject(testRoot, {
+                appController: mockApp,
+                docController: mockPdf,
+                documentId: "doc-pdf-test"
+            })
+            verify(pdfWin !== null)
+            try {
+                const pTitle = findChild(pdfWin.contentItem, "pdfWindowTitleText")
+                const pCounter = findChild(pdfWin.contentItem, "pdfPageCounterText")
+                const pZoomIn = findChild(pdfWin.contentItem, "pdfZoomInBtn")
+                const pZoomReset = findChild(pdfWin.contentItem, "pdfZoomResetBtn")
+                const pSave = findChild(pdfWin.contentItem, "pdfSaveBtn")
+                const pBrowser = findChild(pdfWin.contentItem, "pdfOpenBrowserBtn")
+                const pDiscToggle = findChild(pdfWin.contentItem, "pdfDiscussionToggleBtn")
+                const pDiscDrawer = findChild(pdfWin.contentItem, "pdfDiscussionDrawer")
+                verify(pTitle !== null && pCounter !== null && pZoomIn !== null && pZoomReset !== null &&
+                       pSave !== null && pBrowser !== null && pDiscToggle !== null && pDiscDrawer !== null)
+
+                compare(pTitle.textFormat, Text.PlainText)
+                compare(pCounter.text, "Page 1 of 2")
+                compare(pZoomReset.text, "100%")
+                pZoomIn.clicked()
+                compare(mockPdf.zoomInCount, 1)
+                compare(pZoomReset.text, "125%")
+                pZoomReset.clicked()
+                compare(mockPdf.zoomResetCount, 1)
+                compare(pBrowser.visible, true)
+                mockPdf.hasWebUrl = false
+                compare(pBrowser.visible, false)
+                compare(pDiscDrawer.visible, false)
+                pDiscToggle.clicked()
+                compare(mockPdf.discussionVisible, true)
+                compare(pDiscDrawer.visible, true)
+
+                // Opus R2 #7: Zoomed PDF pages (200%) expand `contentWidth > width` and support horizontal scrolling!
+                const pList = findChild(pdfWin.contentItem, "pdfPageListView")
+                verify(pList !== null)
+                compare(pList.flickableDirection, Flickable.HorizontalAndVerticalFlick)
+                mockPdf.zoomFactor = 2.0
+                verify(pList.contentWidth > pList.width)
+                pList.contentX = 80
+                compare(pList.contentX, 80)
+
+                // Opus R2 #5: Error state surfaces explicit Retry + Save PDF… + Open in browser actions!
+                mockPdf.pageCount = 0
+                mockPdf.errorText = "PDF preview isn't available on this system."
+                mockPdf.hasWebUrl = true
+                const pErr = findChild(pdfWin.contentItem, "pdfErrorState")
+                const pErrSave = findChild(pdfWin.contentItem, "pdfErrorSaveBtn")
+                const pErrBrowser = findChild(pdfWin.contentItem, "pdfErrorBrowserBtn")
+                verify(pErr !== null && pErrSave !== null && pErrBrowser !== null)
+                compare(pErr.visible, true)
+                compare(pErrSave.visible, true)
+                compare(pErrBrowser.visible, true)
+            } finally {
+                pdfWin.destroy()
+                mockPdf.destroy()
             }
         }
     }

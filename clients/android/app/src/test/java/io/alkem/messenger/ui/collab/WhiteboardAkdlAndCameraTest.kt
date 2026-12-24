@@ -704,4 +704,29 @@ class WhiteboardAkdlAndCameraTest {
         assertEquals(3uL, pickMiddleElbowSegment(listOf(1uL, 2uL, 3uL, 4uL)))
         assertEquals(2uL, pickMiddleElbowSegment(listOf(2uL)))
     }
+
+    @Test
+    fun textLineAnchorUsesOpXDirectlyForLeftCenterAndRightAlignment() {
+        val leftOp = AkdlOp.TextLine(
+            fontId = 1,
+            size = 16.0,
+            argb = 0xFF000000.toInt(),
+            x = 0.0,
+            baseline = 14.0,
+            width = 120.0,
+            align = AkdlDecoder.ALIGN_LEFT,
+            text = "Left",
+        )
+        val centerOp = leftOp.copy(x = 60.0, align = AkdlDecoder.ALIGN_CENTER, text = "Center")
+        val rightOp = leftOp.copy(x = 120.0, align = AkdlDecoder.ALIGN_RIGHT, text = "Right")
+
+        assertEquals(android.graphics.Paint.Align.LEFT, resolveTextLinePaintAlign(leftOp.align))
+        assertEquals(0f, resolveTextLineDrawX(leftOp), 1e-4f)
+
+        assertEquals(android.graphics.Paint.Align.CENTER, resolveTextLinePaintAlign(centerOp.align))
+        assertEquals(60f, resolveTextLineDrawX(centerOp), 1e-4f)
+
+        assertEquals(android.graphics.Paint.Align.RIGHT, resolveTextLinePaintAlign(rightOp.align))
+        assertEquals(120f, resolveTextLineDrawX(rightOp), 1e-4f)
+    }
 }

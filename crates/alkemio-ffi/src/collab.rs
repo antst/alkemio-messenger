@@ -11,6 +11,12 @@ use crate::{AlkemioClient, FfiError, FfiSubscription};
 pub enum DocumentKind {
     Memo,
     Whiteboard,
+    OfficeText,
+    OfficeSheet,
+    OfficeSlides,
+    OfficeDrawing,
+    Pdf,
+    Other,
 }
 
 #[uniffi::remote(Enum)]

@@ -23,6 +23,7 @@ Rectangle {
     readonly property string videoCallUrl: detail.video_call_url ? String(detail.video_call_url) : ""
     readonly property var visibleStages: (appController && appController.spaceVisibleStages) ? appController.spaceVisibleStages : []
     readonly property var subspaces: (detail && detail.subspaces) ? detail.subspaces : []
+    readonly property var spaceLinks: (detail && detail.links) ? detail.links : []
     readonly property var leads: (detail && detail.leads) ? detail.leads : []
     readonly property var members: (appController && appController.spaceMembers) ? appController.spaceMembers : []
     readonly property var membership: (detail && detail.membership) ? detail.membership : ({})
@@ -223,6 +224,30 @@ Rectangle {
                         iconSource: ClarityIcons.messageExternalLink
                         text: ClarityStrings.spacesOpenInBrowser
                         onClicked: if (root.appController) root.appController.openExternalUrl(root.spaceUrl)
+                    }
+                }
+
+                // Space DB Links (`Space.links` -> unified `openLink(url)` router!)
+                ColumnLayout {
+                    visible: root.spaceLinks.length > 0
+                    Layout.fillWidth: true
+                    spacing: ClarityTokens.space_s4
+
+                    Repeater {
+                        model: root.spaceLinks
+
+                        ClarityButton {
+                            required property var modelData
+                            readonly property string linkUri: modelData.uri ? String(modelData.uri) : (modelData.url ? String(modelData.url) : "")
+                            visible: linkUri.length > 0
+                            Layout.fillWidth: true
+                            variant: "secondary"
+                            alignLeft: true
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.messageLink
+                            text: (modelData.title && String(modelData.title).length > 0) ? String(modelData.title) : linkUri
+                            onClicked: if (root.appController) root.appController.openLink(linkUri)
+                        }
                     }
                 }
 
@@ -439,7 +464,9 @@ Rectangle {
 
                     Text {
                         textFormat: Text.PlainText
-                        text: (ClarityStrings.spacesMembers + " (" + root.members.length + ")").toUpperCase()
+                        text: (root.members.length === 1
+                               ? ClarityStrings.spacesMembersOne
+                               : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: root.members.length })).toUpperCase()
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.DemiBold

@@ -823,12 +823,444 @@ async fn graphql_resolve_notification_refs_resolves_yjs_documents_and_filters_no
         Some("/hub/climate/memos/standalone-notes")
     );
 
-    assert!(resolved[&wopi_post_id].document.is_none());
+    let wopi = resolved[&wopi_post_id]
+        .document
+        .as_ref()
+        .expect("wopi office doc now resolves natively");
+    assert_eq!(wopi.id, alkemio_domain::DocumentId(wopi_doc_id));
+    assert_eq!(wopi.kind, alkemio_domain::DocumentKind::OfficeSheet);
+    assert_eq!(wopi.title.as_deref(), Some("Budget Sheet"));
     assert_eq!(
         resolved[&wopi_post_id].url.as_deref(),
         Some("/hub/climate/collaboration/budget-sheet")
     );
     assert!(resolved[&unreadable_post_id].document.is_none());
+}
+
+#[tokio::test]
+async fn resolve_alkemio_link_and_document_target_handle_office_pdf_post_and_space() {
+    let space_id = Uuid::new_v4();
+    let post_id = Uuid::new_v4();
+    let pdf_id = Uuid::new_v4();
+    let room_id = Uuid::new_v4();
+
+    let (base, recorded) = mock_gql(move |req| {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+        let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let vars = body.get("variables").cloned().unwrap_or_default();
+        if q.contains("NativeResolveAlkemioLink") {
+            let url = vars.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if url == "/coastal/docs/report" {
+                return (
+                    200,
+                    json!({
+                        "data": {
+                            "resolve": {
+                                "remainder": [],
+                                "state": "OK",
+                                "space": { "id": space_id.to_string(), "about": { "displayName": "Coastal" } },
+                                "node": {
+                                    "__typename": "Post",
+                                    "id": post_id.to_string(),
+                                    "url": "/coastal/docs/report",
+                                    "postAbout": { "displayName": "Coastal Report" },
+                                    "room": { "id": room_id.to_string() },
+                                    "content": {
+                                        "__typename": "DocumentContent",
+                                        "document": {
+                                            "id": pdf_id.to_string(),
+                                            "url": "/coastal/docs/report",
+                                            "docType": "PDF",
+                                            "engine": "file",
+                                            "updatedAt": "2026-12-24T12:00:00Z",
+                                            "draftExpiresAt": null,
+                                            "about": { "displayName": null },
+                                            "preview": null,
+                                            "contentFile": {
+                                                "id": Uuid::new_v4().to_string(),
+                                                "url": "/api/files/pdf-123",
+                                                "mime": "application/pdf",
+                                                "size": 4096
+                                            },
+                                            "can": { "read": true, "edit": false, "rename": false, "delete": false, "share": true, "sign": false }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                );
+            }
+            if url == "/coastal" {
+                return (
+                    200,
+                    json!({
+                        "data": {
+                            "resolve": {
+                                "remainder": [],
+                                "state": "OK",
+                                "space": null,
+                                "node": {
+                                    "__typename": "Space",
+                                    "id": space_id.to_string(),
+                                    "url": "/coastal",
+                                    "spaceAbout": { "displayName": "Coastal" }
+                                }
+                            }
+                        }
+                    }),
+                );
+            }
+            if url == "/coastal/unnamed" {
+                return (
+                    200,
+                    json!({
+                        "data": {
+                            "resolve": {
+                                "remainder": [],
+                                "state": "OK",
+                                "space": { "id": space_id.to_string(), "about": { "displayName": null } },
+                                "node": {
+                                    "__typename": "Post",
+                                    "id": post_id.to_string(),
+                                    "url": "/coastal/unnamed",
+                                    "postAbout": { "displayName": null },
+                                    "room": null,
+                                    "content": null
+                                }
+                            }
+                        }
+                    }),
+                );
+            }
+        }
+        if q.contains("NativeResolveDocumentTarget") {
+            return (
+                200,
+                json!({
+                    "data": {
+                        "node": {
+                            "__typename": "Document",
+                            "id": pdf_id.to_string(),
+                            "url": "/coastal/docs/report",
+                            "docType": "PDF",
+                            "engine": "file",
+                            "updatedAt": "2026-12-24T12:00:00Z",
+                            "draftExpiresAt": null,
+                            "about": { "displayName": "Coastal Report.pdf" },
+                            "preview": null,
+                            "contentFile": {
+                                "id": Uuid::new_v4().to_string(),
+                                "url": "/api/files/pdf-123",
+                                "mime": "application/pdf",
+                                "size": 4096
+                            },
+                            "can": { "read": true, "edit": false, "rename": false, "delete": false, "share": true, "sign": false }
+                        }
+                    }
+                }),
+            );
+        }
+        (200, json!({ "data": {} }))
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        base.clone(),
+        Arc::new(StaticToken("gql-jwt-link".into())),
+    );
+    let pdf_link = client
+        .resolve_alkemio_link("/coastal/docs/report")
+        .await
+        .unwrap()
+        .expect("resolved PDF document link");
+    match pdf_link {
+        alkemio_domain::AlkemioLinkTarget::Document { target } => {
+            assert_eq!(target.id, alkemio_domain::DocumentId(pdf_id));
+            assert_eq!(target.kind, alkemio_domain::DocumentKind::Pdf);
+            // Document.about.displayName is null, so it falls back to Post's postAbout.displayName.
+            assert_eq!(target.title, "Coastal Report");
+            assert_eq!(
+                target.discussion_room_id,
+                Some(alkemio_domain::RoomId(room_id))
+            );
+            assert!(
+                target
+                    .content_file_url
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/api/files/pdf-123")
+            );
+        }
+        other => panic!("expected Document target, got {other:?}"),
+    }
+
+    let space_link = client
+        .resolve_alkemio_link("/coastal")
+        .await
+        .unwrap()
+        .expect("resolved Space link");
+    match space_link {
+        alkemio_domain::AlkemioLinkTarget::Space {
+            space_id: sid,
+            title,
+            ..
+        } => {
+            assert_eq!(sid, space_id);
+            assert_eq!(title.as_deref(), Some("Coastal"));
+        }
+        other => panic!("expected Space target, got {other:?}"),
+    }
+
+    let unnamed_post = client
+        .resolve_alkemio_link("/coastal/unnamed")
+        .await
+        .unwrap()
+        .expect("resolved Post with null displayName");
+    match unnamed_post {
+        alkemio_domain::AlkemioLinkTarget::Post {
+            space_id: sid,
+            post_id: pid,
+            title,
+            ..
+        } => {
+            assert_eq!(sid, Some(space_id));
+            assert_eq!(pid, post_id);
+            assert!(title.is_none());
+        }
+        other => panic!("expected Post target, got {other:?}"),
+    }
+
+    let direct = client
+        .resolve_document_target(alkemio_domain::DocumentId(pdf_id))
+        .await
+        .unwrap()
+        .expect("resolved direct PDF target");
+    assert_eq!(direct.kind, alkemio_domain::DocumentKind::Pdf);
+    assert_eq!(direct.content_file_size, Some(4096));
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs.iter()
+            .all(|r| r.auth.as_deref() == Some("Bearer gql-jwt-link"))
+    );
+    let r0: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert!(r0["query"].as_str().unwrap().contains("postAbout: about"));
+    assert!(r0["query"].as_str().unwrap().contains("spaceAbout: about"));
+    assert_eq!(r0["variables"]["url"], "/coastal/docs/report");
+    let r3: serde_json::Value = serde_json::from_str(&reqs[3].body).unwrap();
+    assert!(
+        r3["query"]
+            .as_str()
+            .unwrap()
+            .contains("NativeResolveDocumentTarget")
+    );
+    assert_eq!(r3["variables"]["id"], pdf_id.to_string());
+}
+
+#[tokio::test]
+async fn list_notifications_extracts_viewer_page_status_pending_invitations_and_tolerates_partial_error()
+ {
+    let notif_id = Uuid::new_v4();
+    let req_id = Uuid::new_v4();
+    let space_id = Uuid::new_v4();
+    let call_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_num_srv = call_num.clone();
+    let (base, recorded) = mock_gql(move |_req| {
+        let idx = call_num_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if idx == 0 {
+            (
+                200,
+                json!({
+                    "data": {
+                        "viewer": {
+                            "pageStatus": {
+                                "pendingInvitations": [{
+                                    "id": req_id.to_string(),
+                                    "space": { "id": space_id.to_string() },
+                                    "availableEvents": ["accept", "cancel", "reject"]
+                                }]
+                            }
+                        },
+                        "notifications": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "edges": [{
+                                "cursor": "c1",
+                                "node": {
+                                    "id": notif_id.to_string(),
+                                    "type": "invitation_received",
+                                    "category": "SPACE_MEMBER",
+                                    "payload": { "refs": { "requests": [req_id.to_string()], "spaces": [space_id.to_string()] } },
+                                    "state": "UNREAD",
+                                    "createdAt": "2026-12-24T12:00:00Z",
+                                    "readAt": null,
+                                    "messageText": null,
+                                    "messageMediaKind": null
+                                }
+                            }]
+                        }
+                    }
+                }),
+            )
+        } else {
+            // Fault-isolated `viewer.pageStatus.pendingInvitations` error MUST NOT fail Activity.
+            (
+                200,
+                json!({
+                    "data": {
+                        "viewer": {
+                            "pageStatus": {
+                                "pendingInvitations": null
+                            }
+                        },
+                        "notifications": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "edges": [{
+                                "cursor": "c1",
+                                "node": {
+                                    "id": notif_id.to_string(),
+                                    "type": "space_post_created",
+                                    "category": "SPACES",
+                                    "payload": { "refs": { "spaces": [space_id.to_string()] } },
+                                    "state": "UNREAD",
+                                    "createdAt": "2026-12-24T12:00:00Z",
+                                    "readAt": null,
+                                    "messageText": "Update",
+                                    "messageMediaKind": null
+                                }
+                            }]
+                        }
+                    },
+                    "errors": [{
+                        "message": "temporary invitations backend unavailable",
+                        "path": ["viewer", "pageStatus", "pendingInvitations"]
+                    }]
+                }),
+            )
+        }
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("gql-jwt-inv".into())),
+    );
+    let page = client.list_notifications(20, None).await.unwrap();
+    assert_eq!(page.pending_invitations.len(), 1);
+    assert_eq!(page.pending_invitations[0].id, req_id);
+    assert_eq!(page.pending_invitations[0].space_id, Some(space_id));
+    assert_eq!(
+        alkemio_domain::resolve_invitation_verbs_from_events(
+            &page.pending_invitations[0].available_events
+        ),
+        Some(("ACCEPT".into(), "REJECT".into()))
+    );
+
+    // Partial error on `viewer.pageStatus.pendingInvitations` degrades gracefully.
+    let degraded = client.list_notifications(20, None).await.unwrap();
+    assert_eq!(degraded.items.len(), 1);
+    assert!(degraded.pending_invitations.is_empty());
+
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        for req in reqs.iter() {
+            assert_eq!(req.auth.as_deref(), Some("Bearer gql-jwt-inv"));
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let q = body["query"].as_str().unwrap();
+            assert!(q.contains("pageStatus"));
+            assert!(q.contains("pendingInvitations"));
+            assert_eq!(body["variables"]["first"], 20);
+        }
+    }
+
+    // Cross-origin PDF URL must be rejected before any network call.
+    let err = client
+        .download_document_pdf_file("https://evil.example/api/files/123")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, alkemio_domain::DomainError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn download_document_pdf_file_uses_bearer_only_validates_pdf_and_maps_422_to_protocol() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/graphql",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        for (status, mime, body) in [
+            ("200 OK", "application/pdf", "%PDF-1.7\ncontent"),
+            ("200 OK", "text/plain", "%PDF-1.7"),
+            ("200 OK", "application/pdf", "not-a-pdf"),
+            ("422 Unprocessable Entity", "application/json", "{}"),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let count = socket.read(&mut buf).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buf[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let req_line = request.lines().next().unwrap();
+            assert_eq!(req_line, "GET /api/files/pdf-file-99 HTTP/1.1");
+            assert!(!req_line.contains("access_token"));
+            assert!(
+                request
+                    .lines()
+                    .any(|line| line.split_once(": ").is_some_and(|(key, value)| {
+                        key.eq_ignore_ascii_case("authorization")
+                            && value == "Bearer pdf-file-token"
+                    }))
+            );
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        url,
+        Arc::new(StaticToken("pdf-file-token".into())),
+    );
+    assert_eq!(
+        client
+            .download_document_pdf_file("/api/files/pdf-file-99")
+            .await
+            .unwrap(),
+        b"%PDF-1.7\ncontent"
+    );
+    assert!(matches!(
+        client
+            .download_document_pdf_file("/api/files/pdf-file-99")
+            .await,
+        Err(DomainError::Protocol(_))
+    ));
+    assert!(matches!(
+        client
+            .download_document_pdf_file("/api/files/pdf-file-99")
+            .await,
+        Err(DomainError::Protocol(_))
+    ));
+    // Uploaded PDF 422 must map to Protocol, NOT MemoPdfTooLarge.
+    assert!(matches!(
+        client
+            .download_document_pdf_file("/api/files/pdf-file-99")
+            .await,
+        Err(DomainError::Protocol(_))
+    ));
+    server.await.unwrap();
 }
 
 #[tokio::test]

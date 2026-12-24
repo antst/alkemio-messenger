@@ -38,12 +38,17 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import io.alkem.messenger.ui.timeline.extractAutolinkUrls
+import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
+import uniffi.alkemio_ffi.FfiActivityBriefingSection
 import uniffi.alkemio_ffi.FfiActorPresence
 import uniffi.alkemio_ffi.FfiActorProfile
+import uniffi.alkemio_ffi.FfiAlkemioLinkTarget
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiCachedPdfDocument
 import uniffi.alkemio_ffi.FfiCallConnectionState
 import uniffi.alkemio_ffi.FfiCallLayoutMode
 import uniffi.alkemio_ffi.FfiCallSurfaceMode
@@ -55,12 +60,15 @@ import uniffi.alkemio_ffi.FfiContinueWorkingItem
 import uniffi.alkemio_ffi.FfiCoreEvent
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiException
+import uniffi.alkemio_ffi.FfiInvitationAction
 import uniffi.alkemio_ffi.FfiLinkSpan
 import uniffi.alkemio_ffi.FfiLiveKitJoin
 import uniffi.alkemio_ffi.FfiLoginRequest
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
+import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiPollChoiceHintKind
 import uniffi.alkemio_ffi.FfiPostItem
 import uniffi.alkemio_ffi.FfiPostOrder
 import uniffi.alkemio_ffi.FfiPostPage
@@ -68,6 +76,7 @@ import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionSender
+import uniffi.alkemio_ffi.FfiResolvedDocumentTarget
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomMessageContextPage
@@ -79,7 +88,6 @@ import uniffi.alkemio_ffi.FfiSharedContentCounts
 import uniffi.alkemio_ffi.FfiSharedContentItem
 import uniffi.alkemio_ffi.FfiSharedContentKind
 import uniffi.alkemio_ffi.FfiSpaceDetail
-import uniffi.alkemio_ffi.FfiSpaceDocumentType
 import uniffi.alkemio_ffi.FfiSpaceLensState
 import uniffi.alkemio_ffi.FfiSpaceMemberPage
 import uniffi.alkemio_ffi.FfiSpaceSummary
@@ -198,12 +206,20 @@ class AlkemioStoreTest {
         val membershipRequestResponses: MutableList<Pair<String, String>> = mutableListOf()
         val acquiredRoomInterests: MutableList<Triple<ULong, String, FfiRoomKind>> = mutableListOf()
         val releasedRoomInterests: MutableList<ULong> = mutableListOf()
+        val roomInterestSlotCalls: MutableList<Triple<String, String?, FfiRoomKind>> = mutableListOf()
+        val activeRoomInterestSlots: MutableMap<String, Pair<String, FfiRoomKind>> = mutableMapOf()
+        var clearAllRoomInterestSlotsCalls: Int = 0
         var nextLeaseId: ULong = 1uL
         var acquireRoomInterestGate: CompletableDeferred<Unit>? = null
         val contextFetchCalls: MutableList<Triple<String, String, UInt>> = mutableListOf()
         val wopiOpenCalls: MutableList<String> = mutableListOf()
         var wopiExpiresOffsetMs: Long = 3_600_000L
         var spaceDetailOverride: ((String) -> FfiSpaceDetail?)? = null
+        var spaceDetailCallCount: Int = 0
+        val resolvedLinkCalls: MutableList<String> = mutableListOf()
+        var resolveAlkemioLinkOverride: ((String) -> FfiAlkemioLinkTarget)? = null
+        val pdfFetchCalls: MutableList<String> = mutableListOf()
+        var fetchDocumentPdfOverride: ((String) -> FfiCachedPdfDocument)? = null
 
         override suspend fun subscribeEvents(listener: FfiEventListener): EventSubscriptionHandle {
             this.listener = listener
@@ -479,6 +495,7 @@ class AlkemioStoreTest {
         override fun cachedSpaces(): List<FfiSpaceSummary> = spacesList.toList()
         override suspend fun listMySpaces(): List<FfiSpaceSummary> = spacesList.toList()
         override suspend fun getSpaceDetail(spaceUuid: String): FfiSpaceDetail? {
+            spaceDetailCallCount += 1
             spaceDetailOverride?.let { return it(spaceUuid) }
             val base = DemoFixtureFactory.spaceDetail(spaceUuid)
             return if (spaceUuid == "space-open-energy") {
@@ -560,6 +577,44 @@ class AlkemioStoreTest {
         }
         override suspend fun releaseRoomInterest(leaseId: ULong) {
             releasedRoomInterests.add(leaseId)
+        }
+        override suspend fun setRoomInterestSlot(slot: String, roomUuid: String?, kind: FfiRoomKind) {
+            if (roomUuid != null) {
+                acquireRoomInterestGate?.await()
+                activeRoomInterestSlots[slot] = roomUuid to kind
+            } else {
+                activeRoomInterestSlots.remove(slot)
+            }
+            roomInterestSlotCalls.add(Triple(slot, roomUuid, kind))
+        }
+        override suspend fun clearAllRoomInterestSlots() {
+            clearAllRoomInterestSlotsCalls += 1
+            activeRoomInterestSlots.clear()
+        }
+        override suspend fun resolveAlkemioLink(rawUrl: String): FfiAlkemioLinkTarget {
+            resolvedLinkCalls.add(rawUrl)
+            resolveAlkemioLinkOverride?.let { return it(rawUrl) }
+            return FfiAlkemioLinkTarget.ExternalUrl(rawUrl)
+        }
+        override suspend fun resolveDocumentTarget(documentUuid: String): FfiResolvedDocumentTarget =
+            FfiResolvedDocumentTarget(
+                id = documentUuid,
+                kind = DocumentKind.PDF,
+                title = "Resolved Document",
+                url = "https://example.org/docs/$documentUuid",
+                previewUrl = null,
+                context = "Climate Lab",
+                canRead = true,
+                canEdit = false,
+                discussionRoomId = "room-doc-discussion",
+                contentFileUrl = "https://example.org/files/$documentUuid.pdf",
+                contentFileMime = "application/pdf",
+                contentFileSize = 428_512uL,
+            )
+        override suspend fun fetchDocumentPdf(documentUuid: String): FfiCachedPdfDocument {
+            pdfFetchCalls.add(documentUuid)
+            fetchDocumentPdfOverride?.let { return it(documentUuid) }
+            return DemoFixtureFactory.cachedPdfDocument(documentId = documentUuid)
         }
         override suspend fun fetchRoomMessageContext(
             roomUuid: String,
@@ -4411,7 +4466,8 @@ class AlkemioStoreTest {
         advanceUntilIdle()
 
         assertEquals(3, store.uiState.value.spaces.size)
-        assertEquals(3, store.uiState.value.continueWorkingItems.size)
+        assertEquals(4, store.uiState.value.continueWorkingItems.size)
+        assertTrue(store.uiState.value.continueWorkingItems.any { it.kind == uniffi.alkemio_ffi.FfiWorkObjectKind.PDF })
         assertEquals(2, store.uiState.value.pinnedSpaces.size)
 
         // Pinning a Space locally updates local pins and NEVER acquires a Matrix RoomInterest lease
@@ -4490,7 +4546,7 @@ class AlkemioStoreTest {
     }
 
     @Test
-    fun roomInterestLeaseBalanceAcrossOpenSwitchCancelAndSignOut() = runTest(testDispatcher) {
+    fun roomInterestSlotBalanceAcrossOpenSwitchCancelAndSignOut() = runTest(testDispatcher) {
         val gateway = FakeGateway(restoreResult = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
@@ -4506,7 +4562,7 @@ class AlkemioStoreTest {
         store.selectSpaceLens("space-climate-lab")
         advanceUntilIdle()
 
-        // 1. Open Post Comments -> acquires lease 1
+        // 1. Open Post Comments -> populates main slot
         store.openDiscussionRoom(
             roomId = "room-post-comments",
             kind = FfiRoomKind.COMMENTS,
@@ -4514,21 +4570,25 @@ class AlkemioStoreTest {
             ownerTag = "post",
         )
         advanceUntilIdle()
-        assertEquals(1, gateway.acquiredRoomInterests.size)
-        assertTrue(gateway.releasedRoomInterests.isEmpty())
+        assertEquals(
+            "room-post-comments" to FfiRoomKind.COMMENTS,
+            gateway.activeRoomInterestSlots[ROOM_INTEREST_SLOT_MAIN],
+        )
 
-        // 2. Switch to Space Updates -> releases lease 1, acquires lease 2
+        // 2. Switch to Space Updates -> replaces main slot cleanly
         store.setSpaceScope(SpaceScope.UPDATES)
         advanceUntilIdle()
-        assertEquals(2, gateway.acquiredRoomInterests.size)
-        assertEquals(listOf(1uL), gateway.releasedRoomInterests)
+        assertEquals(
+            "room-space-updates" to FfiRoomKind.UPDATES,
+            gateway.activeRoomInterestSlots[ROOM_INTEREST_SLOT_MAIN],
+        )
 
-        // 3. Switch back to ALL -> releases lease 2
+        // 3. Switch back to ALL -> clears main slot
         store.setSpaceScope(SpaceScope.ALL)
         advanceUntilIdle()
-        assertEquals(listOf(1uL, 2uL), gateway.releasedRoomInterests)
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
-        // 4. Mid-flight cancellation while acquireRoomInterest is suspended -> MUST still release lease 3!
+        // 4. Mid-flight cancellation while setRoomInterestSlot is suspended -> slot MUST still be cleared!
         val gate = CompletableDeferred<Unit>()
         gateway.acquireRoomInterestGate = gate
         store.openDiscussionRoom(
@@ -4541,100 +4601,107 @@ class AlkemioStoreTest {
         store.closeDiscussionRoom()
         gate.complete(Unit)
         advanceUntilIdle()
-        assertEquals(3, gateway.acquiredRoomInterests.size)
-        assertEquals(setOf(1uL, 2uL, 3uL), gateway.releasedRoomInterests.toSet())
+        assertTrue("Cancelled mid-flight slot must be cleared", gateway.activeRoomInterestSlots.isEmpty())
 
         // 5. Tab switch, Tablet section switch, selectRoom, openSpacePost, setReviewModeActive,
-        //    openWopiDocument, reloadWopiDocument all release active RoomInterest immediately!
+        //    openWopiDocument, reloadWopiDocument all clear active slot immediately!
         gateway.acquireRoomInterestGate = null
         store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Tab switch", ownerTag = "post")
         advanceUntilIdle()
         store.selectCompactTab(MobileRootTab.Activity)
         advanceUntilIdle()
-        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
         store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Tablet switch", ownerTag = "post")
         advanceUntilIdle()
         store.selectTabletSection(TabletPrimarySection.Chats)
         advanceUntilIdle()
-        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
         store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Room switch", ownerTag = "post")
         advanceUntilIdle()
         store.selectRoom("room-design")
         advanceUntilIdle()
-        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
         val post = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == "post-callout-1" }
         store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Post switch", ownerTag = "post")
         advanceUntilIdle()
         store.openSpacePost(post, enterReviewMode = false)
         advanceUntilIdle()
-        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
         store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Review toggle", ownerTag = "post")
         advanceUntilIdle()
         store.setReviewModeActive(true)
         advanceUntilIdle()
-        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
         store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "WOPI open", ownerTag = "post")
         advanceUntilIdle()
         store.openWopiDocument(
             documentId = "doc-office-budget",
             title = "Budget.xlsx",
-            docType = FfiSpaceDocumentType.OFFICE_SHEET,
+            docType = DocumentKind.OFFICE_SHEET,
             discussionRoomId = "room-doc-discussion",
         )
         runCurrent()
-        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
         store.toggleWopiDiscussion(isCompact = false)
         runCurrent()
+        assertEquals(
+            "room-doc-discussion" to FfiRoomKind.COMMENTS,
+            gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")],
+        )
         store.reloadWopiDocument()
         runCurrent()
-        assertEquals(gateway.acquiredRoomInterests.map { it.first }.toSet(), gateway.releasedRoomInterests.toSet())
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
         store.closeWopiDocument()
         advanceUntilIdle()
 
-        // 6. Tab round-trip on SpaceScope.UPDATES: leaving Spaces releases lease, returning re-acquires Updates!
+        // 6. Tab round-trip on SpaceScope.UPDATES: leaving Spaces clears slot, returning restores Updates!
         store.selectSpaceLens("space-climate-lab")
         advanceUntilIdle()
         store.setSpaceScope(SpaceScope.UPDATES)
         advanceUntilIdle()
-        val acquiredWithUpdates = gateway.acquiredRoomInterests.size
         assertNotNull(store.uiState.value.activeDiscussion)
+        assertEquals(
+            "room-space-updates" to FfiRoomKind.UPDATES,
+            gateway.activeRoomInterestSlots[ROOM_INTEREST_SLOT_MAIN],
+        )
 
         store.selectCompactTab(MobileRootTab.Activity)
         advanceUntilIdle()
         assertNull(store.uiState.value.activeDiscussion)
-        assertEquals(acquiredWithUpdates, gateway.releasedRoomInterests.size)
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
         store.selectCompactTab(MobileRootTab.Spaces)
         advanceUntilIdle()
         assertNotNull("Returning to Spaces with active UPDATES scope must re-open Updates room", store.uiState.value.activeDiscussion)
         assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
-        assertEquals(acquiredWithUpdates + 1, gateway.acquiredRoomInterests.size)
+        assertEquals(
+            "room-space-updates" to FfiRoomKind.UPDATES,
+            gateway.activeRoomInterestSlots[ROOM_INTEREST_SLOT_MAIN],
+        )
 
-        // 7. Opening a WOPI doc from Continue working while on SpaceScope.UPDATES releases Updates,
+        // 7. Opening a WOPI doc from Continue working while on SpaceScope.UPDATES clears Updates,
         //    and closeWopiDocument re-acquires & restores Updates cleanly!
         val wopiContinueItem = DemoFixtureFactory.continueWorkingItems().first { it.kind == uniffi.alkemio_ffi.FfiWorkObjectKind.OFFICE_DOC }
         store.openContinueWorkingItem(wopiContinueItem, isTablet = true)
         runCurrent()
         assertNull(store.uiState.value.activeDiscussion)
-        assertEquals(gateway.acquiredRoomInterests.size, gateway.releasedRoomInterests.size)
-        val acquiredBeforeCloseWopi = gateway.acquiredRoomInterests.size
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
         store.closeWopiDocument()
         advanceUntilIdle()
         assertNotNull("Closing WOPI while on SpaceScope.UPDATES must re-open Updates room", store.uiState.value.activeDiscussion)
         assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
-        assertEquals(acquiredBeforeCloseWopi + 1, gateway.acquiredRoomInterests.size)
 
         // 8. selectRoom while WOPI discussion is open clears both activeDiscussion and activeWopiDocument.showDiscussion
         store.openWopiDocument(
             documentId = "doc-office-budget",
             title = "Budget.xlsx",
-            docType = FfiSpaceDocumentType.OFFICE_SHEET,
+            docType = DocumentKind.OFFICE_SHEET,
             discussionRoomId = "room-doc-discussion",
         )
         runCurrent()
@@ -4647,7 +4714,7 @@ class AlkemioStoreTest {
         store.closeWopiDocument()
         advanceUntilIdle()
 
-        // 9. Open a new lease and signOut() -> releases cleanly before shutdown with exact 1-to-1 count balance
+        // 9. Open a new slot and signOut() -> calls clearAllRoomInterestSlots() cleanly
         store.openDiscussionRoom(
             roomId = "room-post-comments",
             kind = FfiRoomKind.COMMENTS,
@@ -4657,96 +4724,13 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         store.signOut()
         advanceUntilIdle()
-        assertEquals(
-            "Every acquired RoomInterest lease must be released exactly once",
-            gateway.acquiredRoomInterests.size,
-            gateway.releasedRoomInterests.size,
-        )
-        assertEquals(
-            gateway.acquiredRoomInterests.map { it.first }.toSet(),
-            gateway.releasedRoomInterests.toSet(),
-        )
+        assertTrue("signOut must invoke clearAllRoomInterestSlots", gateway.clearAllRoomInterestSlotsCalls >= 1)
+        assertTrue("All RoomInterest slots must be empty after signOut", gateway.activeRoomInterestSlots.isEmpty())
     }
 
     @Test
-    fun invitationVerbsUseServerGoAcceptRejectAndExcludeNonSpaceInvites() = runTest(testDispatcher) {
-        // Fallback verbs MUST be server-go ACCEPT / REJECT (NEVER "decline" or "cancel")
-        assertEquals("ACCEPT" to "REJECT", resolveMembershipRequestVerbs(emptyList()))
-        assertEquals("accept" to "reject", resolveMembershipRequestVerbs(listOf("accept", "cancel", "reject")))
-        assertEquals("ACCEPT" to "REJECT", resolveMembershipRequestVerbs(listOf("cancel")))
-        assertTrue(hasAcceptAndRejectVerbs(listOf("accept", "cancel", "reject")))
-        assertFalse(hasAcceptAndRejectVerbs(listOf("cancel")))
-
-        val spaceInvite = DemoFixtureFactory.notifications().first { it.id == "notif-4" }
-        val vcInvited = spaceInvite.copy(id = "notif-vc", kind = "vc_invited")
-        val orgInvited = spaceInvite.copy(id = "notif-org", kind = "organization_invited_to_space")
-        val adminCommunityResponse = spaceInvite.copy(id = "notif-admin-1", kind = "space_admin_community_invitation_response")
-        val adminOrgResponse = spaceInvite.copy(id = "notif-admin-2", kind = "organization_admin_associate_invitation_response")
-        val applicationNotif = spaceInvite.copy(id = "notif-app", kind = "membership_application")
-        val platformInvite = spaceInvite.copy(id = "notif-plat", targetSpaceId = null)
-
-        assertTrue(isNotificationSpaceInvitation(spaceInvite))
-        assertTrue(isNotificationSpaceInvitation(vcInvited))
-        assertFalse("organization_invited_to_space is reused for accepted Welcome notices and must NOT show Accept/Decline", isNotificationSpaceInvitation(orgInvited))
-        assertFalse("Settled admin community invitation response must NOT show Accept/Decline", isNotificationSpaceInvitation(adminCommunityResponse))
-        assertFalse("Settled admin org invitation response must NOT show Accept/Decline", isNotificationSpaceInvitation(adminOrgResponse))
-        assertFalse("Applications must not show Space invite Accept/Decline", isNotificationSpaceInvitation(applicationNotif))
-        assertFalse("Platform invites without targetSpaceId must not show Space invite Accept/Decline", isNotificationSpaceInvitation(platformInvite))
-
-        // Read-but-unresponded Still open invitation MUST STILL show Accept/Decline (so 1s dwell timer
-        // never hides buttons); buttons hide once responded or when hydrated events lack accept/reject
-        val stateWithReadAndHydrated = AlkemioUiState(
-            respondedRequestIds = setOf("req-already-responded"),
-            membershipRequestAvailableEventsByRequestId = mapOf(
-                "req-open-energy-1" to listOf("accept", "cancel", "reject"),
-                "req-cancel-only" to listOf("cancel"),
-            ),
-        )
-        assertTrue(stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite))
-        assertTrue(
-            "Read but unresponded invitation must still show inline Accept/Decline",
-            stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(isRead = true)),
-        )
-        assertFalse(
-            "Responded invitation must hide inline Accept/Decline",
-            stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(targetRequestId = "req-already-responded")),
-        )
-        assertFalse(
-            "Hydrated cancel-only events must not show inline Accept/Decline",
-            stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(targetRequestId = "req-cancel-only")),
-        )
-
-        // Singular/plural count formatting for 1 vs 2
-        assertEquals("1 response", formatResponsesCount(1u))
-        assertEquals("2 responses", formatResponsesCount(2u))
-        assertEquals("1 vote", formatPollVotesCount(1u))
-        assertEquals("2 votes", formatPollVotesCount(2u))
-        assertEquals("1 member", formatMembersCount(1u))
-        assertEquals("2 members", formatMembersCount(2u))
-
-        // Responded invitation leaves Still open and Needs you
-        val readInvite = spaceInvite.copy(isRead = true)
-        val before = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = emptySet())
-        assertEquals(listOf("notif-4"), before.stillOpen.map { it.id })
-        val after = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = setOf("req-open-energy-1"))
-        assertTrue(after.stillOpen.isEmpty())
-        assertEquals(listOf("notif-4"), after.earlier.map { it.id })
-    }
-
-    @Test
-    fun settledInvitationReceivedDetectedWhenSpaceDetailHasNullRequestId() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true).apply {
-            // Viewer's SpaceDetail succeeds with membership.requestId == null (settled elsewhere)
-            spaceDetailOverride = { spaceId ->
-                val base = DemoFixtureFactory.spaceDetail(spaceId)
-                base.copy(
-                    membership = base.membership.copy(
-                        requestId = null,
-                        requestAvailableEvents = emptyList(),
-                    ),
-                )
-            }
-        }
+    fun invitationActionStrictlyGatesAcceptDeclineWithoutClientAllowlistsOrProbes() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -4758,46 +4742,94 @@ class AlkemioStoreTest {
         )
         store.bootstrap()
         advanceUntilIdle()
+        val detailCallsBefore = gateway.spaceDetailCallCount
         store.loadAlkemioNotifications(reset = true)
         advanceUntilIdle()
+        assertEquals(
+            "Loading notifications must NEVER issue N+1 getSpaceDetail invitation probes",
+            detailCallsBefore,
+            gateway.spaceDetailCallCount,
+        )
 
-        val inviteItem = store.uiState.value.alkemioNotifications.first { it.id == "notif-4" }
-        assertFalse(
-            "Settled invitation_received must not show Accept/Decline",
-            store.uiState.value.canRespondToSpaceInvitation(inviteItem),
+        val spaceInvite = DemoFixtureFactory.notifications().first { it.id == "notif-4" }
+        val settledInvite = spaceInvite.copy(id = "notif-settled", invitationAction = null)
+        val readInvite = spaceInvite.copy(isRead = true)
+
+        // Accept/Decline is driven strictly by Rust-populated `item.invitationAction`
+        val state = AlkemioUiState(respondedRequestIds = setOf("req-already-responded"))
+        val activeAction = state.activeInvitationActionFor(spaceInvite)
+        assertNotNull(activeAction)
+        assertEquals("ACCEPT", activeAction?.acceptEvent)
+        assertEquals("REJECT", activeAction?.rejectEvent)
+
+        assertNotNull(
+            "Read but unresponded invitation with invitationAction must still show Accept/Decline",
+            state.activeInvitationActionFor(readInvite),
         )
-        val briefing = store.uiState.value.activityBriefing
-        assertFalse(
-            "Settled invitation_received must not appear in Needs you",
-            briefing.needsYou.any { it.id == "notif-4" },
+        assertNull(
+            "Item with null invitationAction must NEVER show Accept/Decline",
+            state.activeInvitationActionFor(settledInvite),
         )
-        assertFalse(
-            "Settled invitation_received must not appear in Still open",
-            briefing.stillOpen.any { it.id == "notif-4" },
+        assertNull(
+            "Responded invitation must hide Accept/Decline",
+            state.activeInvitationActionFor(
+                spaceInvite.copy(
+                    invitationAction = FfiInvitationAction(
+                        requestId = "req-already-responded",
+                        spaceId = "space-open-energy",
+                        acceptEvent = "ACCEPT",
+                        rejectEvent = "REJECT",
+                    ),
+                ),
+            ),
         )
+
+        // Generated ClarityStrings singular/plural count formatting for 1 vs 2
+        assertEquals("1 response", formatResponsesCount(1u))
+        assertEquals("2 responses", formatResponsesCount(2u))
+        assertEquals("1 vote", formatPollVotesCount(1u))
+        assertEquals("2 votes", formatPollVotesCount(2u))
+        assertEquals("1 member", formatMembersCount(1u))
+        assertEquals("2 members", formatMembersCount(2u))
+
+        // Responded invitation leaves Still open and moves to Earlier
+        val before = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = emptySet())
+        assertEquals(listOf("notif-4"), before.stillOpen.map { it.id })
+        val after = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = setOf("req-open-energy-1"))
+        assertTrue(after.stillOpen.isEmpty())
+        assertEquals(listOf("notif-4"), after.earlier.map { it.id })
     }
 
     @Test
-    fun unlimitedMultiSelectPollAllowsAnyCountAboveMinChoices() {
+    fun unlimitedMultiSelectPollAllowsAnyCountAboveMinChoicesAndFormatsChoiceHints() {
         val basePoll = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == "post-poll-1" }.poll!!
 
         // Case A: minChoices = 2, maxChoices = 0 (unlimited)
         val pollMin2Unlimited = basePoll.copy(allowsMultiple = true, minChoices = 2u, maxChoices = 0u)
         var sel = togglePollDraftOption(pollMin2Unlimited, emptySet(), "opt-1")
         assertEquals(setOf("opt-1"), sel)
-        assertFalse("1 choice must be invalid when minChoices=2", isPollSelectionValid(pollMin2Unlimited, sel))
+        assertFalse("1 choice must be invalid when minChoices=2", evaluatePoll(pollMin2Unlimited, sel).canSubmit)
+        val evalAtLeast = evaluatePoll(pollMin2Unlimited, sel)
+        assertEquals(FfiPollChoiceHintKind.AT_LEAST, evalAtLeast.hintKind)
+        assertEquals("Choose at least 2", formatPollChoiceHint(evalAtLeast))
+
         sel = togglePollDraftOption(pollMin2Unlimited, sel, "opt-2")
         assertEquals(setOf("opt-1", "opt-2"), sel)
-        assertTrue("2 choices valid when min=2, max=0", isPollSelectionValid(pollMin2Unlimited, sel))
+        assertTrue("2 choices valid when min=2, max=0", evaluatePoll(pollMin2Unlimited, sel).canSubmit)
         sel = togglePollDraftOption(pollMin2Unlimited, sel, "opt-3")
         assertEquals(setOf("opt-1", "opt-2", "opt-3"), sel)
-        assertTrue("3 choices valid when min=2, max=0 (unlimited)", isPollSelectionValid(pollMin2Unlimited, sel))
+        assertTrue("3 choices valid when min=2, max=0 (unlimited)", evaluatePoll(pollMin2Unlimited, sel).canSubmit)
 
-        // Case B: minChoices = 1, maxChoices = 0 (unlimited)
+        // Case B: range 1..2
+        val evalRange = evaluatePoll(basePoll, setOf("opt-1"))
+        assertEquals(FfiPollChoiceHintKind.RANGE, evalRange.hintKind)
+        assertEquals("Choose 1–2", formatPollChoiceHint(evalRange))
+
+        // Case C: minChoices = 1, maxChoices = 0 (unlimited)
         val pollMin1Unlimited = basePoll.copy(allowsMultiple = true, minChoices = 1u, maxChoices = 0u)
-        assertFalse(isPollSelectionValid(pollMin1Unlimited, emptySet()))
-        assertTrue(isPollSelectionValid(pollMin1Unlimited, setOf("opt-1")))
-        assertTrue(isPollSelectionValid(pollMin1Unlimited, setOf("opt-1", "opt-2", "opt-3")))
+        assertFalse(evaluatePoll(pollMin1Unlimited, emptySet()).canSubmit)
+        assertTrue(evaluatePoll(pollMin1Unlimited, setOf("opt-1")).canSubmit)
+        assertTrue(evaluatePoll(pollMin1Unlimited, setOf("opt-1", "opt-2", "opt-3")).canSubmit)
     }
 
     @Test
@@ -4814,7 +4846,7 @@ class AlkemioStoreTest {
         val wopiNoBrowserUrl = ActiveWopiDocumentState(
             documentId = "doc-1",
             title = "Budget.xlsx",
-            docType = FfiSpaceDocumentType.OFFICE_SHEET,
+            docType = DocumentKind.OFFICE_SHEET,
             browserUrl = null,
             session = DemoFixtureFactory.wopiSession("doc-1"),
         )
@@ -4849,11 +4881,12 @@ class AlkemioStoreTest {
         store.nextActivityQueueItem()
         assertEquals("notif-4", store.uiState.value.activeActivityQueueItem?.id)
 
-        // Inline Accept on invitation passes exact server-go verb ("ACCEPT") and marks notification read
-        val (acceptVerb, rejectVerb) = store.uiState.value.invitationVerbsFor("req-open-energy-1")
-        assertEquals("ACCEPT", acceptVerb)
-        assertEquals("REJECT", rejectVerb)
-        store.respondToMembershipRequest("req-open-energy-1", acceptVerb, "notif-4")
+        // Inline Accept on invitation uses exact Rust invitationAction verbs and marks notification read
+        val inviteNotif = store.uiState.value.alkemioNotifications.first { it.id == "notif-4" }
+        val inviteAction = requireNotNull(store.uiState.value.activeInvitationActionFor(inviteNotif))
+        assertEquals("ACCEPT", inviteAction.acceptEvent)
+        assertEquals("REJECT", inviteAction.rejectEvent)
+        store.respondToMembershipRequest(inviteAction.requestId, inviteAction.acceptEvent, inviteNotif.id)
         advanceUntilIdle()
         assertEquals(listOf("req-open-energy-1" to "ACCEPT"), gateway.membershipRequestResponses)
         assertTrue("req-open-energy-1" in store.uiState.value.respondedRequestIds)
@@ -4872,16 +4905,14 @@ class AlkemioStoreTest {
 
         store.closeDiscussionRoom()
         advanceUntilIdle()
-        assertEquals(
-            gateway.acquiredRoomInterests.map { it.first }.toSet(),
-            gateway.releasedRoomInterests.toSet(),
-        )
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
     }
 
     @Test
-    fun wopiSessionRefreshesBeforeExpiryAndDiscussionReleasesLeaseOnClose() = runTest(testDispatcher) {
+    fun wopiSessionRefreshesBeforeExpiryAndDiscussionClearsNamedSlotOnClose() = runTest(testDispatcher) {
         val gateway = FakeGateway(restoreResult = true).apply {
-            wopiExpiresOffsetMs = 150L
+            // 4 minutes remaining -> Rust computeWopiRefreshDelayMs schedules at remaining / 2 (120s)
+            wopiExpiresOffsetMs = 240_000L
         }
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
@@ -4891,17 +4922,14 @@ class AlkemioStoreTest {
             clientFactory = { _, _ -> gateway },
             ioDispatcher = testDispatcher,
             appShutdownScope = this,
-        ).apply {
-            wopiRefreshLeadMs = 50L
-            wopiMinRefreshDelayMs = 50L
-        }
+        )
         store.bootstrap()
         advanceUntilIdle()
 
         store.openWopiDocument(
             documentId = "doc-office-budget",
             title = "Q2 Regional Impact Budget.xlsx",
-            docType = FfiSpaceDocumentType.OFFICE_SHEET,
+            docType = DocumentKind.OFFICE_SHEET,
             discussionRoomId = "room-doc-discussion",
             discussionTitle = "Q2 Regional Impact Budget.xlsx",
             returnTitle = "Climate Lab",
@@ -4910,25 +4938,25 @@ class AlkemioStoreTest {
         assertEquals(1, gateway.wopiOpenCalls.size)
         assertEquals("tok-1", store.uiState.value.activeWopiDocument?.session?.token)
 
-        // Advance time past refresh delay -> automatic refresh fires once
-        advanceTimeBy(120L)
+        // Advance virtual time past Rust's computeWopiRefreshDelayMs (remaining / 2 = 120s) -> refresh fires once
+        advanceTimeBy(121_000L)
         runCurrent()
         assertEquals(2, gateway.wopiOpenCalls.size)
         assertEquals("tok-2", store.uiState.value.activeWopiDocument?.session?.token)
 
-        // Toggle Discussion -> acquires RoomInterest lease; closing WOPI releases lease & cancels refresh
+        // Toggle Discussion -> sets named slot "wopi:doc-office-budget"; closing WOPI clears slot & cancels refresh
         store.toggleWopiDiscussion(isCompact = false)
         runCurrent()
-        assertEquals(1, gateway.acquiredRoomInterests.size)
+        assertEquals(
+            "room-doc-discussion" to FfiRoomKind.COMMENTS,
+            gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")],
+        )
         assertTrue(store.uiState.value.activeWopiDocument?.showDiscussion == true)
 
         store.closeWopiDocument()
         advanceUntilIdle()
         assertNull(store.uiState.value.activeWopiDocument)
-        assertEquals(
-            gateway.acquiredRoomInterests.map { it.first }.toSet(),
-            gateway.releasedRoomInterests.toSet(),
-        )
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
         val opensAfterClose = gateway.wopiOpenCalls.size
         advanceTimeBy(500L)
         runCurrent()
@@ -4962,9 +4990,388 @@ class AlkemioStoreTest {
 
         store.closeDiscussionRoom()
         advanceUntilIdle()
-        assertEquals(
-            gateway.acquiredRoomInterests.map { it.first }.toSet(),
-            gateway.releasedRoomInterests.toSet(),
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
+    }
+
+    @Test
+    fun openLinkRoutesAllFiveAlkemioLinkTargetsCleanly() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
         )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Chat target
+        gateway.resolveAlkemioLinkOverride = { FfiAlkemioLinkTarget.Chat(roomId = "room-design") }
+        store.openLink("https://example.org/chat/room-design", isTablet = false)
+        advanceUntilIdle()
+        assertEquals("room-design", store.uiState.value.selectedRoomId)
+        assertEquals(MobileRootTab.Chats, store.uiState.value.activeCompactTab)
+
+        // 2. Document (PDF) target -> opens native PDF overlay via fetchDocumentPdf
+        gateway.resolveAlkemioLinkOverride = {
+            FfiAlkemioLinkTarget.Document(
+                FfiResolvedDocumentTarget(
+                    id = "doc-pdf-charter",
+                    kind = DocumentKind.PDF,
+                    title = "Climate Lab Charter 2026.pdf",
+                    url = "https://example.org/spaces/climate-lab/posts/charter-pdf",
+                    previewUrl = null,
+                    context = "Climate Lab",
+                    canRead = true,
+                    canEdit = false,
+                    discussionRoomId = "room-doc-discussion",
+                    contentFileUrl = "https://example.org/files/charter.pdf",
+                    contentFileMime = "application/pdf",
+                    contentFileSize = 428_512uL,
+                ),
+            )
+        }
+        store.openLink("https://example.org/spaces/climate-lab/pdf/charter.pdf", isTablet = true)
+        advanceUntilIdle()
+        assertEquals(listOf("doc-pdf-charter"), gateway.pdfFetchCalls)
+        assertEquals("doc-pdf-charter", store.uiState.value.activePdfDocument?.documentId)
+        assertEquals("room-doc-discussion", store.uiState.value.activePdfDocument?.discussionRoomId)
+        store.closePdfDocument()
+        advanceUntilIdle()
+
+        // 3. Post target -> navigates to Space Lens and opens Post
+        gateway.resolveAlkemioLinkOverride = {
+            FfiAlkemioLinkTarget.Post(
+                spaceId = "space-climate-lab",
+                postId = "post-callout-1",
+                title = "Municipal Mobility Proposals",
+                url = "https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals",
+            )
+        }
+        store.openLink("https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals", isTablet = false)
+        advanceUntilIdle()
+        assertEquals("space-climate-lab", store.uiState.value.activeSpaceLensId)
+        assertEquals("post-callout-1", store.uiState.value.activeSpacePost?.id)
+
+        // 4. Space target -> opens Space Lens
+        gateway.resolveAlkemioLinkOverride = {
+            FfiAlkemioLinkTarget.Space(
+                spaceId = "space-open-energy",
+                title = "Open Energy Transition",
+                url = "https://example.org/spaces/open-energy",
+            )
+        }
+        store.openLink("https://example.org/spaces/open-energy", isTablet = true)
+        advanceUntilIdle()
+        assertEquals("space-open-energy", store.uiState.value.activeSpaceLensId)
+
+        // 5. ExternalUrl target -> sets pendingExternalBrowserUrl for safe Custom Tabs launch
+        gateway.resolveAlkemioLinkOverride = {
+            FfiAlkemioLinkTarget.ExternalUrl(url = "https://external.example.net/report")
+        }
+        store.openLink("https://external.example.net/report", isTablet = false)
+        advanceUntilIdle()
+        assertEquals("https://external.example.net/report", store.uiState.value.pendingExternalBrowserUrl)
+        store.consumePendingExternalBrowserUrl()
+        assertNull(store.uiState.value.pendingExternalBrowserUrl)
+    }
+
+    @Test
+    fun openDocumentHandlesActivityCollaboraAndPdfWithNamedSlotBalanceAndUpdatesRestore() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // Put Space Lens on UPDATES so we also verify Updates room restoration on PDF/WOPI close
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        store.setSpaceScope(SpaceScope.UPDATES)
+        advanceUntilIdle()
+        assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
+
+        // 1. Open PDF from Activity FfiNotificationDocumentTarget (with attached discussionRoomId)
+        val pdfNotifTarget = DemoFixtureFactory.activityDocsNotifications()
+            .first { it.id == "notif-doc-pdf-1" }
+            .documentTarget!!
+        store.openDocument(
+            UnifiedDocumentTarget(
+                id = pdfNotifTarget.id,
+                kind = pdfNotifTarget.kind,
+                title = pdfNotifTarget.title,
+                url = pdfNotifTarget.url,
+                discussionRoomId = pdfNotifTarget.discussionRoomId,
+            ),
+            isTablet = true,
+        )
+        advanceUntilIdle()
+        assertEquals("doc-pdf-charter", store.uiState.value.activePdfDocument?.documentId)
+        assertNotNull(store.uiState.value.activePdfDocument?.cached)
+        assertEquals("https://example.org/spaces/climate-lab/posts/charter-pdf", store.uiState.value.activePdfDocument?.safeOpenInBrowserUrl)
+        assertTrue(gateway.activeRoomInterestSlots.isEmpty())
+
+        // Toggle PDF Discussion -> sets named slot "pdf:doc-pdf-charter"
+        store.togglePdfDiscussion(isCompact = false)
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.activePdfDocument?.showDiscussion == true)
+        assertEquals(
+            "room-doc-discussion" to FfiRoomKind.COMMENTS,
+            gateway.activeRoomInterestSlots[pdfRoomInterestSlot("doc-pdf-charter")],
+        )
+
+        // Close PDF -> clears "pdf:doc-pdf-charter" and restores SpaceScope.UPDATES!
+        store.closePdfDocument()
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activePdfDocument)
+        assertNull(gateway.activeRoomInterestSlots[pdfRoomInterestSlot("doc-pdf-charter")])
+        assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
+
+        // 2. Open Collabora Office from Activity FfiNotificationDocumentTarget (with discussionRoomId)
+        val officeNotifTarget = DemoFixtureFactory.activityDocsNotifications()
+            .first { it.id == "notif-doc-office-1" }
+            .documentTarget!!
+        store.openDocument(
+            UnifiedDocumentTarget(
+                id = officeNotifTarget.id,
+                kind = officeNotifTarget.kind,
+                title = officeNotifTarget.title,
+                url = officeNotifTarget.url,
+                discussionRoomId = officeNotifTarget.discussionRoomId,
+            ),
+            isTablet = true,
+        )
+        runCurrent()
+        assertEquals("doc-office-budget", store.uiState.value.activeWopiDocument?.documentId)
+        assertEquals("room-doc-discussion", store.uiState.value.activeWopiDocument?.discussionRoomId)
+        store.toggleWopiDiscussion(isCompact = false)
+        runCurrent()
+        assertEquals(
+            "room-doc-discussion" to FfiRoomKind.COMMENTS,
+            gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")],
+        )
+        store.closeWopiDocument()
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activeWopiDocument)
+        assertNull(gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")])
+        assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
+    }
+
+    @Test
+    fun autolinkExtractorDetectsClickableUrlsWithBalancedParensAndStripsTrailingPunctuation() {
+        val comment = "Please review https://example.org/spaces/climate-lab/pdf/charter.pdf, " +
+            "https://alkem.io/docs_(v2) and (https://alkem.io/posts/123_(draft))!"
+        val urls = extractAutolinkUrls(comment)
+        assertEquals(
+            listOf(
+                "https://example.org/spaces/climate-lab/pdf/charter.pdf",
+                "https://alkem.io/docs_(v2)",
+                "https://alkem.io/posts/123_(draft)",
+            ),
+            urls,
+        )
+        assertTrue(extractAutolinkUrls("Plain comment without links.").isEmpty())
+    }
+
+    @Test
+    fun concurrentSameSlotRoomInterestOpenSerializesWithoutStaleClear() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        val firstGate = CompletableDeferred<Unit>()
+        gateway.acquireRoomInterestGate = firstGate
+        store.openDiscussionRoom(
+            roomId = "room-first",
+            kind = FfiRoomKind.COMMENTS,
+            title = "First",
+            ownerTag = "post",
+            slot = ROOM_INTEREST_SLOT_MAIN,
+        )
+        runCurrent()
+
+        // While first open is suspended inside setRoomInterestSlot, replace the same slot with room-second
+        store.openDiscussionRoom(
+            roomId = "room-second",
+            kind = FfiRoomKind.COMMENTS,
+            title = "Second",
+            ownerTag = "post",
+            slot = ROOM_INTEREST_SLOT_MAIN,
+        )
+        runCurrent()
+        firstGate.complete(Unit)
+        advanceUntilIdle()
+
+        // Must NEVER emit a null clear on "main" while room-second owns it, and final owner must be room-second!
+        val mainCalls = gateway.roomInterestSlotCalls.filter { it.first == ROOM_INTEREST_SLOT_MAIN }
+        assertFalse(
+            "Same-slot replacement must not emit stale null clear: $mainCalls",
+            mainCalls.any { it.second == null },
+        )
+        assertEquals(
+            "room-second" to FfiRoomKind.COMMENTS,
+            gateway.activeRoomInterestSlots[ROOM_INTEREST_SLOT_MAIN],
+        )
+        assertEquals("room-second", store.uiState.value.activeDiscussion?.roomId)
+    }
+
+    @Test
+    fun switchingFromWopiToPdfTearsDownWopiRefreshAndClearsWopiSlot() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true).apply {
+            wopiExpiresOffsetMs = 240_000L
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.openWopiDocument(
+            documentId = "doc-office-budget",
+            title = "Budget.xlsx",
+            docType = DocumentKind.OFFICE_SHEET,
+            discussionRoomId = "room-doc-discussion",
+        )
+        runCurrent()
+        store.toggleWopiDiscussion(isCompact = false)
+        runCurrent()
+        assertEquals(1, gateway.wopiOpenCalls.size)
+        assertNotNull(gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")])
+
+        // Switch directly from WOPI to Native PDF
+        store.openPdfDocument(
+            documentId = "doc-pdf-charter",
+            title = "Charter.pdf",
+            discussionRoomId = "room-doc-discussion",
+        )
+        runCurrent()
+
+        assertNull(store.uiState.value.activeWopiDocument)
+        assertEquals("doc-pdf-charter", store.uiState.value.activePdfDocument?.documentId)
+        assertNull(gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")])
+
+        // Advance past the old WOPI refresh deadline -> cancelled WOPI refresh must NOT fire!
+        advanceTimeBy(300_000L)
+        runCurrent()
+        assertEquals("Cancelled WOPI refresh must not fire after switch to PDF", 1, gateway.wopiOpenCalls.size)
+    }
+
+    @Test
+    fun openLinkInsidePdfOrWopiDiscussionDismissesFullScreenViewerBeforeNavigating() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Open PDF + Discussion, then tap a Chat link -> closes PDF viewer & clears slot before opening Chat
+        store.openPdfDocument(
+            documentId = "doc-pdf-charter",
+            title = "Charter.pdf",
+            discussionRoomId = "room-doc-discussion",
+        )
+        advanceUntilIdle()
+        store.togglePdfDiscussion(isCompact = false)
+        advanceUntilIdle()
+        assertNotNull(store.uiState.value.activePdfDocument)
+
+        gateway.resolveAlkemioLinkOverride = { FfiAlkemioLinkTarget.Chat(roomId = "room-design") }
+        store.openLink("https://example.org/chat/room-design", isTablet = true)
+        advanceUntilIdle()
+        assertNull("PDF overlay must close when navigating to Chat", store.uiState.value.activePdfDocument)
+        assertNull(gateway.activeRoomInterestSlots[pdfRoomInterestSlot("doc-pdf-charter")])
+        assertEquals("room-design", store.uiState.value.selectedRoomId)
+
+        // 2. Open WOPI viewer, then tap a Space link -> closes WOPI viewer before navigating to Space
+        store.openWopiDocument(
+            documentId = "doc-office-budget",
+            title = "Budget.xlsx",
+            docType = DocumentKind.OFFICE_SHEET,
+        )
+        runCurrent()
+        assertNotNull(store.uiState.value.activeWopiDocument)
+
+        gateway.resolveAlkemioLinkOverride = {
+            FfiAlkemioLinkTarget.Space(
+                spaceId = "space-open-energy",
+                title = "Open Energy Transition",
+                url = "https://example.org/spaces/open-energy",
+            )
+        }
+        store.openLink("https://example.org/spaces/open-energy", isTablet = true)
+        advanceUntilIdle()
+        assertNull("WOPI overlay must close when navigating to Space", store.uiState.value.activeWopiDocument)
+        assertEquals("space-open-energy", store.uiState.value.activeSpaceLensId)
+    }
+
+    @Test
+    fun rustFallbackContractHelpersMatchRustRulesExactly() {
+        val now = 1_000_000L
+        // computeWopiRefreshDelayMs parity
+        assertNull(RustSpacesContractHelpers.computeWopiRefreshDelayMs(now + 120_000L, now))
+        assertEquals(300_000uL, RustSpacesContractHelpers.computeWopiRefreshDelayMs(now + 600_000L, now))
+        assertEquals(2_400_000uL, RustSpacesContractHelpers.computeWopiRefreshDelayMs(now + 3_600_000L, now))
+
+        // safeWopiBrowserUrl & PDF safeOpenInBrowserUrl parity
+        assertNull(RustSpacesContractHelpers.safeWopiBrowserUrl("https://user:pass@example.org/doc", ""))
+        assertNull(RustSpacesContractHelpers.safeWopiBrowserUrl("http://example.org/doc", ""))
+        assertEquals(
+            "http://127.0.0.1:8080/doc",
+            RustSpacesContractHelpers.safeWopiBrowserUrl("http://127.0.0.1:8080/doc", ""),
+        )
+        assertNull(RustSpacesContractHelpers.safeWopiBrowserUrl("https://example.org/doc?access_token=abc", ""))
+        assertEquals(
+            "https://example.org/doc?custom_access_token=ok",
+            RustSpacesContractHelpers.safeWopiBrowserUrl("https://example.org/doc?custom_access_token=ok", ""),
+        )
+        val unsafePdf = ActivePdfDocumentState(
+            documentId = "doc-1",
+            title = "Bad.pdf",
+            browserUrl = "http://example.org/plain.pdf",
+        )
+        assertNull("PDF Open in browser must reject non-loopback HTTP via Rust policy", unsafePdf.safeOpenInBrowserUrl)
+
+        // evaluatePollSelection single-choice clamp parity
+        val singleClamped = RustSpacesContractHelpers.evaluatePollSelection(
+            minChoices = 3u,
+            maxChoices = 5u,
+            allowsMultiple = false,
+            selectedCount = 1u,
+        )
+        assertEquals(1u, singleClamped.effectiveMin)
+        assertEquals(1u, singleClamped.effectiveMax)
+        assertTrue(singleClamped.canSubmit)
     }
 }

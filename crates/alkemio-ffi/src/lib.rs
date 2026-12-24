@@ -4,14 +4,15 @@ mod collab;
 pub use collab::{FfiDocumentCard, FfiDocumentEventListener, FfiDocumentInfo, FfiMemoSession};
 mod spaces;
 pub use spaces::{
-    FfiContinueWorkingItem, FfiEventContentView, FfiGalleryImageView, FfiJoiningSpacePreview,
-    FfiLinkContentView, FfiPollContentView, FfiPollOptionItem, FfiPollStatus, FfiPostCan,
+    FfiAlkemioLinkTarget, FfiCachedPdfDocument, FfiContinueWorkingItem, FfiEventContentView,
+    FfiGalleryImageView, FfiJoiningSpacePreview, FfiLinkContentView, FfiPollChoiceHintKind,
+    FfiPollContentView, FfiPollOptionItem, FfiPollSelectionEvaluation, FfiPollStatus, FfiPostCan,
     FfiPostContentKind, FfiPostItem, FfiPostOrder, FfiPostPage, FfiPostRoomRef, FfiPostStatus,
-    FfiSpaceActivityItem, FfiSpaceActivityPage, FfiSpaceActorSummary, FfiSpaceAudience,
-    FfiSpaceCan, FfiSpaceDetail, FfiSpaceDocumentSummary, FfiSpaceDocumentType, FfiSpaceKind,
+    FfiResolvedDocumentTarget, FfiSpaceActivityItem, FfiSpaceActivityPage, FfiSpaceActorSummary,
+    FfiSpaceAudience, FfiSpaceCan, FfiSpaceDetail, FfiSpaceDocumentSummary, FfiSpaceKind,
     FfiSpaceLensState, FfiSpaceMemberItem, FfiSpaceMemberPage, FfiSpaceMembershipStatus,
     FfiSpaceMembershipSummary, FfiSpaceStage, FfiSpaceStatus, FfiSpaceSummary,
-    FfiWopiDocumentSession, FfiWorkObjectKind,
+    FfiWopiDocumentSession, FfiWopiNavigationDecision, FfiWorkObjectKind,
 };
 
 use std::path::PathBuf;
@@ -21,22 +22,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_auth::{OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use alkemio_domain::{
-    AccountPrivacySettings, ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile,
-    AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
-    AppearancePreference, BadgeSummary, BreadcrumbItem, CallConnectionState, CallLayoutMode,
-    CallLayoutTransition, CallParticipantView, CallSessionView, CallSurfaceMode, ChatFilter,
-    ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary, ContainerKind, DocumentKind,
-    DomainError, DomainResult, Draft, EmojiEntry, EmojiShortcodeQuery, HierarchyNode,
-    HierarchyScope, InlineSpan, LiveKitJoinCredentials, MediaKind, MediaVariant, MentionCandidate,
-    MentionQuery, MentionSpan, Mentions, MessageBody, MessageContent, MessageId, MessageReader,
-    NotificationDecision, NotificationDocumentTarget, NotificationPolicyInput, NotificationScope,
-    NotificationSound, OutboxItem, PresenceState, PreservedLinkSpan, ProfileVisibility,
-    PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup,
-    ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
-    ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, SearchHit,
-    SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem, SharedContentKind,
-    SyncStatus, TimelineItem, UpdateActorProfileInput, UrlPreview, UserContactPolicy,
-    UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room,
+    AccountPrivacySettings, ActivityBriefingSection, ActorCapabilities, ActorId, ActorKind,
+    ActorLink, ActorProfile, AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage,
+    AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary, BreadcrumbItem,
+    CallConnectionState, CallLayoutMode, CallLayoutTransition, CallParticipantView,
+    CallSessionView, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind,
+    ChatFolderSummary, ContainerKind, DocumentKind, DomainError, DomainResult, Draft, EmojiEntry,
+    EmojiShortcodeQuery, HierarchyNode, HierarchyScope, InlineSpan, InvitationAction,
+    LiveKitJoinCredentials, MediaKind, MediaVariant, MentionCandidate, MentionQuery, MentionSpan,
+    Mentions, MessageBody, MessageContent, MessageId, MessageReader, NotificationDecision,
+    NotificationDocumentTarget, NotificationPolicyInput, NotificationScope, NotificationSound,
+    OutboxItem, PresenceState, PreservedLinkSpan, ProfileVisibility, PushRouteTarget,
+    PushTransport, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RichBlock,
+    RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, ScreenShareCapabilities,
+    ScreenShareOptimization, ScreenShareOptions, SearchHit, SendKeyBehavior, SendState,
+    SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
+    UpdateActorProfileInput, UrlPreview, UserContactPolicy, UserDirectoryEntry,
+    can_start_call_in_room as domain_can_start_call_in_room,
     check_markdown_link_ranges as domain_check_link_ranges,
     check_markdown_prose_ranges as domain_check_prose_ranges, classify_push_url,
     compute_avatar_color_index as domain_compute_avatar_color_index,
@@ -607,6 +609,8 @@ pub struct FfiNotificationDocumentTarget {
     pub kind: DocumentKind,
     pub title: String,
     pub url: Option<String>,
+    #[uniffi(default = None)]
+    pub discussion_room_id: Option<String>,
 }
 
 impl From<NotificationDocumentTarget> for FfiNotificationDocumentTarget {
@@ -616,6 +620,45 @@ impl From<NotificationDocumentTarget> for FfiNotificationDocumentTarget {
             kind: t.kind,
             title: t.title,
             url: t.url,
+            discussion_room_id: t.discussion_room_id.map(|r| r.0.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInvitationAction {
+    pub request_id: String,
+    pub space_id: Option<String>,
+    pub accept_event: String,
+    pub reject_event: String,
+}
+
+impl From<InvitationAction> for FfiInvitationAction {
+    fn from(a: InvitationAction) -> Self {
+        Self {
+            request_id: a.request_id.to_string(),
+            space_id: a.space_id.map(|id| id.to_string()),
+            accept_event: a.accept_event,
+            reject_event: a.reject_event,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiActivityBriefingSection {
+    NeedsYou,
+    Moved,
+    StillOpen,
+    Earlier,
+}
+
+impl From<ActivityBriefingSection> for FfiActivityBriefingSection {
+    fn from(s: ActivityBriefingSection) -> Self {
+        match s {
+            ActivityBriefingSection::NeedsYou => Self::NeedsYou,
+            ActivityBriefingSection::Moved => Self::Moved,
+            ActivityBriefingSection::StillOpen => Self::StillOpen,
+            ActivityBriefingSection::Earlier => Self::Earlier,
         }
     }
 }
@@ -646,6 +689,9 @@ pub struct FfiAlkemioNotificationItem {
     pub target_post_id: Option<String>,
     #[uniffi(default = None)]
     pub target_request_id: Option<String>,
+    #[uniffi(default = None)]
+    pub invitation_action: Option<FfiInvitationAction>,
+    pub briefing_section: FfiActivityBriefingSection,
 }
 
 impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
@@ -669,6 +715,8 @@ impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
             target_space_id: n.target_space_id.map(|id| id.to_string()),
             target_post_id: n.target_post_id.map(|id| id.to_string()),
             target_request_id: n.target_request_id.map(|id| id.to_string()),
+            invitation_action: n.invitation_action.map(Into::into),
+            briefing_section: n.briefing_section.into(),
         }
     }
 }

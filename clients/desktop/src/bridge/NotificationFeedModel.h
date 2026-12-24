@@ -3,12 +3,20 @@
 #include "bridge/BackendTypes.h"
 
 #include <QAbstractListModel>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QVariantList>
+#include <QVariantMap>
 #include <QVector>
 #include <optional>
 
 namespace alkemio::bridge {
 
-/// Alkemio In-App Notifications Feed model (Slice 4 / WP-UI4 & ADR-0016 Activity master-detail).
+/// Model backing the Alkemio Activity / Notifications pane (`ADR-0016` + `ADR-0018` finite briefing).
+/// Delegates section classification (`needs_you`, `moved`, `still_open`, `earlier`) directly to
+/// Rust `classify_activity_briefing_section` and renders invitation CTAs strictly from Rust's
+/// authoritative `has_invitation_action` / `invitation_*` fields.
 class NotificationFeedModel final : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
@@ -41,12 +49,17 @@ public:
         DocumentKindRole,
         DocumentTitleRole,
         DocumentUrlRole,
+        DocumentDiscussionRoomIdRole,
         TargetRoomIdRole,
         TargetMessageIdRole,
         TargetSpaceIdRole,
         TargetPostIdRole,
         TargetRequestIdRole,
-        RequestAvailableEventsRole,
+        HasInvitationActionRole,
+        InvitationRequestIdRole,
+        InvitationSpaceIdRole,
+        InvitationAcceptEventRole,
+        InvitationRejectEventRole,
         SectionBucketRole,
     };
 
@@ -68,11 +81,9 @@ public:
     QStringList needsYouIds() const { return m_needsYouIds; }
     int needsYouCount() const { return static_cast<int>(m_needsYouIds.size()); }
 
-    static bool isActionableSpaceInvitationKind(const QString &kind);
     static bool isActionableSpaceInvitation(const AlkemioNotificationItemDto &item);
     static QString classifyBucket(const AlkemioNotificationItemDto &item);
     static QVariantMap itemToVariantMap(const AlkemioNotificationItemDto &item);
-    bool isRequestSettled(const QString &requestId) const;
     bool isItemActionableSpaceInvitation(const AlkemioNotificationItemDto &item) const;
     QString classifyBucketForItem(const AlkemioNotificationItemDto &item) const;
     QVariantMap itemToVariantMapForModel(const AlkemioNotificationItemDto &item) const;
@@ -85,8 +96,8 @@ public:
     void markIdsReadLocally(const QStringList &ids);
     void markIdsUnreadLocally(const QStringList &ids);
     void markRequestRespondedLocally(const QString &requestId);
-    void markRequestSettled(const QString &requestId);
-    void markRequestsSettled(const QStringList &requestIds);
+    void markPollVotedLocally(const QString &postId);
+    void markQueueItemCompletedLocally(const QString &notificationId);
     void clear();
     QStringList allUnreadIds() const;
 
@@ -116,7 +127,8 @@ private:
     QVariantList m_briefingEntries;
     QStringList m_needsYouIds;
     QSet<QString> m_respondedRequestIds;
-    QSet<QString> m_settledRequestIds;
+    QSet<QString> m_votedPollPostIds;
+    QSet<QString> m_completedQueueItemIds;
     int m_unreadCount = 0;
     QString m_endCursor;
     bool m_hasNextPage = false;

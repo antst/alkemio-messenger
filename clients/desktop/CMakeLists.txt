@@ -27,6 +27,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
     Multimedia
 )
 find_package(Qt6 6.8 QUIET COMPONENTS WebEngineQuick)
+find_package(Qt6 6.8 QUIET COMPONENTS Pdf)
 
 if(UNIX AND NOT APPLE)
     find_package(Qt6 6.8 REQUIRED COMPONENTS DBus)
@@ -96,6 +97,10 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/WopiOriginPolicy.cpp
     src/bridge/WopiDocumentController.h
     src/bridge/WopiDocumentController.cpp
+    src/bridge/PdfDocumentController.h
+    src/bridge/PdfDocumentController.cpp
+    src/bridge/PdfPageImageProvider.h
+    src/bridge/PdfPageImageProvider.cpp
     src/bridge/DocumentDiscussionController.h
     src/bridge/DocumentDiscussionController.cpp
     src/board/AkdlDecoder.h
@@ -141,6 +146,14 @@ if(Qt6WebEngineQuick_FOUND)
     target_link_libraries(alkemio_desktop_core PUBLIC Qt6::WebEngineQuick)
 else()
     message(STATUS "Qt6WebEngineQuick not found; building Collabora WOPI fallback host (with live attached Discussion drawer)")
+endif()
+
+if(Qt6Pdf_FOUND)
+    message(STATUS "Enabling Qt6::Pdf native PDF page renderer")
+    target_compile_definitions(alkemio_desktop_core PUBLIC ALKEMIO_HAS_QT_PDF=1)
+    target_link_libraries(alkemio_desktop_core PUBLIC Qt6::Pdf)
+else()
+    message(STATUS "Qt6::Pdf not found; building native PDF viewer with Poppler/fallback page renderer")
 endif()
 
 if(UNIX AND NOT APPLE)
@@ -264,6 +277,7 @@ qt_add_qml_module(alkemio_clarity_qml
         qml/Clarity/ClarityCard.qml
         qml/Clarity/ClarityFlyout.qml
         qml/Clarity/ClarityDialog.qml
+        qml/Clarity/ClarityLinkText.qml
     RESOURCES
         resources/branding/alkemio-icon-512.png
         resources/branding/clarity-preview-card.svg
@@ -337,6 +351,7 @@ qt_add_qml_module(alkemio_app_qml
         qml/Documents/MemoEditorView.qml
         qml/Documents/WhiteboardWindow.qml
         qml/Documents/WopiDocumentWindow.qml
+        qml/Documents/PdfDocumentWindow.qml
         ${ALKEMIO_WOPI_HOST_QML}
         qml/Timeline/ComposerBar.qml
         qml/Timeline/EmojiPickerPopover.qml
@@ -414,6 +429,7 @@ set(CPACK_PACKAGE_HOMEPAGE_URL "https://alkem.io")
 set(CPACK_PACKAGE_CONTACT "Alkemio Engineering <dev@alkem.io>")
 set(CPACK_DEBIAN_PACKAGE_SECTION "net")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "poppler-utils")
 set(CPACK_WIX_UPGRADE_GUID "4D1A5F3E-8E94-4F6B-9B7C-A9F5C2D1E801")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "Alkemio Messenger")
 set(CPACK_NSIS_PACKAGE_NAME "Alkemio Messenger")

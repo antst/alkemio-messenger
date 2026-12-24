@@ -60,9 +60,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.SpaceScope
+import io.alkem.messenger.core.evaluatePoll
+import io.alkem.messenger.core.formatPollChoiceHint
 import io.alkem.messenger.core.formatPollVotesCount
 import io.alkem.messenger.core.formatResponsesCount
-import io.alkem.messenger.core.isPollSelectionValid
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -71,7 +72,9 @@ import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatDatePill
+import io.alkem.messenger.ui.timeline.LinkifiedText
 import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
+import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiPollContentView
 import uniffi.alkemio_ffi.FfiPollStatus
 import uniffi.alkemio_ffi.FfiPostContentKind
@@ -79,7 +82,6 @@ import uniffi.alkemio_ffi.FfiPostItem
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiSpaceDetail
 import uniffi.alkemio_ffi.FfiSpaceDocumentSummary
-import uniffi.alkemio_ffi.FfiSpaceDocumentType
 import uniffi.alkemio_ffi.FfiSpaceMemberItem
 import uniffi.alkemio_ffi.FfiSpaceMembershipStatus
 import uniffi.alkemio_ffi.FfiTimelineItem
@@ -113,6 +115,7 @@ fun SpaceLensWorkspace(
     onTogglePollOption: (String, String) -> Unit,
     onSubmitPollVote: (String) -> Unit,
     onOpenDocument: (FfiSpaceDocumentSummary, String?, String?, String?) -> Unit,
+    onOpenLink: (String) -> Unit = {},
     onOpenComments: (FfiPostItem) -> Unit,
     onQuoteInDiscussion: (String, FfiPostItem) -> Unit,
     onCloseDiscussion: () -> Unit,
@@ -307,7 +310,7 @@ fun SpaceLensWorkspace(
                         onOpenComments = { onOpenComments(activePost) },
                         onQuoteInDiscussion = { excerpt -> onQuoteInDiscussion(excerpt, activePost) },
                         onSelectSpaceLens = onSelectSpaceLens,
-                        onOpenExternalUrl = { url -> openSafeBrowserUrl(context, url) },
+                        onOpenLink = onOpenLink,
                         modifier = Modifier.weight(1f),
                     )
                 } else {
@@ -453,6 +456,7 @@ fun SpaceLensWorkspace(
                                     showHeader = false,
                                     showCloseButton = false,
                                     onClose = {},
+                                    onOpenLink = onOpenLink,
                                     onComposerTextChanged = onDiscussionComposerChanged,
                                     onSend = onSendDiscussionMessage,
                                     onToggleReaction = onToggleDiscussionReaction,
@@ -533,7 +537,7 @@ fun SpaceLensWorkspace(
                                         onOpenComments = { onOpenComments(post) },
                                         onQuoteInDiscussion = { excerpt -> onQuoteInDiscussion(excerpt, post) },
                                         onSelectSpaceLens = onSelectSpaceLens,
-                                        onOpenExternalUrl = { url -> openSafeBrowserUrl(context, url) },
+                                        onOpenLink = onOpenLink,
                                     )
                                 }
                             }
@@ -544,7 +548,7 @@ fun SpaceLensWorkspace(
 
             // Tablet docked right-hand Discussion column (for Post / Response comments)
             val dockedDiscussion = uiState.activeDiscussion?.takeIf {
-                !isCompact && it.ownerTag != "updates" && it.ownerTag != "wopi"
+                !isCompact && it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
             }
             if (dockedDiscussion != null) {
                 VerticalDivider(color = colors.separator)
@@ -554,6 +558,7 @@ fun SpaceLensWorkspace(
                     showHeader = true,
                     showCloseButton = true,
                     onClose = onCloseDiscussion,
+                    onOpenLink = onOpenLink,
                     onComposerTextChanged = onDiscussionComposerChanged,
                     onSend = onSendDiscussionMessage,
                     onToggleReaction = onToggleDiscussionReaction,
@@ -644,7 +649,7 @@ fun SpaceLensWorkspace(
 
         // Phone 3-step height bottom sheet for Post / Response Discussion (zero seam, ime/nav padded)
         val phoneDiscussion = uiState.activeDiscussion?.takeIf {
-            isCompact && uiState.showPhoneDiscussionSheet && it.ownerTag != "updates" && it.ownerTag != "wopi"
+            isCompact && uiState.showPhoneDiscussionSheet && it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
         }
         if (phoneDiscussion != null) {
             PhoneDiscussionBottomSheet(
@@ -652,6 +657,7 @@ fun SpaceLensWorkspace(
                 mediaPathCache = uiState.mediaPathCache,
                 initialDetentIndex = uiState.phoneDiscussionDetentIndex,
                 onDismiss = { onSetPhoneDiscussionSheetVisible(false) },
+                onOpenLink = onOpenLink,
                 onComposerTextChanged = onDiscussionComposerChanged,
                 onSend = onSendDiscussionMessage,
                 onToggleReaction = onToggleDiscussionReaction,
@@ -707,7 +713,7 @@ private fun SpacePostCard(
     onOpenComments: () -> Unit,
     onQuoteInDiscussion: (String) -> Unit,
     onSelectSpaceLens: (String) -> Unit,
-    onOpenExternalUrl: (String) -> Unit,
+    onOpenLink: (String) -> Unit,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
@@ -772,12 +778,13 @@ private fun SpacePostCard(
         )
         val previewText = post.tagline?.takeIf { it.isNotBlank() } ?: post.description?.takeIf { it.isNotBlank() }
         if (!previewText.isNullOrBlank()) {
-            Text(
+            LinkifiedText(
                 text = previewText,
                 style = type.secondary,
                 color = colors.textSecondary,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
+                onOpenLink = onOpenLink,
             )
         }
 
@@ -845,7 +852,7 @@ private fun SpacePostCard(
                     .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                     .background(colors.surfaceCanvas)
                     .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
-                    .clickable { onOpenExternalUrl(link.url) }
+                    .clickable { onOpenLink(link.url) }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 ClarityIconView(
@@ -1017,7 +1024,8 @@ fun PollCardModule(
     val hasVoted = poll.myVotes.isNotEmpty()
     val isClosed = poll.status == FfiPollStatus.CLOSED
     val showPercentages = hasVoted || isClosed
-    val validToSubmit = !isClosed && canVote && !isSubmitting && isPollSelectionValid(poll, activeSelection)
+    val pollEval = evaluatePoll(poll, activeSelection)
+    val validToSubmit = !isClosed && canVote && !isSubmitting && pollEval.canSubmit
     val hasUnsavedDraft = draftSelection != null && draftSelection != poll.myVotes.toSet()
 
     Column(
@@ -1111,17 +1119,11 @@ fun PollCardModule(
             modifier = Modifier.fillMaxWidth(),
         ) {
             val votesText = poll.totalVotes?.let { formatPollVotesCount(it) }
+            val choiceHint = if (!isClosed) formatPollChoiceHint(pollEval) else null
             val metaText = buildList {
                 if (hasVoted && !hasUnsavedDraft) add(ClarityStrings.spacesPollVoted)
                 if (votesText != null) add(votesText)
-                if (!isClosed && poll.allowsMultiple) {
-                    val minC = poll.minChoices.coerceAtLeast(1u)
-                    if (poll.maxChoices == 0u) {
-                        add("Choose at least $minC")
-                    } else if (poll.maxChoices > 1u) {
-                        add("Choose $minC–${poll.maxChoices}")
-                    }
-                }
+                if (choiceHint != null) add(choiceHint)
             }.joinToString(" · ")
 
             Text(
@@ -1170,23 +1172,30 @@ fun SpaceDocumentBanner(
     val type = ClarityTheme.typography
     val shape = RoundedCornerShape(ClarityRadius.r6.dp)
     val icon = when (doc.docType) {
-        FfiSpaceDocumentType.MEMO -> ClarityIcon.DocMemo
-        FfiSpaceDocumentType.WHITEBOARD -> ClarityIcon.DocWhiteboard
-        FfiSpaceDocumentType.OFFICE_TEXT -> ClarityIcon.DocOfficeText
-        FfiSpaceDocumentType.OFFICE_SHEET -> ClarityIcon.DocOfficeSheet
-        FfiSpaceDocumentType.OFFICE_SLIDES -> ClarityIcon.DocOfficeSlides
-        FfiSpaceDocumentType.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
-        else -> ClarityIcon.ComposerFile
+        DocumentKind.MEMO -> ClarityIcon.DocMemo
+        DocumentKind.WHITEBOARD -> ClarityIcon.DocWhiteboard
+        DocumentKind.OFFICE_TEXT -> ClarityIcon.DocOfficeText
+        DocumentKind.OFFICE_SHEET -> ClarityIcon.DocOfficeSheet
+        DocumentKind.OFFICE_SLIDES -> ClarityIcon.DocOfficeSlides
+        DocumentKind.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
+        DocumentKind.PDF,
+        DocumentKind.OTHER,
+        -> ClarityIcon.ComposerFile
     }
     val typeLabel = when (doc.docType) {
-        FfiSpaceDocumentType.MEMO -> ClarityStrings.feedKindMemo
-        FfiSpaceDocumentType.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
-        FfiSpaceDocumentType.OFFICE_TEXT -> ClarityStrings.officeTypeText
-        FfiSpaceDocumentType.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
-        FfiSpaceDocumentType.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
-        FfiSpaceDocumentType.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
-        FfiSpaceDocumentType.PDF -> "PDF"
-        FfiSpaceDocumentType.OTHER -> ClarityStrings.officeTypeText
+        DocumentKind.MEMO -> ClarityStrings.feedKindMemo
+        DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
+        DocumentKind.OFFICE_TEXT -> ClarityStrings.officeTypeText
+        DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
+        DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
+        DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
+        DocumentKind.PDF -> ClarityStrings.pdfKindLabel
+        DocumentKind.OTHER -> ClarityStrings.officeTypeText
+    }
+    val openLabel = if (doc.docType == DocumentKind.PDF) {
+        ClarityStrings.pdfOpenDocument
+    } else {
+        ClarityStrings.officeOpenDocument
     }
 
     Row(
@@ -1225,7 +1234,7 @@ fun SpaceDocumentBanner(
             )
         }
         Text(
-            text = ClarityStrings.officeOpenDocument,
+            text = openLabel,
             style = type.caption.copy(fontWeight = FontWeight.SemiBold),
             color = colors.accent,
         )
@@ -1244,7 +1253,7 @@ private fun PostReaderOrReviewBody(
     onOpenComments: () -> Unit,
     onQuoteInDiscussion: (String) -> Unit,
     onSelectSpaceLens: (String) -> Unit,
-    onOpenExternalUrl: (String) -> Unit,
+    onOpenLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -1352,10 +1361,11 @@ private fun PostReaderOrReviewBody(
                         val body = activeResponse.description?.takeIf { it.isNotBlank() }
                             ?: activeResponse.tagline.orEmpty()
                         if (body.isNotBlank()) {
-                            Text(
+                            LinkifiedText(
                                 text = body,
                                 style = type.body,
                                 color = colors.textPrimary,
+                                onOpenLink = onOpenLink,
                             )
                         }
                         activeResponse.document?.let { doc ->
@@ -1404,10 +1414,11 @@ private fun PostReaderOrReviewBody(
             }
             val fullBody = post.description?.takeIf { it.isNotBlank() } ?: post.tagline.orEmpty()
             if (fullBody.isNotBlank()) {
-                Text(
+                LinkifiedText(
                     text = fullBody,
                     style = type.body,
                     color = colors.textPrimary,
+                    onOpenLink = onOpenLink,
                 )
             }
             post.poll?.let { poll ->
@@ -1424,7 +1435,7 @@ private fun PostReaderOrReviewBody(
                 SpaceDocumentBanner(doc = doc, onOpen = { onOpenDocument(doc) })
             }
             post.link?.let { link ->
-                OutlinedButton(onClick = { onOpenExternalUrl(link.url) }) {
+                OutlinedButton(onClick = { onOpenLink(link.url) }) {
                     ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.accent)
                     Spacer(Modifier.width(6.dp))
                     Text(text = link.title ?: link.url, color = colors.accent)

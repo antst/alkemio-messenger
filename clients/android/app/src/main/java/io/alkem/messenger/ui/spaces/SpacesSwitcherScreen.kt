@@ -264,6 +264,7 @@ private fun ContinueWorkingRow(
         FfiWorkObjectKind.MEMO -> ClarityIcon.DocMemo
         FfiWorkObjectKind.WHITEBOARD -> ClarityIcon.DocWhiteboard
         FfiWorkObjectKind.OFFICE_DOC -> ClarityIcon.DocOfficeText
+        FfiWorkObjectKind.PDF -> ClarityIcon.ComposerFile
     }
     val kindLabel = when (item.kind) {
         FfiWorkObjectKind.SPACE -> ClarityStrings.spacesTitle
@@ -272,6 +273,7 @@ private fun ContinueWorkingRow(
         FfiWorkObjectKind.MEMO -> ClarityStrings.feedKindMemo
         FfiWorkObjectKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
         FfiWorkObjectKind.OFFICE_DOC -> ClarityStrings.officeTypeText
+        FfiWorkObjectKind.PDF -> ClarityStrings.pdfKindLabel
     }
 
     Row(

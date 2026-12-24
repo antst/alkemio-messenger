@@ -132,6 +132,47 @@ int main() {
     assert(unauthWopi.error.has_error);
     assert(unauthWopi.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
 
+    // WP-M7-1c: Unified link router, PDF fetch, named RoomInterest slots & DRY helpers
+    assert(!client->set_room_interest_slot("main", "", alkemio::cpp_bridge::CppRoomKind::Comments).error.has_error);
+    assert(!client->clear_all_room_interest_slots().error.has_error);
+    auto extLink = client->resolve_alkemio_link_json("https://example.org/docs");
+    assert(!extLink.error.has_error);
+    assert(std::string(extLink.value).find("\"external_url\"") != std::string::npos);
+    auto chatLink = client->resolve_alkemio_link_json("https://alkem.io/?chat=00000000-0000-0000-0000-000000000001");
+    assert(!chatLink.error.has_error);
+    assert(std::string(chatLink.value).find("\"chat\"") != std::string::npos);
+    auto unauthPdf = client->fetch_document_pdf_json("00000000-0000-0000-0000-000000000001");
+    assert(unauthPdf.error.has_error);
+    assert(unauthPdf.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    auto pollEval = alkemio::cpp_bridge::evaluate_poll_selection(2, 0, true, 3);
+    assert(pollEval.can_submit && pollEval.effective_max == 0 &&
+           pollEval.hint_kind == alkemio::cpp_bridge::CppPollChoiceHintKind::AtLeast);
+    assert(alkemio::cpp_bridge::evaluate_wopi_navigation(
+               "https://office.alkem.io/cool.html",
+               "https://office.alkem.io/frame",
+               true,
+               false) == alkemio::cpp_bridge::CppWopiNavigationDecision::AllowInFrame);
+    assert(alkemio::cpp_bridge::compute_wopi_refresh_delay_ms(3'600'000, 0) == 2'400'000);
+    assert(alkemio::cpp_bridge::safe_wopi_browser_url(
+               "https://alkem.io/coastal/doc",
+               "https://office.alkem.io/cool.html") == "https://alkem.io/coastal/doc");
+    alkemio::cpp_bridge::CppAlkemioNotificationItem notif{};
+    notif.id = "00000000-0000-0000-0000-000000000010";
+    notif.category = "SPACES";
+    notif.kind = "callout_opened";
+    notif.is_read = true;
+    rust::Vec<rust::String> emptyIds;
+    rust::Slice<const rust::String> emptySlice(emptyIds.data(), emptyIds.size());
+    assert(alkemio::cpp_bridge::classify_activity_briefing_section(
+               notif, emptySlice, emptySlice, emptySlice) ==
+           alkemio::cpp_bridge::CppActivityBriefingSection::StillOpen);
+    rust::Vec<rust::String> doneIds;
+    doneIds.push_back(notif.id);
+    rust::Slice<const rust::String> doneSlice(doneIds.data(), doneIds.size());
+    assert(alkemio::cpp_bridge::classify_activity_briefing_section(
+               notif, emptySlice, emptySlice, doneSlice) ==
+           alkemio::cpp_bridge::CppActivityBriefingSection::Earlier);
+
     client->cancel_login();
     auto wait = std::async(std::launch::async, [&] {
         return client->wait_document_change(*documentEvents.events, 5000);

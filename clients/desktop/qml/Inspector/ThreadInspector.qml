@@ -145,16 +145,20 @@ Rectangle {
                             }
                         }
 
-                        Text {
+                        ClarityLinkText {
                             Layout.fillWidth: true
-                            text: (root.rootMsg && root.rootMsg.bodyPlain && root.rootMsg.bodyPlain.length > 0)
-                                  ? root.rootMsg.bodyPlain
-                                  : "clarity-qt-walkthrough.mp4"
+                            plainText: (root.rootMsg && root.rootMsg.bodyPlain && root.rootMsg.bodyPlain.length > 0)
+                                       ? root.rootMsg.bodyPlain
+                                       : "clarity-qt-walkthrough.mp4"
                             color: ClarityTokens.textSecondary
                             font.pixelSize: ClarityTokens.fontSize_bodySmall
-                            wrapMode: Text.Wrap
                             maximumLineCount: 3
                             elide: Text.ElideRight
+                            onLinkClicked: (url) => {
+                                if (root.appController && typeof root.appController.openLink === "function") {
+                                    root.appController.openLink(url)
+                                }
+                            }
                         }
                     }
                 }
@@ -228,16 +232,20 @@ Rectangle {
                             Item { Layout.fillWidth: true }
                         }
 
-                        // Rich text body
-                        Text {
+                        // Rich text body with clickable autolinks
+                        ClarityLinkText {
                             visible: replyRow.bodyPlain.length > 0
                             Layout.fillWidth: true
-                            text: replyRow.bodyPlain
+                            plainText: replyRow.bodyPlain
                             color: ClarityTokens.textPrimary
                             font.pixelSize: ClarityTokens.fontSize_bodySmall
                             lineHeight: ClarityTokens.lineHeight_bodySmall
                             lineHeightMode: Text.FixedHeight
-                            wrapMode: Text.Wrap
+                            onLinkClicked: (url) => {
+                                if (root.appController && typeof root.appController.openLink === "function") {
+                                    root.appController.openLink(url)
+                                }
+                            }
                         }
 
                         // Inline Image / Video / Audio / File card (respects inspector column width with zero crop!)

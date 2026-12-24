@@ -48,7 +48,8 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
                     kind: .memo,
                     title: "Q3 Launch Plan",
                     url: "https://alkem.io/memo/11111111-1111-1111-1111-111111111111"
-                )
+                ),
+                briefingSection: .needsYou
             ),
             FfiAlkemioNotificationItem(
                 id: "notif-board-2",
@@ -68,7 +69,8 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
                     kind: .whiteboard,
                     title: "Sync Architecture Map",
                     url: "https://alkem.io/board/22222222-2222-2222-2222-222222222222"
-                )
+                ),
+                briefingSection: .moved
             ),
             FfiAlkemioNotificationItem(
                 id: "notif-space-3",
@@ -83,7 +85,8 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
                 isRead: true,
                 createdAtMs: 1_734_960_000_000,
                 browserUrl: "https://alkem.io/spaces/product-engineering/updates/42",
-                documentTarget: nil
+                documentTarget: nil,
+                briefingSection: .earlier
             ),
             FfiAlkemioNotificationItem(
                 id: "notif-invite-4",
@@ -98,7 +101,8 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
                 isRead: false,
                 createdAtMs: 1_734_920_000_000,
                 browserUrl: "https://alkem.io/spaces/design-systems/invitations",
-                documentTarget: nil
+                documentTarget: nil,
+                briefingSection: .moved
             ),
         ]
     }

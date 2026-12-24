@@ -2,6 +2,8 @@
 
 #include "bridge/BackendTypes.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QObject>
 #include <functional>
 #include <optional>
@@ -503,6 +505,35 @@ public:
                                      std::function<void(BackendResult<Unit>)> cb) {
         cb(BackendResult<Unit>::ok(Unit{}));
     }
+    virtual void setRoomInterestSlot(const QString & /*slot*/,
+                                     const QString & /*roomId*/,
+                                     RoomKind /*kind*/,
+                                     std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void clearAllRoomInterestSlots(std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void resolveAlkemioLinkJson(const QString &url,
+                                        std::function<void(BackendResult<QString>)> cb) {
+        const QJsonObject obj{
+            {QStringLiteral("kind"), QStringLiteral("external_url")},
+            {QStringLiteral("url"), url},
+        };
+        cb(BackendResult<QString>::ok(
+            QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact))));
+    }
+    virtual void resolveDocumentTargetJson(const QString & /*documentId*/,
+                                           std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("document target unavailable"), 0}));
+    }
+    virtual void fetchDocumentPdfJson(const QString & /*documentId*/,
+                                      std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("PDF viewer unavailable"), 0}));
+    }
+    virtual void seedActivityOfficeAndPdfForDemo() {}
     virtual void fetchRoomMessageContext(const QString & /*roomId*/,
                                          const QString & /*eventId*/,
                                          int /*limit*/,

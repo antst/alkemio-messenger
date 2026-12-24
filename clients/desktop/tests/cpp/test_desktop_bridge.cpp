@@ -8,6 +8,8 @@
 #include "bridge/UserFacingError.h"
 #include "bridge/WopiOriginPolicy.h"
 #include "bridge/WopiDocumentController.h"
+#include "bridge/PdfDocumentController.h"
+#include "bridge/PdfPageImageProvider.h"
 #include "bridge/DocumentDiscussionController.h"
 #include "bridge/WhiteboardDocumentController.h"
 #include "calls/CallVideoSurface.h"
@@ -4989,44 +4991,37 @@ private slots:
         QVERIFY(mock->lastMarkedNotificationReadIds().contains(QStringLiteral("notif-3")));
         QCOMPARE(ctrl.activityQueueTotal(), 1);
 
-        // 3b. Opus R3 #1: Exact server-go invitee allowlist (invitation_received + vc_invited ONLY;
-        //     read open invitations remain actionable so 1s dwell never hides Accept/Decline!).
-        auto makeInviteProbe = [](const QString &kind, bool isRead, const QString &reqId, const QString &spaceId, const QStringList &events) {
+        // 3b. WP-M7-1c DRY: Invitation actionability driven strictly by Rust's authoritative
+        //     `hasInvitationAction` + `invitationRequestId` + `invitationAcceptEvent` / `invitationRejectEvent`.
+        auto makeInviteProbe = [](bool hasAction, bool isRead, const QString &reqId, const QString &acceptEv, const QString &rejectEv) {
             AlkemioNotificationItemDto dto;
             dto.id = QStringLiteral("probe");
-            dto.kind = kind;
+            dto.kind = QStringLiteral("invitation_received");
             dto.isRead = isRead;
-            dto.targetRequestId = reqId;
-            dto.targetSpaceId = spaceId;
-            dto.requestAvailableEvents = events;
+            dto.hasInvitationAction = hasAction;
+            dto.invitationRequestId = reqId;
+            dto.invitationSpaceId = QStringLiteral("s1");
+            dto.invitationAcceptEvent = acceptEv;
+            dto.invitationRejectEvent = rejectEv;
             return dto;
         };
         QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("invitation_received"), false, QStringLiteral("r1"), QStringLiteral("s1"), {QStringLiteral("ACCEPT"), QStringLiteral("REJECT")})),
+                     makeInviteProbe(true, false, QStringLiteral("r1"), QStringLiteral("ACCEPT"), QStringLiteral("REJECT"))),
                  true);
         QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("invitation_received"), true, QStringLiteral("r1"), QStringLiteral("s1"), {QStringLiteral("ACCEPT"), QStringLiteral("REJECT")})),
+                     makeInviteProbe(true, true, QStringLiteral("r1"), QStringLiteral("ACCEPT"), QStringLiteral("REJECT"))),
                  true);
         QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("vc_invited"), false, QStringLiteral("r2"), QStringLiteral("s1"), {})),
-                 true);
-        QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("organization_invited_to_space"), false, QStringLiteral("r3"), QStringLiteral("s1"), {QStringLiteral("ACCEPT")})),
+                     makeInviteProbe(false, false, QStringLiteral("r2"), QStringLiteral("ACCEPT"), QStringLiteral("REJECT"))),
                  false);
         QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("space_admin_community_invitation_response"), false, QStringLiteral("r4"), QStringLiteral("s1"), {QStringLiteral("ACCEPT")})),
+                     makeInviteProbe(true, false, QString(), QStringLiteral("ACCEPT"), QStringLiteral("REJECT"))),
                  false);
         QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("organization_admin_associate_invitation_response"), false, QStringLiteral("r5"), QStringLiteral("s1"), {QStringLiteral("ACCEPT")})),
-                 false);
-        QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("invitation_received"), false, QString(), QStringLiteral("s1"), {QStringLiteral("ACCEPT")})),
-                 false);
-        QCOMPARE(NotificationFeedModel::isActionableSpaceInvitation(
-                     makeInviteProbe(QStringLiteral("invitation_received"), false, QStringLiteral("r6"), QStringLiteral("s1"), {QStringLiteral("ARCHIVE")})),
+                     makeInviteProbe(true, false, QStringLiteral("r3"), QString(), QStringLiteral("REJECT"))),
                  false);
 
-        // Answered still-open invitation using "REJECT" clears targetRequestId and leaves Still Open
+        // Answered still-open invitation using "REJECT" clears hasInvitationAction and leaves Still Open
         ctrl.seedActivityStillOpenForDemo();
         const auto stillOpenBefore = ctrl.notifications()->notificationById(QStringLiteral("notif-still-open"));
         QVERIFY(stillOpenBefore.has_value());
@@ -5039,7 +5034,7 @@ private slots:
         QCOMPARE(mock->lastMembershipRequestResponse().second, QStringLiteral("REJECT"));
         const auto stillOpenAfter = ctrl.notifications()->notificationById(QStringLiteral("notif-still-open"));
         QVERIFY(stillOpenAfter.has_value());
-        QCOMPARE(stillOpenAfter->targetRequestId, QString());
+        QCOMPARE(stillOpenAfter->hasInvitationAction, false);
         QCOMPARE(NotificationFeedModel::classifyBucket(*stillOpenAfter), QStringLiteral("earlier"));
 
         // 3c. ui-qa-qt-r2 #6: Open Space directly from Activity notification + Return strip back to Activity
@@ -5130,15 +5125,21 @@ private slots:
                      devEditor, QUrl(QStringLiteral("http://127.0.0.1:8080/dev-help"))),
                  WopiNavigationAction::OpenExternalBrowser);
 
-        // Refresh delay & 20-minute lead + 1h non-reloading chunk calculation
-        // Opus R3 polish #7: tokens with <= 20 min TTL return 0 (skip proactive refresh vs 60s spin)
+        // Refresh delay, retry delay, and safe browser URL delegated directly to Rust!
         QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(0, 1000), 0);
         QCOMPARE(WopiOriginPolicy::shouldReloadNow(500'000, 100'000), true); // 400s <= 20min
         QCOMPARE(WopiOriginPolicy::shouldReloadNow(8LL * 3'600'000, 100'000), false); // > 20min
-        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(100'000, 90'000), 0); // <= 20min skips proactive refresh
-        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(1'300'000, 100'000), 0); // exact 20min boundary skips proactive refresh
-        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(1'330'000, 100'000), 60'000); // 20.5min clamps 30s lead to >= 60s backoff
-        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(8LL * 3'600'000, 100'000), 3'600'000); // 1h chunk
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(100'000, 90'000), 0); // <= 120s skips proactive refresh
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(220'000, 100'000), 0); // exact 120s skips proactive refresh
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(700'000, 100'000), 300'000); // 10min token -> half lifetime (5min)
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(1'330'000, 100'000), 30'000); // 20.5min -> remaining - 20min
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(8LL * 3'600'000, 100'000), 3'600'000); // 1h QTimer chunk
+        QCOMPARE(WopiOriginPolicy::computeRetryDelayMs(200'000, 100'000), 60'000);
+        QCOMPARE(WopiOriginPolicy::computeRetryDelayMs(100'000, 200'000), 0);
+        QCOMPARE(WopiOriginPolicy::safeBrowserUrl(editorUrl.toString(), editorUrl.toString()), QString());
+        QCOMPARE(WopiOriginPolicy::safeBrowserUrl(QStringLiteral("https://alkem.io/doc?access_token=abc"), editorUrl.toString()), QString());
+        QCOMPARE(WopiOriginPolicy::safeBrowserUrl(QStringLiteral("https://alkem.io/coastal/documents/q3-budget"), editorUrl.toString()),
+                 QStringLiteral("https://alkem.io/coastal/documents/q3-budget"));
 
         // 2. Pop-out WOPI window lifecycle, non-reloading chunk re-arm, token protection & attached Discussion
         auto backend = std::make_unique<MockAlkemioBackend>(true);
@@ -5641,7 +5642,7 @@ private slots:
                                 .targetSpaceId = QStringLiteral("space-coastal-harbor"),
                                 .targetRequestId = QStringLiteral("req-harbor-expired"),
                             });
-                            // 3. vc_invited MUST stay untouched and remain actionable!
+                            // 3. Authoritative Rust `hasInvitationAction: true` (`vc_invited`) -> actionable!
                             res.value->items.append(AlkemioNotificationItemDto{
                                 .id = QStringLiteral("notif-vc-open"),
                                 .category = QStringLiteral("vc_member"),
@@ -5655,8 +5656,14 @@ private slots:
                                 .createdAtMs = now - 1LL * 3'600'000,
                                 .targetSpaceId = QStringLiteral("space-coastal"),
                                 .targetRequestId = QStringLiteral("req-vc-open"),
+                                .hasInvitationAction = true,
+                                .invitationRequestId = QStringLiteral("req-vc-open"),
+                                .invitationSpaceId = QStringLiteral("space-coastal"),
+                                .invitationAcceptEvent = QStringLiteral("ACCEPT"),
+                                .invitationRejectEvent = QStringLiteral("REJECT"),
+                                .briefingSection = QStringLiteral("needs_you"),
                             });
-                            // 4. Private Space pending invite (`can.read == false`, `membership: null`) -> MUST stay actionable!
+                            // 4. Authoritative Rust `hasInvitationAction: true` on private Space (unread -> needs_you)
                             res.value->items.append(AlkemioNotificationItemDto{
                                 .id = QStringLiteral("notif-private-null-mem"),
                                 .category = QStringLiteral("space_member"),
@@ -5670,8 +5677,14 @@ private slots:
                                 .createdAtMs = now - 2LL * 3'600'000,
                                 .targetSpaceId = QStringLiteral("space-private-null-mem"),
                                 .targetRequestId = QStringLiteral("req-private-null"),
+                                .hasInvitationAction = true,
+                                .invitationRequestId = QStringLiteral("req-private-null"),
+                                .invitationSpaceId = QStringLiteral("space-private-null-mem"),
+                                .invitationAcceptEvent = QStringLiteral("ACCEPT"),
+                                .invitationRejectEvent = QStringLiteral("REJECT"),
+                                .briefingSection = QStringLiteral("needs_you"),
                             });
-                            // 5. Private Space read pending invite (`can.read == false`, defaulted `{status:"none",request_id:null}`) -> MUST stay in Still open!
+                            // 5. Authoritative Rust `hasInvitationAction: true` read invite -> stays in Still open!
                             res.value->items.append(AlkemioNotificationItemDto{
                                 .id = QStringLiteral("notif-private-default-mem"),
                                 .category = QStringLiteral("space_member"),
@@ -5685,6 +5698,12 @@ private slots:
                                 .createdAtMs = now - 8LL * 3'600'000,
                                 .targetSpaceId = QStringLiteral("space-private-default-mem"),
                                 .targetRequestId = QStringLiteral("req-private-default"),
+                                .hasInvitationAction = true,
+                                .invitationRequestId = QStringLiteral("req-private-default"),
+                                .invitationSpaceId = QStringLiteral("space-private-default-mem"),
+                                .invitationAcceptEvent = QStringLiteral("ACCEPT"),
+                                .invitationRejectEvent = QStringLiteral("REJECT"),
+                                .briefingSection = QStringLiteral("still_open"),
                             });
                         }
                         cb(std::move(res));
@@ -5838,6 +5857,234 @@ private slots:
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
 
         ctrl.signOut();
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
+    }
+
+    void wpM71cUnifiedOpenLinkNativePdfDryHelpersAndSlotTeardown() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. Unified openLink(url) covers ALL 5 Rust AlkemioLinkTarget variants cleanly!
+        // (a) chat -> selectRoom
+        ctrl.setActiveNavSection(QStringLiteral("notifications"));
+        ctrl.openLink(QStringLiteral("https://alkem.io/chat/room-maya"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(ctrl.selectedRoomId(), QStringLiteral("room-maya"));
+
+        // (b) space -> activateSpaceLens
+        ctrl.openLink(QStringLiteral("https://alkem.io/coastal"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
+        QCOMPARE(ctrl.activeSpaceLensId(), QStringLiteral("space-coastal"));
+
+        // (c) post -> Space Lens + Return strip back to Chats
+        ctrl.setActiveNavSection(QStringLiteral("chats"));
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        ctrl.openLink(QStringLiteral("https://alkem.io/coastal/posts/pilot-location-proposals"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
+        QCOMPARE(ctrl.activeSpaceLensId(), QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.activePostId(), QStringLiteral("post-coastal-callout"));
+        QCOMPARE(ctrl.hasReturnTarget(), true);
+        ctrl.returnToPreviousContext();
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(ctrl.selectedRoomId(), QStringLiteral("room-maya"));
+
+        // (d) document (Memo, Whiteboard, Collabora Office, Native PDF) -> dedicated pop-out + discussion attached!
+        ctrl.openLink(QStringLiteral("https://alkem.io/coastal/documents/doc-office-budget"));
+        QCOMPARE(ctrl.documentKind(QStringLiteral("doc-office-budget")), QStringLiteral("wopi"));
+        QCOMPARE(ctrl.documentDiscussionRoomId(QStringLiteral("doc-office-budget")), QStringLiteral("room-doc-office-budget"));
+        ctrl.closeDocumentWindow(QStringLiteral("doc-office-budget"));
+
+        ctrl.openLink(QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief"));
+        QCOMPARE(ctrl.documentKind(QStringLiteral("doc-pdf-brief")), QStringLiteral("pdf"));
+        auto *pdf = qobject_cast<PdfDocumentController *>(ctrl.documentController(QStringLiteral("doc-pdf-brief")));
+        QVERIFY(pdf != nullptr);
+        // Metadata probing runs off the UI thread (Opus R2 #1) — wait cleanly for completion!
+        QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+        QCOMPARE(pdf->hasWebUrl(), true);
+        QVERIFY(pdf->sizeBytes() > 0);
+        QVERIFY(!pdf->sizeLabel().isEmpty());
+        QCOMPARE(pdf->hasDiscussion(), true);
+        QCOMPARE(ctrl.documentDiscussionRoomId(QStringLiteral("doc-pdf-brief")), QStringLiteral("room-doc-pdf-brief"));
+
+        const bool hasPdfRenderer = PdfDocumentController::hasPdfRendererBackend();
+        if (hasPdfRenderer) {
+            QCOMPARE(pdf->pageCount(), 2);
+            QCOMPARE(pdf->currentPage(), 1);
+            // Native PDF page rendering (Opus R2 #5: real non-blank rendered pixels, never placeholder!)
+            auto countNonWhitePixels = [](const QImage &im) {
+                const QImage rgb = im.convertToFormat(QImage::Format_RGB32);
+                int nonWhite = 0;
+                for (int y = 0; y < rgb.height(); y += 2) {
+                    const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+                    for (int x = 0; x < rgb.width(); x += 2) {
+                        if (qRed(line[x]) < 245 || qGreen(line[x]) < 245 || qBlue(line[x]) < 245) {
+                            ++nonWhite;
+                        }
+                    }
+                }
+                return nonWhite;
+            };
+            const QImage p0 = pdf->renderPageImage(0, 100);
+            const QImage p1 = pdf->renderPageImage(1, 100);
+            QVERIFY(!p0.isNull() && p0.width() > 100 && p0.height() > 100);
+            QVERIFY(!p1.isNull() && p1.width() > 100 && p1.height() > 100);
+            QVERIFY2(countNonWhitePixels(p0) > 500, "Page 0 must contain real rendered PDF content!");
+            QVERIFY2(countNonWhitePixels(p1) > 500, "Page 1 must contain real rendered PDF content!");
+            pdf->zoomIn();
+            QCOMPARE(pdf->zoomFactor(), 1.25);
+            pdf->zoomOut();
+            QCOMPARE(pdf->zoomFactor(), 1.0);
+            pdf->setCurrentPage(2);
+            QCOMPARE(pdf->currentPage(), 2);
+        } else {
+            QCOMPARE(pdf->pageCount(), 0);
+            QVERIFY(!pdf->errorText().isEmpty());
+        }
+        QTemporaryDir saveDir;
+        QVERIFY(saveDir.isValid());
+        const QString savedPath = saveDir.filePath(QStringLiteral("grant-copy.pdf"));
+        QVERIFY(pdf->saveAsFile(savedPath));
+        QFile savedFile(savedPath);
+        QVERIFY(savedFile.open(QIODevice::ReadOnly));
+        QVERIFY(savedFile.read(8).startsWith("%PDF-1.4"));
+
+        // Opus R2 #5 / R3 #6: When no real renderer is available (gates BOTH Qt6::Pdf & Poppler),
+        // surface real error state (NO fake placeholder!) while keeping `localPath` available so Save PDF… still works!
+        {
+            struct RendererResetGuard {
+                ~RendererResetGuard() { PdfDocumentController::setRendererDisabledForTests(false); }
+            } guard;
+            PdfDocumentController::setRendererDisabledForTests(true);
+            QCOMPARE(PdfDocumentController::hasPdfRendererBackend(), false);
+            pdf->reloadPdf();
+            QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+            QCOMPARE(pdf->pageCount(), 0);
+            QVERIFY(!pdf->errorText().isEmpty());
+            QVERIFY(!pdf->localPath().isEmpty());
+            QVERIFY(pdf->renderPageImage(0, 100).isNull());
+        }
+        if (hasPdfRenderer) {
+            // Reloading with renderer restored recovers cleanly!
+            pdf->reloadPdf();
+            QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+            QCOMPARE(pdf->pageCount(), 2);
+            QVERIFY(pdf->errorText().isEmpty());
+        }
+
+        // Independent PDF Discussion drawer uses Rust named RoomInterest slot `"pdf:<docId>"` & tears down cleanly!
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        pdf->toggleDiscussion();
+        QCOMPARE(pdf->discussionVisible(), true);
+        QCOMPARE(mock->activeRoomInterestSlots().value(QStringLiteral("pdf:doc-pdf-brief")),
+                 QStringLiteral("room-doc-pdf-brief"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        QPointer<PdfDocumentController> destroyedPdfGuard(pdf);
+        ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
+        // Opus R3 #7: Flush DeferredDelete so `deleteLater()` actually destroys the controller BEFORE
+        // calling `PdfPageImageProvider::requestImage(...)` — proving zero UAF after real destruction!
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(destroyedPdfGuard.isNull());
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
+
+        // Opus R2 #2 / R3 #7: PdfPageImageProvider safely returns null after controller close & real destruction!
+        {
+            PdfPageImageProvider provider;
+            QSize sz;
+            const QImage afterDestroy = provider.requestImage(
+                QStringLiteral("doc-pdf-brief/0/100/1"), &sz, QSize());
+            QVERIFY(afterDestroy.isNull());
+        }
+
+        // Opus R2 #6: Admin notice whose kind contains "invit" with `hasInvitationAction = false`
+        // MUST NOT appear in Invitations filter or carry `isInvitation = true`!
+        {
+            AlkemioNotificationItemDto adminNotice;
+            adminNotice.id = QStringLiteral("notif-admin-invite-resp");
+            adminNotice.category = QStringLiteral("space");
+            adminNotice.kind = QStringLiteral("space_admin_community_invitation_response");
+            adminNotice.title = QStringLiteral("Community accepted invitation");
+            adminNotice.hasInvitationAction = false;
+
+            AlkemioNotificationItemDto realInvite;
+            realInvite.id = QStringLiteral("notif-real-invite");
+            realInvite.category = QStringLiteral("space");
+            realInvite.kind = QStringLiteral("invitation_received");
+            realInvite.hasInvitationAction = true;
+            realInvite.invitationRequestId = QStringLiteral("req-1");
+            realInvite.invitationSpaceId = QStringLiteral("space-1");
+            realInvite.invitationAcceptEvent = QStringLiteral("ACCEPT");
+            realInvite.invitationRejectEvent = QStringLiteral("REJECT");
+
+            NotificationFeedModel filterProbe;
+            AlkemioNotificationsPageDto page;
+            page.items = {adminNotice, realInvite};
+            filterProbe.setPage(page, false);
+            filterProbe.setFilter(QStringLiteral("invitations"));
+            QCOMPARE(filterProbe.rowCount(), 1);
+            QCOMPARE(filterProbe.visibleNotificationIdAt(0), QStringLiteral("notif-real-invite"));
+        }
+
+        // PDF without canonical web URL hides Open in Browser and never opens an empty/unsafe URL
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.openDocument(QStringLiteral("doc-pdf-nourl"), QStringLiteral("pdf"));
+        auto *pdfNoUrl = qobject_cast<PdfDocumentController *>(ctrl.documentController(QStringLiteral("doc-pdf-nourl")));
+        QVERIFY(pdfNoUrl != nullptr);
+        QCOMPARE(pdfNoUrl->hasWebUrl(), false);
+        pdfNoUrl->openInBrowser();
+        QVERIFY(platformPtr->lastOpenedUrl.isEmpty());
+        ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-nourl"));
+
+        // (e) external_url -> PlatformShim::openExternalUrl; untrusted schemes blocked!
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.openLink(QStringLiteral("https://example.org/alkemio-handbook"));
+        QCOMPARE(platformPtr->lastOpenedUrl, QUrl(QStringLiteral("https://example.org/alkemio-handbook")));
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.openLink(QStringLiteral("javascript:alert(1)"));
+        ctrl.openLink(QStringLiteral("file:///etc/passwd"));
+        QVERIFY(platformPtr->lastOpenedUrl.isEmpty());
+
+        // 2. Activity Collabora Office & PDF notifications open directly in their pop-out windows with Discussion!
+        ctrl.seedActivityOfficeAndPdfForDemo();
+        ctrl.selectNotification(QStringLiteral("notif-office-budget"));
+        QCOMPARE(ctrl.selectedNotificationMap().value(QStringLiteral("targetType")).toString(),
+                 QStringLiteral("office_sheet"));
+        ctrl.openSelectedNotification(false);
+        QCOMPARE(ctrl.documentKind(QStringLiteral("doc-office-budget")), QStringLiteral("wopi"));
+        QCOMPARE(ctrl.documentDiscussionRoomId(QStringLiteral("doc-office-budget")),
+                 QStringLiteral("room-doc-office-budget"));
+
+        ctrl.selectNotification(QStringLiteral("notif-pdf-brief"));
+        QCOMPARE(ctrl.selectedNotificationMap().value(QStringLiteral("targetType")).toString(),
+                 QStringLiteral("pdf"));
+        ctrl.openSelectedNotification(false);
+        QCOMPARE(ctrl.documentKind(QStringLiteral("doc-pdf-brief")), QStringLiteral("pdf"));
+        QCOMPARE(ctrl.documentDiscussionRoomId(QStringLiteral("doc-pdf-brief")),
+                 QStringLiteral("room-doc-pdf-brief"));
+
+        // 3. Rust DRY poll selection evaluator via AlkemioController
+        const auto pSingle = ctrl.evaluatePollSelection(1, 1, false, 0);
+        QCOMPARE(pSingle.value(QStringLiteral("canSubmit")).toBool(), false);
+        QCOMPARE(pSingle.value(QStringLiteral("hintKind")).toString(), QStringLiteral("exact_one"));
+        const auto pRange = ctrl.evaluatePollSelection(1, 2, true, 1);
+        QCOMPARE(pRange.value(QStringLiteral("canSubmit")).toBool(), true);
+        QCOMPARE(pRange.value(QStringLiteral("hintKind")).toString(), QStringLiteral("range"));
+        const auto pAtLeast = ctrl.evaluatePollSelection(2, 0, true, 3);
+        QCOMPARE(pAtLeast.value(QStringLiteral("canSubmit")).toBool(), true);
+        QCOMPARE(pAtLeast.value(QStringLiteral("hintKind")).toString(), QStringLiteral("at_least"));
+        const auto pExact = ctrl.evaluatePollSelection(2, 2, true, 1);
+        QCOMPARE(pExact.value(QStringLiteral("canSubmit")).toBool(), false);
+        QCOMPARE(pExact.value(QStringLiteral("hintKind")).toString(), QStringLiteral("exact_count"));
+
+        // 4. Sign-out tears down all windows & clears every Rust RoomInterest slot atomically!
+        ctrl.signOut();
+        QVERIFY(ctrl.openDocumentIds().isEmpty());
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
         QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
     }

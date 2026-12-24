@@ -76,20 +76,23 @@ pub use profile::{
 pub use room::{ActiveCallMembership, PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};
 pub use settings::{
-    AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
-    AppearancePreference, NotificationDecision, NotificationDocumentTarget,
-    NotificationPolicyInput, NotificationScope, NotificationSound, PushRouteTarget,
-    SendKeyBehavior, classify_push_url, compute_effective_badge_count,
-    evaluate_message_notification, resolve_same_origin_url,
+    ActivityBriefingSection, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode,
+    AppPreferences, AppearancePreference, InvitationAction, NotificationDecision,
+    NotificationDocumentTarget, NotificationPolicyInput, NotificationScope, NotificationSound,
+    PushRouteTarget, SendKeyBehavior, classify_activity_briefing_section, classify_push_url,
+    compute_effective_badge_count, evaluate_message_notification,
+    resolve_invitation_verbs_from_events, resolve_same_origin_url,
 };
 pub use spaces::{
     ContinueWorkingItem, EventContentView, GalleryImageView, JoiningSpacePreview, LinkContentView,
-    PollContentView, PollOptionItem, PollStatus, PostCan, PostContentKind, PostItem, PostOrder,
-    PostPage, PostRoomRef, PostStatus, RoomMessageContextPage, SpaceActivityItem,
-    SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
-    SpaceDocumentSummary, SpaceDocumentType, SpaceKind, SpaceLensState, SpaceMemberItem,
+    PollChoiceHintKind, PollContentView, PollOptionItem, PollSelectionEvaluation, PollStatus,
+    PostCan, PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus,
+    RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience,
+    SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceMemberItem,
     SpaceMemberPage, SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus,
-    SpaceSummary, WopiDocumentSession, WorkObjectKind, merge_continue_working_items,
+    SpaceSummary, WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
+    compute_wopi_refresh_delay_ms, compute_wopi_retry_delay_ms, evaluate_poll_selection,
+    evaluate_wopi_navigation, merge_continue_working_items, safe_wopi_browser_url,
 };
 pub use url_preview::{
     extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,

@@ -3,6 +3,7 @@
 #include "bridge/AlkemioBackend.h"
 
 #include <QHash>
+#include <QTemporaryDir>
 
 namespace alkemio::bridge {
 
@@ -236,17 +237,33 @@ public:
                                std::function<void(BackendResult<Unit>)> cb) override;
     void openWopiDocument(const QString &documentId,
                           std::function<void(BackendResult<WopiDocumentSessionDto>)> cb) override;
+    void setRoomInterestSlot(const QString &slot,
+                             const QString &roomId,
+                             RoomKind kind,
+                             std::function<void(BackendResult<Unit>)> cb) override;
+    void clearAllRoomInterestSlots(std::function<void(BackendResult<Unit>)> cb) override;
+    void resolveAlkemioLinkJson(const QString &url,
+                                std::function<void(BackendResult<QString>)> cb) override;
+    void resolveDocumentTargetJson(const QString &documentId,
+                                   std::function<void(BackendResult<QString>)> cb) override;
+    void fetchDocumentPdfJson(const QString &documentId,
+                              std::function<void(BackendResult<QString>)> cb) override;
+    void seedActivityOfficeAndPdfForDemo() override;
 
     // WP-M7 test inspection helpers
-    int activeRoomInterestLeaseCount() const { return static_cast<int>(m_activeRoomLeases.size()); }
+    int activeRoomInterestLeaseCount() const {
+        return static_cast<int>(m_activeRoomLeases.size() + m_activeRoomSlots.size());
+    }
+    QHash<QString, QString> activeRoomInterestSlots() const { return m_activeRoomSlots; }
     int totalRoomInterestAcquires() const { return m_totalRoomInterestAcquires; }
     int totalRoomInterestReleases() const { return m_totalRoomInterestReleases; }
     QPair<QString, QString> lastMembershipRequestResponse() const { return m_lastMembershipResponse; }
     int markAlkemioNotificationsReadCallCount() const { return m_markAlkemioNotificationsReadCalls; }
     QStringList lastMarkedNotificationReadIds() const { return m_lastMarkedNotificationReadIds; }
     int wopiOpenCallCount() const { return m_wopiOpenCallCount; }
+    int pdfFetchCallCount() const { return m_pdfFetchCallCount; }
     void setNextWopiExpiryOffsetMsForTest(std::int64_t offsetMs) { m_wopiExpiryOffsetMs = offsetMs; }
-    void seedActivityStillOpenItemForDemo();
+    void seedActivityStillOpenItemForDemo() override;
     void seedExtraPostsForPaginationTest(const QString &spaceId, int extraCount);
     void seedExtraResponsesForPaginationTest(const QString &postId, int extraCount);
     void seedExtraMembersForPaginationTest(const QString &spaceId, int extraCount);
@@ -305,8 +322,11 @@ private:
     // WP-M7 mock state
     quint64 m_nextRoomLeaseId = 1;
     QHash<quint64, QPair<QString, RoomKind>> m_activeRoomLeases;
+    QHash<QString, QString> m_activeRoomSlots;
     int m_totalRoomInterestAcquires = 0;
     int m_totalRoomInterestReleases = 0;
+    int m_pdfFetchCallCount = 0;
+    QTemporaryDir m_mockPdfTempDir;
     QVariantList m_spaces;
     QHash<QString, QVariantMap> m_spaceDetails;
     QHash<QString, QVariantList> m_spacePosts;

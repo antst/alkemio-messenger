@@ -328,7 +328,10 @@ public struct MessengerShellView: View {
                 onNext: { store.selectNextNotification() },
                 onPrevious: { store.selectPreviousNotification() },
                 onOpen: { forceBrowser in
-                    store.openSelectedNotification(openInBrowser: { openURL($0) }, forceBrowser: forceBrowser)
+                    store.openSelectedNotification(
+                        openInBrowser: { MessengerStore.openExternalURLInOS($0) },
+                        forceBrowser: forceBrowser
+                    )
                 },
                 onToggleRead: { store.toggleSelectedNotificationRead() },
                 onMarkAllRead: { Task { await store.markAllAlkemioNotificationsRead() } },

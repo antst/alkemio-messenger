@@ -3,10 +3,12 @@
 use std::sync::atomic::Ordering;
 
 use alkemio_domain::{
-    ContinueWorkingItem, DocumentId, DomainError, DomainResult, MessageId, PostItem, PostOrder,
-    PostPage, RoomId, RoomKind, RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage,
-    SpaceDetail, SpaceDocumentType, SpaceLensState, SpaceMemberPage, SpaceSummary,
-    WopiDocumentSession, WorkObjectKind, merge_continue_working_items,
+    AlkemioLinkTarget, CachedPdfDocument, ContinueWorkingItem, DocumentId, DocumentKind,
+    DomainError, DomainResult, LocalUrlClassification, MediaVariant, MessageId, PostItem,
+    PostOrder, PostPage, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
+    SpaceActivityItem, SpaceActivityPage, SpaceDetail, SpaceLensState, SpaceMemberPage,
+    SpaceSummary, WopiDocumentSession, WorkObjectKind, classify_local_alkemio_url,
+    merge_continue_working_items,
 };
 use uuid::Uuid;
 
@@ -27,10 +29,10 @@ fn activity_to_continue_working(entry: SpaceActivityItem) -> Option<ContinueWork
     {
         "post" => WorkObjectKind::Post,
         "document" => match entry.subject_doc_type {
-            Some(SpaceDocumentType::Whiteboard) => WorkObjectKind::Whiteboard,
-            Some(SpaceDocumentType::Memo) => WorkObjectKind::Memo,
+            Some(DocumentKind::Whiteboard) => WorkObjectKind::Whiteboard,
+            Some(DocumentKind::Memo) => WorkObjectKind::Memo,
             Some(doc_type) if doc_type.is_office_wopi() => WorkObjectKind::OfficeDoc,
-            // Do not misroute PDFs or unknown document types into the Memo editor.
+            Some(DocumentKind::Pdf) => WorkObjectKind::Pdf,
             _ => return None,
         },
         "space" => WorkObjectKind::Space,
@@ -98,6 +100,98 @@ impl MessengerEngine {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(room_id) = leases.remove(&lease_id) {
             rt.matrix.release_room_interest(room_id);
+        }
+        Ok(())
+    }
+
+    /// Atomically binds a named UI slot (e.g. `"main"`, `"wopi:<docId>"`, `"memo:<docId>"`) to
+    /// an on-demand `RoomInterest` (or releases it when `room_id` is `None`).
+    /// Eliminates per-client lease-ID bookkeeping, mid-flight races, and forgotten releases.
+    pub async fn set_room_interest_slot(
+        &self,
+        slot: &str,
+        room_id: Option<RoomId>,
+        kind: RoomKind,
+    ) -> DomainResult<()> {
+        let slot_key = slot.trim();
+        if slot_key.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "room interest slot key cannot be empty".into(),
+            ));
+        }
+        if room_id.is_some() && kind.is_conversation() {
+            return Err(DomainError::InvalidConfig(
+                "room interest is reserved for non-conversation Space/comment rooms".into(),
+            ));
+        }
+        let rt_opt = if room_id.is_none() {
+            if let Ok(guard) = self.runtime.try_read() {
+                guard.clone()
+            } else {
+                self.runtime.read().await.clone()
+            }
+        } else {
+            Some(self.require_runtime().await?)
+        };
+        let Some(rt) = rt_opt else {
+            return Ok(());
+        };
+
+        let mut slots = rt
+            .room_interest_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut leases = rt
+            .room_interest_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if let Some((prev_room, _)) = slots.get(slot_key)
+            && Some(*prev_room) == room_id
+        {
+            return Ok(());
+        }
+        if let Some((_, prev_lease_id)) = slots.remove(slot_key)
+            && let Some(prev_room) = leases.remove(&prev_lease_id)
+        {
+            rt.matrix.release_room_interest(prev_room);
+        }
+        if let Some(next_room) = room_id {
+            let lease_id = self
+                .next_room_interest_lease
+                .fetch_add(1, Ordering::Relaxed);
+            rt.matrix.acquire_room_interest(next_room, kind);
+            leases.insert(lease_id, next_room);
+            slots.insert(slot_key.to_string(), (next_room, lease_id));
+        }
+        Ok(())
+    }
+
+    /// Atomically clears every named `RoomInterest` slot across ALL open windows and releases all
+    /// their leases. Intended for sign-out, account switch, or full session reset; individual
+    /// views/windows closing must release only their own slot via
+    /// `set_room_interest_slot(slot, None, ...)`.
+    pub async fn clear_all_room_interest_slots(&self) -> DomainResult<()> {
+        let rt_opt = if let Ok(guard) = self.runtime.try_read() {
+            guard.clone()
+        } else {
+            self.runtime.read().await.clone()
+        };
+        let Some(rt) = rt_opt else {
+            return Ok(());
+        };
+        let mut slots = rt
+            .room_interest_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut leases = rt
+            .room_interest_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, (_, lease_id)) in slots.drain() {
+            if let Some(room_id) = leases.remove(&lease_id) {
+                rt.matrix.release_room_interest(room_id);
+            }
         }
         Ok(())
     }
@@ -298,6 +392,109 @@ impl MessengerEngine {
         let rt = self.require_runtime().await?;
         rt.graphql.open_wopi_document(document_id).await
     }
+
+    /// Unified link router for ALL clicked URLs across Chats, Threads, Post Comments, Space
+    /// Updates, Post bodies, DB `Link` records, Activity, and Push notifications.
+    pub async fn resolve_alkemio_link(&self, url: &str) -> DomainResult<AlkemioLinkTarget> {
+        match classify_local_alkemio_url(&self.config.homeserver_url, url) {
+            LocalUrlClassification::Chat(room_id) => Ok(AlkemioLinkTarget::Chat { room_id }),
+            LocalUrlClassification::External(ext) => {
+                Ok(AlkemioLinkTarget::ExternalUrl { url: ext })
+            }
+            LocalUrlClassification::Invalid => {
+                Err(DomainError::InvalidConfig("invalid link URL".into()))
+            }
+            LocalUrlClassification::SameOriginPath {
+                path,
+                canonical_url,
+            } => {
+                let rt = self.require_runtime().await?;
+                match rt.graphql.resolve_alkemio_link(&path).await {
+                    Ok(Some(target)) => Ok(target),
+                    Ok(None) | Err(DomainError::NotFound(_)) | Err(DomainError::Forbidden(_)) => {
+                        Ok(AlkemioLinkTarget::ExternalUrl { url: canonical_url })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    /// Resolves any readable Alkemio document (Memo, Whiteboard, Collabora Office, or PDF) by UUID
+    /// into a single unified [`ResolvedDocumentTarget`].
+    pub async fn resolve_document_target(
+        &self,
+        document_id: DocumentId,
+    ) -> DomainResult<Option<ResolvedDocumentTarget>> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.resolve_document_target(document_id).await
+    }
+
+    /// Resolves and caches a native PDF `Document` (`DocumentKind::Pdf`) into the existing SQLite
+    /// LRU media cache over authenticated `/api/files/{file}` (`Authorization: Bearer`, never
+    /// `?access_token=`), returning a verified local file path for native in-app rendering.
+    pub async fn fetch_document_pdf(
+        &self,
+        document_id: DocumentId,
+    ) -> DomainResult<CachedPdfDocument> {
+        let rt = self.require_runtime().await?;
+        let target = rt
+            .graphql
+            .resolve_document_target(document_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound("PDF document not found".into()))?;
+        if target.kind != DocumentKind::Pdf {
+            return Err(DomainError::InvalidConfig(
+                "requested document is not a PDF".into(),
+            ));
+        }
+        let file_url = target
+            .content_file_url
+            .as_deref()
+            .ok_or_else(|| DomainError::NotFound("PDF document has no downloadable file".into()))?;
+        let cache_key = format!("alkemio-pdf://{}/{}", document_id.0, file_url);
+        let local_path = if let Some(existing) = rt
+            .store
+            .get_cached_media(&cache_key, MediaVariant::Original)?
+        {
+            existing
+        } else {
+            let bytes = rt.graphql.download_document_pdf_file(file_url).await?;
+            rt.store
+                .put_cached_media(&cache_key, MediaVariant::Original, &bytes)?
+        };
+        let size_bytes = std::fs::metadata(&local_path)
+            .map(|m| m.len())
+            .or_else(|_| target.content_file_size.ok_or(()))
+            .unwrap_or(0);
+        let safe_stem: String = target
+            .title
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .collect();
+        let stem = safe_stem.trim();
+        let filename = if stem.is_empty() {
+            format!("{}.pdf", document_id.0)
+        } else if stem.to_ascii_lowercase().ends_with(".pdf") {
+            stem.to_string()
+        } else {
+            format!("{stem}.pdf")
+        };
+        Ok(CachedPdfDocument {
+            document_id,
+            title: target.title,
+            local_path: local_path.to_string_lossy().into_owned(),
+            filename,
+            size_bytes,
+            url: target.url,
+            discussion_room_id: target.discussion_room_id,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +534,7 @@ mod tests {
             space_id: None,
             space_title: None,
             subject_type: Some("Document".into()),
-            subject_doc_type: Some(SpaceDocumentType::OfficeSheet),
+            subject_doc_type: Some(DocumentKind::OfficeSheet),
             subject_id: Some(Uuid::new_v4()),
             subject_title: Some("Budget.xlsx".into()),
             created_at_ms: 50_000,
@@ -345,7 +542,7 @@ mod tests {
         .expect("office doc mapped");
         assert_eq!(office_item.kind, WorkObjectKind::OfficeDoc);
 
-        // PDFs must never be misrouted into Memo/Office editors.
+        // PDFs now map natively to WorkObjectKind::Pdf so they open in the native PDF viewer.
         let pdf_item = activity_to_continue_working(SpaceActivityItem {
             id: Uuid::new_v4(),
             kind: "document.uploaded".into(),
@@ -353,12 +550,13 @@ mod tests {
             space_id: None,
             space_title: None,
             subject_type: Some("Document".into()),
-            subject_doc_type: Some(SpaceDocumentType::Pdf),
+            subject_doc_type: Some(DocumentKind::Pdf),
             subject_id: Some(Uuid::new_v4()),
             subject_title: Some("Report.pdf".into()),
             created_at_ms: 60_000,
-        });
-        assert!(pdf_item.is_none());
+        })
+        .expect("pdf mapped");
+        assert_eq!(pdf_item.kind, WorkObjectKind::Pdf);
     }
 
     #[tokio::test]
@@ -396,5 +594,153 @@ mod tests {
 
         // Releasing unknown/stale lease is a no-op even when unauthenticated.
         engine.release_room_interest(12345).await.unwrap();
+
+        // Named slot validation & unauthenticated clear/release safety
+        let empty_slot = engine
+            .set_room_interest_slot("  ", None, RoomKind::Comments)
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_slot, DomainError::InvalidConfig(_)));
+        let conv_slot = engine
+            .set_room_interest_slot("main", Some(RoomId(Uuid::new_v4())), RoomKind::Direct)
+            .await
+            .unwrap_err();
+        assert!(matches!(conv_slot, DomainError::InvalidConfig(_)));
+        engine
+            .set_room_interest_slot("main", None, RoomKind::Comments)
+            .await
+            .unwrap();
+        engine.clear_all_room_interest_slots().await.unwrap();
+
+        // Unified local link classification (zero network I/O for external & chat links)
+        let ext = engine
+            .resolve_alkemio_link("https://example.org/docs/guide")
+            .await
+            .unwrap();
+        assert_eq!(
+            ext,
+            AlkemioLinkTarget::ExternalUrl {
+                url: "https://example.org/docs/guide".into()
+            }
+        );
+        let chat_id = Uuid::new_v4();
+        let chat = engine
+            .resolve_alkemio_link(&format!("https://alkem.io/?chat={chat_id}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            chat,
+            AlkemioLinkTarget::Chat {
+                room_id: RoomId(chat_id)
+            }
+        );
+        let cred_err = engine
+            .resolve_alkemio_link("https://user:pass@alkem.io/coastal")
+            .await
+            .unwrap_err();
+        assert!(matches!(cred_err, DomainError::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn room_interest_slots_acquire_replace_same_room_release_and_clear_atomically() {
+        use alkemio_domain::{ActorId, AuthSession, DeviceId, MatrixIdCodec};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse("https://alkem.io").unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+
+        let me = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-slot-test".into()),
+                access_token: "tok-slot-test".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let rt = engine.require_runtime().await.unwrap();
+        let r1 = RoomId(Uuid::new_v4());
+        let r2 = RoomId(Uuid::new_v4());
+        let r3 = RoomId(Uuid::new_v4());
+
+        // 1. Acquire slot "main" -> R1.
+        engine
+            .set_room_interest_slot("main", Some(r1), RoomKind::Comments)
+            .await
+            .unwrap();
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(r1, RoomKind::Comments)]
+        );
+        assert_eq!(rt.room_interest_leases.lock().unwrap().len(), 1);
+
+        // 2. Setting same slot to same room is a no-op (does not double-acquire).
+        engine
+            .set_room_interest_slot("main", Some(r1), RoomKind::Comments)
+            .await
+            .unwrap();
+        assert_eq!(rt.room_interest_leases.lock().unwrap().len(), 1);
+
+        // 3. Second independent window slot "wopi:doc1" -> R1 shares ref-count cleanly.
+        engine
+            .set_room_interest_slot("wopi:doc1", Some(r1), RoomKind::Comments)
+            .await
+            .unwrap();
+        assert_eq!(rt.room_interest_leases.lock().unwrap().len(), 2);
+
+        // 4. Replacing "main" from R1 -> R2 keeps R1 alive for "wopi:doc1" and adds R2.
+        engine
+            .set_room_interest_slot("main", Some(r2), RoomKind::Updates)
+            .await
+            .unwrap();
+        let active: std::collections::HashSet<RoomId> = rt
+            .matrix
+            .subscribed_room_interests()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(active.contains(&r1));
+        assert!(active.contains(&r2));
+        assert_eq!(active.len(), 2);
+
+        // 5. Releasing "wopi:doc1" drops R1 while keeping "main" (R2) alive.
+        engine
+            .set_room_interest_slot("wopi:doc1", None, RoomKind::Comments)
+            .await
+            .unwrap();
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(r2, RoomKind::Updates)]
+        );
+        assert_eq!(rt.room_interest_leases.lock().unwrap().len(), 1);
+
+        // 6. Add another window slot "pdf:doc2" -> R3, then clear all slots at once.
+        engine
+            .set_room_interest_slot("pdf:doc2", Some(r3), RoomKind::Comments)
+            .await
+            .unwrap();
+        assert_eq!(rt.room_interest_leases.lock().unwrap().len(), 2);
+        engine.clear_all_room_interest_slots().await.unwrap();
+        assert!(rt.matrix.subscribed_room_interests().is_empty());
+        assert!(rt.room_interest_leases.lock().unwrap().is_empty());
+        assert!(rt.room_interest_slots.lock().unwrap().is_empty());
     }
 }

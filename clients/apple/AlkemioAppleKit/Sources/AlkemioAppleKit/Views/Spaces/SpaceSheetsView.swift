@@ -73,7 +73,7 @@ public struct SpaceOutlineSheet: View {
 
                             if let webRaw = detail.summary.url, let webUrl = URL(string: webRaw) {
                                 Button {
-                                    openURL(webUrl)
+                                    MessengerStore.openExternalURLInOS(webUrl)
                                 } label: {
                                     Text(ClarityStrings.feedOpenInBrowser)
                                         .font(ClarityTokens.Typography.caption.font.weight(.medium))

@@ -17,6 +17,7 @@ fn work_item_key(kind: WorkObjectKind, object_id: Uuid) -> String {
         WorkObjectKind::Memo => "memo",
         WorkObjectKind::Whiteboard => "whiteboard",
         WorkObjectKind::OfficeDoc => "office_doc",
+        WorkObjectKind::Pdf => "pdf",
         WorkObjectKind::Space => "space",
     };
     format!("{prefix}:{object_id}")

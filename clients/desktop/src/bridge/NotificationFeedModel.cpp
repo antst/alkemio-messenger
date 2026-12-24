@@ -1,4 +1,5 @@
 #include "bridge/NotificationFeedModel.h"
+#include "bridge/RustCoreHelpers.h"
 
 #include <QDateTime>
 #include <QSet>
@@ -35,12 +36,17 @@ QVariant NotificationFeedModel::data(const QModelIndex &index, int role) const {
     case DocumentKindRole: return it.documentKind;
     case DocumentTitleRole: return it.documentTitle;
     case DocumentUrlRole: return it.documentUrl;
+    case DocumentDiscussionRoomIdRole: return it.documentDiscussionRoomId;
     case TargetRoomIdRole: return it.targetRoomId;
     case TargetMessageIdRole: return it.targetMessageId;
     case TargetSpaceIdRole: return it.targetSpaceId;
     case TargetPostIdRole: return it.targetPostId;
     case TargetRequestIdRole: return it.targetRequestId;
-    case RequestAvailableEventsRole: return it.requestAvailableEvents;
+    case HasInvitationActionRole: return isItemActionableSpaceInvitation(it);
+    case InvitationRequestIdRole: return it.invitationRequestId;
+    case InvitationSpaceIdRole: return it.invitationSpaceId;
+    case InvitationAcceptEventRole: return it.invitationAcceptEvent;
+    case InvitationRejectEventRole: return it.invitationRejectEvent;
     case SectionBucketRole: return classifyBucketForItem(it);
     default: return {};
     }
@@ -66,12 +72,17 @@ QHash<int, QByteArray> NotificationFeedModel::roleNames() const {
         {DocumentKindRole, "documentKind"},
         {DocumentTitleRole, "documentTitle"},
         {DocumentUrlRole, "documentUrl"},
+        {DocumentDiscussionRoomIdRole, "documentDiscussionRoomId"},
         {TargetRoomIdRole, "targetRoomId"},
         {TargetMessageIdRole, "targetMessageId"},
         {TargetSpaceIdRole, "targetSpaceId"},
         {TargetPostIdRole, "targetPostId"},
         {TargetRequestIdRole, "targetRequestId"},
-        {RequestAvailableEventsRole, "requestAvailableEvents"},
+        {HasInvitationActionRole, "hasInvitationAction"},
+        {InvitationRequestIdRole, "invitationRequestId"},
+        {InvitationSpaceIdRole, "invitationSpaceId"},
+        {InvitationAcceptEventRole, "invitationAcceptEvent"},
+        {InvitationRejectEventRole, "invitationRejectEvent"},
         {SectionBucketRole, "sectionBucket"},
     };
 }
@@ -103,17 +114,23 @@ void NotificationFeedModel::setLoading(bool loading, bool failed) {
 }
 
 void NotificationFeedModel::setPage(const AlkemioNotificationsPageDto &page, bool append) {
-    auto applyRespondedFilter = [this](AlkemioNotificationItemDto &item) {
-        if (!item.targetRequestId.isEmpty() && m_respondedRequestIds.contains(item.targetRequestId)) {
-            item.targetRequestId.clear();
-            item.requestAvailableEvents.clear();
+    auto applyLocalState = [this](AlkemioNotificationItemDto &item) {
+        const QString reqId = !item.invitationRequestId.isEmpty()
+                                  ? item.invitationRequestId
+                                  : item.targetRequestId;
+        if (!reqId.isEmpty() && m_respondedRequestIds.contains(reqId)) {
+            item.hasInvitationAction = false;
+            item.invitationRequestId.clear();
+            item.invitationSpaceId.clear();
+            item.invitationAcceptEvent.clear();
+            item.invitationRejectEvent.clear();
             item.isRead = true;
         }
     };
     if (!append) {
         m_allItems = page.items;
         for (auto &it : m_allItems) {
-            applyRespondedFilter(it);
+            applyLocalState(it);
         }
     } else {
         QSet<QString> seen;
@@ -123,7 +140,7 @@ void NotificationFeedModel::setPage(const AlkemioNotificationsPageDto &page, boo
         }
         for (auto it : page.items) {
             if (!seen.contains(it.id)) {
-                applyRespondedFilter(it);
+                applyLocalState(it);
                 m_allItems.append(std::move(it));
             }
         }
@@ -196,13 +213,16 @@ void NotificationFeedModel::markRequestRespondedLocally(const QString &requestId
     int newlyRead = 0;
     bool changed = false;
     for (auto &it : m_allItems) {
-        if (it.targetRequestId == rid) {
+        if (it.invitationRequestId == rid || it.targetRequestId == rid) {
             if (!it.isRead) {
                 it.isRead = true;
                 ++newlyRead;
             }
-            it.targetRequestId.clear();
-            it.requestAvailableEvents.clear();
+            it.hasInvitationAction = false;
+            it.invitationRequestId.clear();
+            it.invitationSpaceId.clear();
+            it.invitationAcceptEvent.clear();
+            it.invitationRejectEvent.clear();
             changed = true;
         }
     }
@@ -215,42 +235,29 @@ void NotificationFeedModel::markRequestRespondedLocally(const QString &requestId
     }
 }
 
-bool NotificationFeedModel::isRequestSettled(const QString &requestId) const {
-    const QString rid = requestId.trimmed();
-    if (rid.isEmpty()) {
-        return false;
+void NotificationFeedModel::markPollVotedLocally(const QString &postId) {
+    const QString pid = postId.trimmed();
+    if (pid.isEmpty() || m_votedPollPostIds.contains(pid)) {
+        return;
     }
-    return m_settledRequestIds.contains(rid) || m_respondedRequestIds.contains(rid);
+    m_votedPollPostIds.insert(pid);
+    rebuildVisible();
 }
 
-void NotificationFeedModel::markRequestSettled(const QString &requestId) {
-    markRequestsSettled({requestId});
-}
-
-void NotificationFeedModel::markRequestsSettled(const QStringList &requestIds) {
-    bool changed = false;
-    for (const auto &raw : requestIds) {
-        const QString rid = raw.trimmed();
-        if (rid.isEmpty() || m_settledRequestIds.contains(rid)) {
-            continue;
-        }
-        m_settledRequestIds.insert(rid);
-        for (const auto &it : std::as_const(m_allItems)) {
-            if (it.targetRequestId == rid) {
-                changed = true;
-                break;
-            }
-        }
+void NotificationFeedModel::markQueueItemCompletedLocally(const QString &notificationId) {
+    const QString nid = notificationId.trimmed();
+    if (nid.isEmpty() || m_completedQueueItemIds.contains(nid)) {
+        return;
     }
-    if (changed) {
-        rebuildVisible();
-    }
+    m_completedQueueItemIds.insert(nid);
+    rebuildVisible();
 }
 
 void NotificationFeedModel::clear() {
     m_allItems.clear();
     m_respondedRequestIds.clear();
-    m_settledRequestIds.clear();
+    m_votedPollPostIds.clear();
+    m_completedQueueItemIds.clear();
     m_endCursor.clear();
     m_hasNextPage = false;
     if (m_unreadCount != 0) {
@@ -308,44 +315,26 @@ QString NotificationFeedModel::notificationIdForRequest(const QString &requestId
         return {};
     }
     for (const auto &it : m_allItems) {
-        if (it.targetRequestId == requestId) {
+        if (it.invitationRequestId == requestId || it.targetRequestId == requestId) {
             return it.id;
         }
     }
     return {};
 }
 
-bool NotificationFeedModel::isActionableSpaceInvitationKind(const QString &kind) {
-    const QString k = kind.trimmed().toLower();
-    // Exact `server-go` open invitee kinds — explicitly excludes admin response/welcome notices
-    // (e.g. `space_admin_community_invitation_response`, `organization_admin_associate_invitation_response`).
-    return k == QLatin1String("invitation_received") ||
-           k == QLatin1String("vc_invited");
+bool NotificationFeedModel::isActionableSpaceInvitation(const AlkemioNotificationItemDto &item) {
+    // WP-M7-1c DRY: strictly driven by Rust's authoritative `has_invitation_action` / `invitation_*`.
+    return item.hasInvitationAction &&
+           !item.invitationRequestId.trimmed().isEmpty() &&
+           !item.invitationAcceptEvent.trimmed().isEmpty() &&
+           !item.invitationRejectEvent.trimmed().isEmpty();
 }
 
-bool NotificationFeedModel::isActionableSpaceInvitation(const AlkemioNotificationItemDto &item) {
-    if (item.targetRequestId.isEmpty() || item.targetSpaceId.isEmpty()) {
+bool NotificationFeedModel::isItemActionableSpaceInvitation(const AlkemioNotificationItemDto &item) const {
+    if (!isActionableSpaceInvitation(item)) {
         return false;
     }
-    if (!isActionableSpaceInvitationKind(item.kind)) {
-        return false;
-    }
-    if (!item.requestAvailableEvents.isEmpty()) {
-        bool hasActionVerb = false;
-        for (const auto &ev : item.requestAvailableEvents) {
-            const QString lower = ev.trimmed().toLower();
-            if (lower.contains(QLatin1String("accept")) ||
-                lower.contains(QLatin1String("reject")) ||
-                lower.contains(QLatin1String("cancel"))) {
-                hasActionVerb = true;
-                break;
-            }
-        }
-        if (!hasActionVerb) {
-            return false;
-        }
-    }
-    return true;
+    return !m_respondedRequestIds.contains(item.invitationRequestId);
 }
 
 bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item, const QString &filter) {
@@ -357,36 +346,26 @@ bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item
                item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     }
     if (filter == QLatin1String("invitations")) {
-        return isActionableSpaceInvitationKind(item.kind);
+        return item.hasInvitationAction;
     }
     return true;
 }
 
 QString NotificationFeedModel::classifyBucket(const AlkemioNotificationItemDto &item) {
-    const bool isMention = item.kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
-                           item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
-    const bool isReply = item.kind.contains(QLatin1String("reply"), Qt::CaseInsensitive) ||
-                         item.kind.contains(QLatin1String("comment"), Qt::CaseInsensitive);
-    const bool isOpenInvite = isActionableSpaceInvitation(item);
-    const bool isPoll = item.kind.contains(QLatin1String("poll"), Qt::CaseInsensitive) ||
-                        item.category.contains(QLatin1String("poll"), Qt::CaseInsensitive);
-    if (!item.isRead) {
-        if (isMention || isReply || isOpenInvite || isPoll) {
-            return QStringLiteral("needs_you");
-        }
-        return QStringLiteral("moved");
-    }
-    if (isOpenInvite || isPoll) {
-        return QStringLiteral("still_open");
-    }
-    return QStringLiteral("earlier");
+    return RustCoreHelpers::classifyActivityBriefingSection(item);
+}
+
+QString NotificationFeedModel::classifyBucketForItem(const AlkemioNotificationItemDto &item) const {
+    const QStringList answered(m_respondedRequestIds.begin(), m_respondedRequestIds.end());
+    const QStringList voted(m_votedPollPostIds.begin(), m_votedPollPostIds.end());
+    const QStringList completed(m_completedQueueItemIds.begin(), m_completedQueueItemIds.end());
+    return RustCoreHelpers::classifyActivityBriefingSection(item, answered, voted, completed);
 }
 
 QVariantMap NotificationFeedModel::itemToVariantMap(const AlkemioNotificationItemDto &it) {
     const bool openInvite = isActionableSpaceInvitation(it);
-    const QString displayCategory = isActionableSpaceInvitationKind(it.kind)
-                                        ? QStringLiteral("Invitation")
-                                        : it.category;
+    const QString displayCategory = openInvite ? QStringLiteral("Invitation") : it.category;
+    const QString bucket = classifyBucket(it);
     return {
         {QStringLiteral("entryType"), QStringLiteral("item")},
         {QStringLiteral("notificationId"), it.id},
@@ -407,48 +386,31 @@ QVariantMap NotificationFeedModel::itemToVariantMap(const AlkemioNotificationIte
         {QStringLiteral("documentKind"), it.documentKind},
         {QStringLiteral("documentTitle"), it.documentTitle},
         {QStringLiteral("documentUrl"), it.documentUrl},
+        {QStringLiteral("documentDiscussionRoomId"), it.documentDiscussionRoomId},
         {QStringLiteral("targetRoomId"), it.targetRoomId},
         {QStringLiteral("targetMessageId"), it.targetMessageId},
         {QStringLiteral("targetSpaceId"), it.targetSpaceId},
         {QStringLiteral("targetPostId"), it.targetPostId},
         {QStringLiteral("targetRequestId"), it.targetRequestId},
-        {QStringLiteral("requestAvailableEvents"), it.requestAvailableEvents},
+        {QStringLiteral("hasInvitationAction"), openInvite},
+        {QStringLiteral("invitationRequestId"), it.invitationRequestId},
+        {QStringLiteral("invitationSpaceId"), it.invitationSpaceId},
+        {QStringLiteral("invitationAcceptEvent"), it.invitationAcceptEvent},
+        {QStringLiteral("invitationRejectEvent"), it.invitationRejectEvent},
         {QStringLiteral("isActionableSpaceInvitation"), openInvite},
-        {QStringLiteral("sectionBucket"), classifyBucket(it)},
+        {QStringLiteral("briefingSection"), bucket},
+        {QStringLiteral("sectionBucket"), bucket},
     };
-}
-
-bool NotificationFeedModel::isItemActionableSpaceInvitation(const AlkemioNotificationItemDto &item) const {
-    if (!item.targetRequestId.isEmpty() && isRequestSettled(item.targetRequestId)) {
-        return false;
-    }
-    return isActionableSpaceInvitation(item);
-}
-
-QString NotificationFeedModel::classifyBucketForItem(const AlkemioNotificationItemDto &item) const {
-    const bool isMention = item.kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
-                           item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
-    const bool isReply = item.kind.contains(QLatin1String("reply"), Qt::CaseInsensitive) ||
-                         item.kind.contains(QLatin1String("comment"), Qt::CaseInsensitive);
-    const bool isOpenInvite = isItemActionableSpaceInvitation(item);
-    const bool isPoll = item.kind.contains(QLatin1String("poll"), Qt::CaseInsensitive) ||
-                        item.category.contains(QLatin1String("poll"), Qt::CaseInsensitive);
-    if (!item.isRead) {
-        if (isMention || isReply || isOpenInvite || isPoll) {
-            return QStringLiteral("needs_you");
-        }
-        return QStringLiteral("moved");
-    }
-    if (isOpenInvite || isPoll) {
-        return QStringLiteral("still_open");
-    }
-    return QStringLiteral("earlier");
 }
 
 QVariantMap NotificationFeedModel::itemToVariantMapForModel(const AlkemioNotificationItemDto &it) const {
     QVariantMap out = itemToVariantMap(it);
-    out.insert(QStringLiteral("isActionableSpaceInvitation"), isItemActionableSpaceInvitation(it));
-    out.insert(QStringLiteral("sectionBucket"), classifyBucketForItem(it));
+    const bool openInvite = isItemActionableSpaceInvitation(it);
+    const QString bucket = classifyBucketForItem(it);
+    out.insert(QStringLiteral("hasInvitationAction"), openInvite);
+    out.insert(QStringLiteral("isActionableSpaceInvitation"), openInvite);
+    out.insert(QStringLiteral("briefingSection"), bucket);
+    out.insert(QStringLiteral("sectionBucket"), bucket);
     return out;
 }
 

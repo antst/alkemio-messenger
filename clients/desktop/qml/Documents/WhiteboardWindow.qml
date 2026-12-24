@@ -1196,6 +1196,11 @@ Window {
                 onCloseRequested: function() {
                     if (boardDisc) boardDisc.visible = false
                 }
+                onLinkClicked: (url) => {
+                    if (root.appController && typeof root.appController.openLink === "function") {
+                        root.appController.openLink(url)
+                    }
+                }
             }
 
             // 0. Floating Find on Canvas Bar (top-right below 52 px header; mirrors Memo Find bar)

@@ -27,29 +27,29 @@ public:
     /// with non-empty host and empty `userInfo()`.
     static bool isValidEditorUrl(const QUrl &url);
 
-    /// Strict origin allowlist:
-    /// - Rejects any URL with non-empty `userInfo()` on either `editorUrl` or `targetUrl`.
-    /// - Same `scheme + host + effectivePort` as `editorUrl` -> `AllowInWebView`.
-    /// - External `https://` URL -> `OpenExternalBrowser`.
-    /// - External loopback `http://` URL -> `OpenExternalBrowser` ONLY if `editorUrl` itself
-    ///   is a loopback `http://` dev URL; otherwise `Block`.
-    /// - Everything else (`file:`, `javascript:`, `data:`, `blob:`, non-loopback `http:`, invalid) -> `Block`.
-    static WopiNavigationAction classifyNavigation(const QUrl &editorUrl, const QUrl &targetUrl);
+    /// Strict origin allowlist delegated directly to Rust `evaluate_wopi_navigation`.
+    static WopiNavigationAction classifyNavigation(const QUrl &editorUrl,
+                                                   const QUrl &targetUrl,
+                                                   bool isMainFrame = true,
+                                                   bool isUserInitiated = true);
 
     /// Returns a safe host display label (e.g. `"office.alkem.io"`), stripping credentials/query/token.
     static QString originDisplayHost(const QUrl &editorUrl);
+
+    /// Validates a canonical Alkemio web URL for `"Open in browser"` via Rust `safe_wopi_browser_url`.
+    /// NEVER returns `editorUrl` or any URL containing `access_token=` / `WOPISrc=` / credentials.
+    static QString safeBrowserUrl(const QString &canonicalWebUrl, const QString &editorUrl);
 
     /// Returns true when the WOPI token is within the 20-minute refresh lead window (or already expired)
     /// and should actually re-mint/reload the session now.
     static bool shouldReloadNow(std::int64_t expiresAtMs, std::int64_t nowMs);
 
-    /// Computes how many milliseconds from `nowMs` to wait before the next timer wakeup:
-    /// - Returns `0` when `expiresAtMs <= 0`, `nowMs <= 0`, or when total remaining lifetime is
-    ///   already `<= kRefreshLeadMs` (short-lived token: skip proactive refresh rather than spinning).
-    /// - When `expiresAtMs - nowMs - kRefreshLeadMs > kMaxTimerChunkMs`, returns `kMaxTimerChunkMs`
-    ///   (caller MUST check `shouldReloadNow` on wakeup and re-arm WITHOUT reloading the live editor!).
-    /// - Otherwise returns `max(kMinRefreshBackoffMs, expiresAtMs - nowMs - kRefreshLeadMs)`.
+    /// Proactive WOPI token refresh delay delegated directly to Rust `compute_wopi_refresh_delay_ms`,
+    /// chunked to `<= kMaxTimerChunkMs` (1h) for Qt's `QTimer` wakeup loop.
     static std::int64_t computeRefreshDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs);
+
+    /// Token-lifetime-bounded retry delay on background refresh failure delegated to Rust `compute_wopi_retry_delay_ms`.
+    static std::int64_t computeRetryDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs);
 };
 
 } // namespace alkemio::bridge

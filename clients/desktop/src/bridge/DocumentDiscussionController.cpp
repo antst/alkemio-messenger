@@ -3,11 +3,13 @@
 namespace alkemio::bridge {
 
 DocumentDiscussionController::DocumentDiscussionController(AlkemioBackend *backend,
+                                                           QString slotName,
                                                            QString roomId,
                                                            QString title,
                                                            QObject *parent)
     : QObject(parent),
       m_backend(backend),
+      m_slotName(slotName.trimmed().isEmpty() ? QStringLiteral("doc:discussion") : std::move(slotName)),
       m_roomId(std::move(roomId)),
       m_title(title.isEmpty() ? QStringLiteral("Discussion") : std::move(title)),
       m_timeline(new TimelineModel(this)) {
@@ -52,10 +54,8 @@ void DocumentDiscussionController::updateRoom(const QString &roomId, const QStri
         m_title = title;
     }
     if (!nextRoom.isEmpty() && nextRoom != m_roomId) {
-        const bool wasVisible = m_visible;
-        releaseInterest();
         m_roomId = nextRoom;
-        if (wasVisible) {
+        if (m_visible) {
             acquireInterest();
         }
     }
@@ -111,35 +111,21 @@ void DocumentDiscussionController::acquireInterest() {
     if (m_closed || !m_backend || m_roomId.isEmpty()) {
         return;
     }
-    releaseInterest();
     refreshTimeline();
-    const quint64 gen = ++m_leaseGen;
     QPointer<DocumentDiscussionController> self(this);
-    QPointer<AlkemioBackend> backendPtr(m_backend);
-    m_backend->acquireRoomInterest(
-        m_roomId, RoomKind::Comments,
-        [self, backendPtr, gen](BackendResult<quint64> res) {
-            if (!res.isOk() || !res.value || *res.value == 0) {
-                return;
+    m_backend->setRoomInterestSlot(
+        m_slotName, m_roomId, RoomKind::Comments,
+        [self](BackendResult<Unit> res) {
+            if (self && !self->m_closed && self->m_visible && res.isOk()) {
+                self->refreshTimeline();
             }
-            const quint64 leaseId = *res.value;
-            if (!self || self->m_closed || !self->m_visible || gen != self->m_leaseGen) {
-                if (backendPtr) {
-                    backendPtr->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
-                }
-                return;
-            }
-            self->m_leaseId = leaseId;
-            self->refreshTimeline();
         });
 }
 
 void DocumentDiscussionController::releaseInterest() {
-    ++m_leaseGen;
-    if (m_leaseId != 0 && m_backend) {
-        const quint64 leaseId = m_leaseId;
-        m_leaseId = 0;
-        m_backend->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
+    if (m_backend) {
+        m_backend->setRoomInterestSlot(
+            m_slotName, QString(), RoomKind::Comments, [](BackendResult<Unit>) {});
     }
 }
 

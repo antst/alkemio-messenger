@@ -117,8 +117,6 @@ private:
 
     QString m_discussionRoomId;
     bool m_discussionVisible = false;
-    quint64 m_discussionLeaseId = 0;
-    quint64 m_discussionLeaseGen = 0;
     TimelineModel *m_discussionTimeline = nullptr;
 
     std::function<void(const QString &)> m_openExternalUrlFn;

@@ -24,37 +24,24 @@ Rectangle {
     readonly property bool isRead: hasSelection ? Boolean(item.isRead) : false
     readonly property bool isOfficeTarget: targetType === "office_text" || targetType === "office_sheet" ||
                                            targetType === "office_slides" || targetType === "office_drawing"
+    readonly property bool isPdfTarget: targetType === "pdf"
     readonly property string targetRoomId: (hasSelection && item.targetRoomId) ? String(item.targetRoomId) : ""
     readonly property string targetMessageId: (hasSelection && item.targetMessageId) ? String(item.targetMessageId) : ""
-    readonly property string targetSpaceId: (hasSelection && item.targetSpaceId) ? String(item.targetSpaceId) : ""
+    readonly property string targetSpaceId: (hasSelection && item.invitationSpaceId && String(item.invitationSpaceId).length > 0)
+                                            ? String(item.invitationSpaceId)
+                                            : ((hasSelection && item.targetSpaceId) ? String(item.targetSpaceId) : "")
     readonly property string targetPostId: (hasSelection && item.targetPostId) ? String(item.targetPostId) : ""
-    readonly property string targetRequestId: (hasSelection && item.targetRequestId) ? String(item.targetRequestId) : ""
-    readonly property bool isSpaceInvitation: {
-        if (!hasSelection) return false
-        if (item.isActionableSpaceInvitation !== undefined) {
-            return Boolean(item.isActionableSpaceInvitation)
-        }
-        if (targetRequestId.length === 0 || targetSpaceId.length === 0) return false
-        const kindLower = item.kind ? String(item.kind).toLowerCase() : ""
-        return kindLower === "invitation_received" || kindLower === "vc_invited"
-    }
+    readonly property string targetRequestId: (hasSelection && item.invitationRequestId && String(item.invitationRequestId).length > 0)
+                                              ? String(item.invitationRequestId)
+                                              : ((hasSelection && item.targetRequestId) ? String(item.targetRequestId) : "")
+    // WP-M7-1c DRY: strictly driven by Rust's authoritative `hasInvitationAction` / `invitation_*` fields!
+    readonly property bool isSpaceInvitation: Boolean(hasSelection && item.hasInvitationAction)
     readonly property bool hasSpaceTarget:
         Boolean(hasSelection && targetSpaceId.length > 0 && !item.hasDocumentTarget && !isSpaceInvitation)
-    readonly property var requestEvents: (hasSelection && item.requestAvailableEvents) ? item.requestAvailableEvents : []
-    readonly property string acceptEventVerb: {
-        for (let i = 0; i < requestEvents.length; ++i) {
-            const ev = String(requestEvents[i])
-            if (ev.toLowerCase().indexOf("accept") >= 0) return ev
-        }
-        return "ACCEPT"
-    }
-    readonly property string declineEventVerb: {
-        for (let i = 0; i < requestEvents.length; ++i) {
-            const ev = String(requestEvents[i])
-            if (ev.toLowerCase().indexOf("reject") >= 0 || ev.toLowerCase().indexOf("cancel") >= 0) return ev
-        }
-        return "REJECT"
-    }
+    readonly property string acceptEventVerb: (hasSelection && item.invitationAcceptEvent && String(item.invitationAcceptEvent).length > 0)
+                                              ? String(item.invitationAcceptEvent) : "ACCEPT"
+    readonly property string declineEventVerb: (hasSelection && item.invitationRejectEvent && String(item.invitationRejectEvent).length > 0)
+                                               ? String(item.invitationRejectEvent) : "REJECT"
     readonly property bool hasCommentDeepLink: targetRoomId.length > 0 && targetMessageId.length > 0
     readonly property int queueIndex: (appController && appController.activityQueueIndex !== undefined) ? appController.activityQueueIndex : -1
     readonly property int queueTotal: (appController && appController.activityQueueTotal !== undefined) ? appController.activityQueueTotal : 0
@@ -67,6 +54,7 @@ Rectangle {
         if (targetType === "office_slides") return ClarityStrings.officeTypeSlides
         if (targetType === "office_drawing") return ClarityStrings.officeTypeDrawing
         if (targetType === "office_text") return ClarityStrings.officeTypeText
+        if (targetType === "pdf") return ClarityStrings.pdfKindLabel
         if (item.isInvitation) return ClarityStrings.feedKindInvitation
         if (item.isMention) return ClarityStrings.feedKindMention
         if (item.isSpaceUpdate) return ClarityStrings.feedKindSpace
@@ -80,6 +68,7 @@ Rectangle {
         if (targetType === "office_slides") return ClarityIcons.docOfficeSlides
         if (targetType === "office_drawing") return ClarityIcons.docOfficeDrawing
         if (targetType === "office_text") return ClarityIcons.docOfficeText
+        if (targetType === "pdf") return ClarityIcons.composerFile
         if (targetType === "chat") return ClarityIcons.navChats
         if (item.isInvitation) return ClarityIcons.peopleUserPlus
         if (item.isSpaceUpdate) return ClarityIcons.navSpaces
@@ -90,6 +79,7 @@ Rectangle {
         if (targetType === "memo") return ClarityStrings.feedOpenMemo
         if (targetType === "whiteboard") return ClarityStrings.feedOpenWhiteboard
         if (isOfficeTarget) return ClarityStrings.officeOpenDocument
+        if (isPdfTarget) return ClarityStrings.pdfOpenDocument
         if (targetType === "chat") return ClarityStrings.feedOpenChat
         return ClarityStrings.feedOpenInBrowserAction
     }
@@ -98,14 +88,9 @@ Rectangle {
         if (targetType === "memo") return ClarityIcons.docMemo
         if (targetType === "whiteboard") return ClarityIcons.docWhiteboard
         if (isOfficeTarget) return kindBadgeIcon
+        if (isPdfTarget) return ClarityIcons.composerFile
         if (targetType === "chat") return ClarityIcons.navChats
         return ClarityIcons.messageExternalLink
-    }
-
-    readonly property string contextHintText: {
-        if (!hasSelection || hasSpaceTarget) return ""
-        if (item.isSpaceUpdate) return ClarityStrings.feedSpaceBrowserHint
-        return ""
     }
 
     readonly property string urlHost: {
@@ -153,14 +138,14 @@ Rectangle {
                             anchors.verticalCenter: parent.verticalCenter
                             iconUrl: root.kindBadgeIcon
                             size: 13
-                            color: ClarityTokens.accent
+                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
                         }
 
                         Text {
                             objectName: "activityDetailKindBadge"
                             anchors.verticalCenter: parent.verticalCenter
                             text: root.kindBadgeLabel
-                            color: ClarityTokens.accent
+                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
                             font.pixelSize: ClarityTokens.fontSize_caption
                             font.weight: Font.DemiBold
                         }
@@ -428,16 +413,18 @@ Rectangle {
                                             width: 6
                                             height: 6
                                             radius: 3
-                                            color: ClarityTokens.accent
+                                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
                                         }
 
                                         Text {
                                             objectName: "activityDetailReadStatusText"
                                             anchors.verticalCenter: parent.verticalCenter
                                             text: root.isRead ? ClarityStrings.feedStatusRead : ClarityStrings.feedStatusUnread
-                                            color: root.isRead ? ClarityTokens.textSecondary : ClarityTokens.accent
+                                            color: root.isRead
+                                                   ? ClarityTokens.textSecondary
+                                                   : (ClarityTokens.dark ? "#5CE1F5" : "#085968")
                                             font.pixelSize: ClarityTokens.fontSize_caption
-                                            font.weight: Font.Medium
+                                            font.weight: Font.DemiBold
                                         }
                                     }
                                 }
@@ -463,54 +450,18 @@ Rectangle {
                                 lineHeight: 1.3
                             }
 
-                            // Notification Body
-                            Text {
+                            // Notification Body (clickable autolinks via XSS-safe ClarityLinkText)
+                            ClarityLinkText {
                                 objectName: "activityDetailBody"
                                 visible: Boolean(root.item.body && root.item.body.length > 0)
                                 Layout.fillWidth: true
-                                textFormat: Text.PlainText
-                                text: root.item.body ? root.item.body : ""
+                                plainText: root.item.body ? root.item.body : ""
                                 color: ClarityTokens.textSecondary
                                 font.pixelSize: ClarityTokens.fontSize_body
-                                wrapMode: Text.Wrap
                                 lineHeight: 1.48
-                            }
-
-                            // Context Hint (Whiteboard / Space web notice)
-                            Rectangle {
-                                objectName: "activityDetailContextHint"
-                                visible: root.contextHintText.length > 0
-                                Layout.fillWidth: true
-                                implicitHeight: hintRow.implicitHeight + ClarityTokens.space_s16
-                                radius: ClarityTokens.radius_r6
-                                color: ClarityTokens.surfaceCanvas
-                                border.width: Clarity.hairline(Screen.devicePixelRatio)
-                                border.color: ClarityTokens.separator
-
-                                RowLayout {
-                                    id: hintRow
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    anchors.leftMargin: ClarityTokens.space_s12
-                                    anchors.rightMargin: ClarityTokens.space_s12
-                                    spacing: ClarityTokens.space_s8
-
-                                    ClarityIcon {
-                                        Layout.alignment: Qt.AlignVCenter
-                                        iconUrl: root.targetType === "whiteboard"
-                                                 ? ClarityIcons.docWhiteboard
-                                                 : ClarityIcons.navSpaces
-                                        size: 15
-                                        color: ClarityTokens.textTertiary
-                                    }
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        text: root.contextHintText
-                                        color: ClarityTokens.textSecondary
-                                        font.pixelSize: ClarityTokens.fontSize_caption
-                                        wrapMode: Text.Wrap
+                                onLinkClicked: (url) => {
+                                    if (root.appController && typeof root.appController.openLink === "function") {
+                                        root.appController.openLink(url)
                                     }
                                 }
                             }
@@ -548,14 +499,14 @@ Rectangle {
                                     }
                                 }
 
-                                // In-app Open in Space CTA (replaces stale web-only Space hint!)
+                                // In-app Open in Space CTA (uses generated ClarityStrings.spacesOpenInSpace!)
                                 ClarityButton {
                                     objectName: "activityDetailOpenSpaceBtn"
                                     visible: root.hasSpaceTarget
                                     variant: "primary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.navSpaces
-                                    text: qsTr("Open in Space")
+                                    text: ClarityStrings.spacesOpenInSpace
                                     onClicked: if (root.appController && typeof root.appController.openSpaceFromNotification === "function") {
                                         root.appController.openSpaceFromNotification(
                                             root.targetSpaceId, root.targetPostId, root.selectedId)
@@ -594,7 +545,7 @@ Rectangle {
 
                                 ClarityButton {
                                     objectName: "activityDetailBrowserBtn"
-                                    visible: (root.targetType === "memo" || root.targetType === "whiteboard" || root.isOfficeTarget) && root.hasValidHttpUrl
+                                    visible: (root.targetType === "memo" || root.targetType === "whiteboard" || root.isOfficeTarget || root.isPdfTarget) && root.hasValidHttpUrl
                                     variant: "secondary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.messageExternalLink
@@ -643,7 +594,7 @@ Rectangle {
                                 Text {
                                     visible: root.urlHost.length > 0
                                     text: root.urlHost
-                                    color: ClarityTokens.textTertiary
+                                    color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                     elide: Text.ElideRight
                                 }

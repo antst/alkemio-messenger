@@ -411,7 +411,14 @@ public struct SpaceWorkingListView: View {
                     }
                     Spacer()
                     if post.responseCount > 0 {
-                        Text("\(post.responseCount) \(post.responseCount == 1 ? "response" : "responses")")
+                        Text(
+                            post.responseCount == 1
+                                ? ClarityStrings.spacesResponsesOne
+                                : ClarityStrings.format(
+                                    ClarityStrings.spacesResponsesMany,
+                                    ["count": "\(post.responseCount)"]
+                                )
+                        )
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(ClarityTokens.Colors.accent)
                     }
@@ -478,9 +485,9 @@ public struct SpaceWorkingListView: View {
     }
 }
 
-/// Shared icon & label mapping for Alkemio Document types (`ADR-0018`).
+/// Shared icon & label mapping for Alkemio Document types (`ADR-0018`, `WP-M7-1c`).
 public enum SpaceDocumentPresentation {
-    public static func icon(for docType: FfiSpaceDocumentType) -> ClarityIcon {
+    public static func icon(for docType: DocumentKind) -> ClarityIcon {
         switch docType {
         case .memo: return .docMemo
         case .whiteboard: return .docWhiteboard
@@ -492,20 +499,46 @@ public enum SpaceDocumentPresentation {
         }
     }
 
-    public static func label(for docType: FfiSpaceDocumentType) -> String {
+    public static func label(for docType: DocumentKind) -> String {
         switch docType {
-        case .memo: return "Memo"
-        case .whiteboard: return "Whiteboard"
-        case .officeText: return "Document"
-        case .officeSheet: return "Spreadsheet"
-        case .officeSlides: return "Presentation"
-        case .officeDrawing: return "Drawing"
-        case .pdf: return "PDF"
-        case .other: return "Document"
+        case .memo: return ClarityStrings.docKindMemo
+        case .whiteboard: return ClarityStrings.docKindWhiteboard
+        case .officeText: return ClarityStrings.officeTypeText
+        case .officeSheet: return ClarityStrings.officeTypeSheet
+        case .officeSlides: return ClarityStrings.officeTypeSlides
+        case .officeDrawing: return ClarityStrings.officeTypeDrawing
+        case .pdf: return ClarityStrings.pdfKindLabel
+        case .other: return ClarityStrings.officeTypeText
         }
     }
 
-    public static func isOffice(_ docType: FfiSpaceDocumentType) -> Bool {
+    public static func openActionLabel(for docType: DocumentKind) -> String {
+        switch docType {
+        case .memo: return ClarityStrings.feedOpenMemo
+        case .whiteboard: return ClarityStrings.feedOpenWhiteboard
+        case .officeText, .officeSheet, .officeSlides, .officeDrawing:
+            return ClarityStrings.officeOpenDocument
+        case .pdf:
+            return ClarityStrings.pdfOpenDocument
+        case .other:
+            return ClarityStrings.feedOpenInBrowser
+        }
+    }
+
+    public static func systemImageName(for docType: DocumentKind) -> String {
+        switch docType {
+        case .memo: return "doc.text"
+        case .whiteboard: return "rectangle.on.rectangle"
+        case .officeText: return "doc.richtext"
+        case .officeSheet: return "tablecells"
+        case .officeSlides: return "rectangle.on.rectangle.angled"
+        case .officeDrawing: return "scribble.variable"
+        case .pdf: return "doc.text.fill"
+        case .other: return "safari"
+        }
+    }
+
+    public static func isOffice(_ docType: DocumentKind) -> Bool {
         switch docType {
         case .officeText, .officeSheet, .officeSlides, .officeDrawing:
             return true

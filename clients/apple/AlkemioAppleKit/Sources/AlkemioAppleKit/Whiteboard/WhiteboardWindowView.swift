@@ -826,7 +826,7 @@ public struct WhiteboardWindowView: View {
             if let url = session.browserUrl {
                 menuRow(icon: .docPopOut, title: ClarityStrings.docOpenInBrowser) {
                     showOverflowMenu = false
-                    openURL(url)
+                    MessengerStore.openExternalURLInOS(url)
                 }
 
                 menuRow(icon: .messageCopy, title: ClarityStrings.docCopyLink) {

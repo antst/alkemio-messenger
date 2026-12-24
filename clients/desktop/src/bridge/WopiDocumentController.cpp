@@ -42,7 +42,7 @@ WopiDocumentController::~WopiDocumentController() {
 }
 
 bool WopiDocumentController::hasWebUrl() const {
-    return WopiOriginPolicy::isValidEditorUrl(QUrl(m_webUrl));
+    return !WopiOriginPolicy::safeBrowserUrl(m_webUrl, m_editorUrl).isEmpty();
 }
 
 bool WopiDocumentController::hasWebEngine() const {
@@ -118,9 +118,13 @@ void WopiDocumentController::reloadSessionInternal(bool isBackgroundRefresh) {
                 self->m_errorText = res.error ? UserFacingError::message(*res.error)
                                               : QStringLiteral("Couldn't open the document.");
                 emit self->errorChanged();
-                // On background token refresh error, KEEP the live editor intact and retry with >= 60s backoff!
+                // On background token refresh error, KEEP the live editor intact and retry via Rust policy!
                 if (isBackgroundRefresh && !self->m_editorUrl.isEmpty()) {
-                    self->m_refreshTimer.start(static_cast<int>(WopiOriginPolicy::kMinRefreshBackoffMs));
+                    const std::int64_t nowMs = QDateTime::currentMSecsSinceEpoch();
+                    const std::int64_t retryMs = WopiOriginPolicy::computeRetryDelayMs(self->m_expiresAtMs, nowMs);
+                    if (retryMs > 0) {
+                        self->m_refreshTimer.start(static_cast<int>(retryMs));
+                    }
                 }
                 return;
             }
@@ -182,11 +186,12 @@ void WopiDocumentController::openExternalLink(const QString &targetUrl) {
 }
 
 void WopiDocumentController::openInBrowser() {
-    // SECURITY (`ADR-0018`): NEVER fall back to `m_editorUrl` — it embeds the short-lived WOPI access token!
-    if (!m_openExternalUrlFn || !hasWebUrl()) {
+    // SECURITY (`ADR-0018`): delegated to Rust `safe_wopi_browser_url` — NEVER leaks `editorUrl` or token!
+    const QString safeUrl = WopiOriginPolicy::safeBrowserUrl(m_webUrl, m_editorUrl);
+    if (!m_openExternalUrlFn || safeUrl.isEmpty()) {
         return;
     }
-    m_openExternalUrlFn(m_webUrl);
+    m_openExternalUrlFn(safeUrl);
 }
 
 void WopiDocumentController::setDiscussionVisible(bool visible) {
@@ -267,35 +272,22 @@ void WopiDocumentController::acquireDiscussionInterest() {
     if (m_closed || !m_backend || m_discussionRoomId.isEmpty()) {
         return;
     }
-    releaseDiscussionInterest();
     refreshDiscussionTimeline();
-    const quint64 leaseGen = ++m_discussionLeaseGen;
     QPointer<WopiDocumentController> self(this);
-    QPointer<AlkemioBackend> backendPtr(m_backend);
-    m_backend->acquireRoomInterest(
-        m_discussionRoomId, RoomKind::Comments,
-        [self, backendPtr, leaseGen](BackendResult<quint64> res) {
-            if (!res.isOk() || !res.value || *res.value == 0) {
-                return;
+    m_backend->setRoomInterestSlot(
+        QStringLiteral("wopi:") + m_documentId, m_discussionRoomId, RoomKind::Comments,
+        [self](BackendResult<Unit> res) {
+            if (self && !self->m_closed && self->m_discussionVisible && res.isOk()) {
+                self->refreshDiscussionTimeline();
             }
-            const quint64 leaseId = *res.value;
-            if (!self || self->m_closed || !self->m_discussionVisible || leaseGen != self->m_discussionLeaseGen) {
-                if (backendPtr) {
-                    backendPtr->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
-                }
-                return;
-            }
-            self->m_discussionLeaseId = leaseId;
-            self->refreshDiscussionTimeline();
         });
 }
 
 void WopiDocumentController::releaseDiscussionInterest() {
-    ++m_discussionLeaseGen;
-    if (m_discussionLeaseId != 0 && m_backend) {
-        const quint64 leaseId = m_discussionLeaseId;
-        m_discussionLeaseId = 0;
-        m_backend->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
+    if (m_backend) {
+        m_backend->setRoomInterestSlot(
+            QStringLiteral("wopi:") + m_documentId, QString(), RoomKind::Comments,
+            [](BackendResult<Unit>) {});
     }
 }
 

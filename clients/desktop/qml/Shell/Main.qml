@@ -58,6 +58,11 @@ ApplicationWindow {
         WopiDocumentWindow {}
     }
 
+    Component {
+        id: pdfWindowComponent
+        PdfDocumentWindow {}
+    }
+
     function openOrFocusDocumentWindow(docId) {
         if (!docId || !AlkemioApp) return
         if (openDocumentWindows[docId]) {
@@ -70,9 +75,11 @@ ApplicationWindow {
         const ctrl = AlkemioApp.documentController(docId)
         if (!ctrl) return
         const kind = (typeof AlkemioApp.documentKind === "function") ? AlkemioApp.documentKind(docId) : "memo"
-        const comp = (kind === "wopi")
-                     ? wopiWindowComponent
-                     : ((kind === "whiteboard") ? whiteboardWindowComponent : documentWindowComponent)
+        const comp = (kind === "pdf")
+                     ? pdfWindowComponent
+                     : ((kind === "wopi")
+                            ? wopiWindowComponent
+                            : ((kind === "whiteboard") ? whiteboardWindowComponent : documentWindowComponent))
         const win = comp.createObject(null, {
             appController: AlkemioApp,
             docController: ctrl,
@@ -501,6 +508,31 @@ ApplicationWindow {
             shellView.showVisualQaSpacesReviewMode()
         } else if (AlkemioInitialScene === "activity-briefing") {
             shellView.showVisualQaActivityBriefing()
+        } else if (AlkemioInitialScene === "activity-office-pdf") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "notifications"
+                AlkemioApp.seedActivityOfficeAndPdfForDemo()
+                AlkemioApp.selectNotification("notif-pdf-brief")
+            }
+        } else if (AlkemioInitialScene === "activity-office-detail") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "notifications"
+                AlkemioApp.seedActivityOfficeAndPdfForDemo()
+                AlkemioApp.selectNotification("notif-office-budget")
+            }
+        } else if (AlkemioInitialScene === "pdf-popout") {
+            if (AlkemioApp) {
+                AlkemioApp.openDocument(
+                    "doc-pdf-brief",
+                    "pdf",
+                    "Coastal Adaptation Grant Brief.pdf",
+                    "https://alkem.io/coastal/documents/doc-pdf-brief",
+                    "room-doc-pdf-brief")
+                const pdfCtrl = AlkemioApp.documentController("doc-pdf-brief")
+                if (pdfCtrl && pdfCtrl.discussion) {
+                    pdfCtrl.discussion.visible = true
+                }
+            }
         } else if (AlkemioInitialScene === "wopi-office" || AlkemioInitialScene === "wopi-office-readonly") {
             if (AlkemioApp) {
                 const isRo = (AlkemioInitialScene === "wopi-office-readonly")

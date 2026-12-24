@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.ActiveDiscussionState
 import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.design.ClarityColors
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
@@ -61,6 +63,8 @@ import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatMessageTime
+import io.alkem.messenger.ui.timeline.ClarityRichBlockView
+import io.alkem.messenger.ui.timeline.LinkifiedText
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiTimelineItem
 
@@ -78,6 +82,7 @@ fun PhoneDiscussionBottomSheet(
     mediaPathCache: Map<String, String>,
     initialDetentIndex: Int = 1,
     onDismiss: () -> Unit,
+    onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
@@ -148,6 +153,7 @@ fun PhoneDiscussionBottomSheet(
             showHeader = true,
             showCloseButton = true,
             onClose = onDismiss,
+            onOpenLink = onOpenLink,
             onComposerTextChanged = onComposerTextChanged,
             onSend = onSend,
             onToggleReaction = onToggleReaction,
@@ -181,6 +187,7 @@ fun DiscussionPanel(
     showHeader: Boolean = true,
     showCloseButton: Boolean = true,
     onClose: () -> Unit,
+    onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
@@ -344,6 +351,7 @@ fun DiscussionPanel(
                                 isHighlighted = item.id == discussion.highlightedMessageId,
                                 canReact = discussion.canReact,
                                 avatarPath = item.senderAvatarMxc?.let { mediaPathCache[it] },
+                                onOpenLink = onOpenLink,
                                 onToggleReaction = { emoji -> onToggleReaction(item, emoji) },
                             )
                         }
@@ -369,7 +377,7 @@ fun DiscussionPanel(
                         Text(
                             text = ClarityStrings.spacesComments,
                             style = type.bodySmall,
-                            color = colors.textTertiary,
+                            color = colors.textSecondary,
                         )
                     },
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
@@ -421,18 +429,30 @@ private fun DiscussionMessageCard(
     isHighlighted: Boolean,
     canReact: Boolean,
     avatarPath: String?,
+    onOpenLink: (String) -> Unit,
     onToggleReaction: (String) -> Unit,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
+    // Maintain >= 4.5:1 WCAG AA contrast for links & timestamps on highlighted comment cards in both Light & Dark
+    val cardBackground = when {
+        !isHighlighted -> colors.surfaceRaised
+        !colors.isDark -> Color(0xFFEBF4F6)
+        else -> colors.surfaceSelected
+    }
+    val highlightLinkColor = if (isHighlighted && !colors.isDark) {
+        Color(ClarityColors.HighContrastLight.accent)
+    } else {
+        colors.accent
+    }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .fillMaxWidth()
             .clip(cardShape)
-            .background(if (isHighlighted) colors.surfaceSelected else colors.surfaceRaised)
+            .background(cardBackground)
             .border(
                 width = if (isHighlighted) 1.5.dp else 1.dp,
                 color = if (isHighlighted) colors.accent else colors.separator,
@@ -450,7 +470,7 @@ private fun DiscussionMessageCard(
                 colorIndex = item.senderAvatarColorIndex,
                 size = 28.dp,
                 localImagePath = avatarPath,
-                presenceBorderColor = if (isHighlighted) colors.surfaceSelected else colors.surfaceRaised,
+                presenceBorderColor = cardBackground,
             )
             Text(
                 text = item.senderName ?: ClarityStrings.headerUnknownPerson,
@@ -463,44 +483,63 @@ private fun DiscussionMessageCard(
             Text(
                 text = formatMessageTime(item.timestampMs),
                 style = type.badge,
-                color = if (isHighlighted) colors.textSecondary else colors.textTertiary,
+                color = colors.textSecondary,
             )
         }
 
-        val lines = item.bodyPlain.lines()
-        val quoteLines = lines.takeWhile { it.trimStart().startsWith(">") }
-        val restBody = lines.drop(quoteLines.size).joinToString("\n").trim()
+        val blocks = item.displayRichBlocks.ifEmpty { item.richBlocks }
+        if (blocks.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                blocks.forEach { block ->
+                    ClarityRichBlockView(
+                        block = block,
+                        isInsideOwnPanel = false,
+                        textStyle = type.bodySmall,
+                        linkColor = highlightLinkColor,
+                        onOpenLink = onOpenLink,
+                    )
+                }
+            }
+        } else {
+            val lines = item.bodyPlain.lines()
+            val quoteLines = lines.takeWhile { it.trimStart().startsWith(">") }
+            val restBody = lines.drop(quoteLines.size).joinToString("\n").trim()
 
-        if (quoteLines.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                    .background(colors.surfaceCanvas)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Box(
+            if (quoteLines.isNotEmpty()) {
+                Row(
                     modifier = Modifier
-                        .width(3.dp)
-                        .height(18.dp)
-                        .clip(CircleShape)
-                        .background(colors.accent),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = quoteLines.joinToString("\n") { it.trimStart().removePrefix(">").trim() },
-                    style = type.caption.copy(fontStyle = FontStyle.Italic),
-                    color = colors.textSecondary,
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                        .background(colors.surfaceCanvas)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(18.dp)
+                            .clip(CircleShape)
+                            .background(colors.accent),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    LinkifiedText(
+                        text = quoteLines.joinToString("\n") { it.trimStart().removePrefix(">").trim() },
+                        style = type.caption.copy(fontStyle = FontStyle.Italic),
+                        color = colors.textSecondary,
+                        linkColor = highlightLinkColor,
+                        onOpenLink = onOpenLink,
+                    )
+                }
+            }
+
+            if (restBody.isNotEmpty() || quoteLines.isEmpty()) {
+                LinkifiedText(
+                    text = restBody.ifEmpty { item.bodyPlain },
+                    style = type.bodySmall,
+                    color = colors.textPrimary,
+                    linkColor = highlightLinkColor,
+                    onOpenLink = onOpenLink,
                 )
             }
-        }
-
-        if (restBody.isNotEmpty() || quoteLines.isEmpty()) {
-            Text(
-                text = restBody.ifEmpty { item.bodyPlain },
-                style = type.bodySmall,
-                color = colors.textPrimary,
-            )
         }
 
         if (item.reactions.isNotEmpty() || canReact) {

@@ -31,8 +31,16 @@ pub struct RawNotificationNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawPendingInvitation {
+    pub id: Uuid,
+    pub space_id: Option<Uuid>,
+    pub available_events: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawNotificationsPage {
     pub items: Vec<RawNotificationNode>,
+    pub pending_invitations: Vec<RawPendingInvitation>,
     pub end_cursor: Option<String>,
     pub has_next_page: bool,
     pub total_count: u32,
@@ -44,6 +52,7 @@ pub struct ResolvedNotificationDocument {
     pub kind: DocumentKind,
     pub title: Option<String>,
     pub url: Option<String>,
+    pub discussion_room_id: Option<RoomId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -698,6 +707,15 @@ impl AlkemioGraphqlClient {
     ) -> DomainResult<RawNotificationsPage> {
         const QUERY: &str = r#"
             query AlkemioNotifications($first: Int, $after: String) {
+                viewer {
+                    pageStatus {
+                        pendingInvitations {
+                            id
+                            space { id }
+                            availableEvents
+                        }
+                    }
+                }
                 notifications(first: $first, after: $after) {
                     totalCount
                     pageInfo {
@@ -724,7 +742,33 @@ impl AlkemioGraphqlClient {
 
         #[derive(Deserialize)]
         struct Data {
+            #[serde(default)]
+            viewer: Option<ViewerWrap>,
             notifications: Option<Connection>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ViewerWrap {
+            #[serde(default)]
+            page_status: Option<ViewerPageStatusWrap>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ViewerPageStatusWrap {
+            #[serde(default)]
+            pending_invitations: Option<Vec<WirePendingInvitation>>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WirePendingInvitation {
+            id: Uuid,
+            space: Option<IdOnly>,
+            #[serde(default)]
+            available_events: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct IdOnly {
+            id: Uuid,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -763,8 +807,11 @@ impl AlkemioGraphqlClient {
             message_media_kind: Option<String>,
         }
 
+        // `viewer.pageStatus.pendingInvitations` is an auxiliary fault-isolated field
+        // (`viewer.graphql:19-22`): use `execute_allow_partial_errors` so a transient failure
+        // there degrades gracefully to empty `pending_invitations` instead of breaking Activity.
         let data: Data = self
-            .execute(
+            .execute_allow_partial_errors(
                 QUERY,
                 json!({
                     "first": first.clamp(1, 50),
@@ -773,9 +820,23 @@ impl AlkemioGraphqlClient {
             )
             .await?;
 
+        let pending_invitations = data
+            .viewer
+            .and_then(|v| v.page_status)
+            .and_then(|ps| ps.pending_invitations)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|inv| RawPendingInvitation {
+                id: inv.id,
+                space_id: inv.space.map(|s| s.id),
+                available_events: inv.available_events,
+            })
+            .collect();
+
         let Some(conn) = data.notifications else {
             return Ok(RawNotificationsPage {
                 items: Vec::new(),
+                pending_invitations,
                 end_cursor: None,
                 has_next_page: false,
                 total_count: 0,
@@ -801,6 +862,7 @@ impl AlkemioGraphqlClient {
                     message_media_kind: n.message_media_kind,
                 })
                 .collect(),
+            pending_invitations,
             end_cursor: page_info.as_ref().and_then(|p| p.end_cursor.clone()),
             has_next_page: page_info.and_then(|p| p.has_next_page).unwrap_or(false),
             total_count: conn.total_count.unwrap_or(0),
@@ -899,7 +961,7 @@ impl AlkemioGraphqlClient {
             query.push_str(") { readMeta(ids: $ids) { id meta { displayName } }");
             for idx in 0..chunk.len() {
                 query.push_str(&format!(
-                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Document {{ id docType engine url docAbout: about {{ displayName }} }} ... on Post {{ url about {{ displayName }} content {{ __typename ... on DocumentContent {{ document {{ id docType engine url about {{ displayName }} }} }} }} }} }}"
+                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Document {{ id docType engine url docAbout: about {{ displayName }} }} ... on Post {{ url about {{ displayName }} room {{ id }} content {{ __typename ... on DocumentContent {{ document {{ id docType engine url about {{ displayName }} }} }} }} }} }}"
                 ));
             }
             query.push_str(" }");
@@ -961,14 +1023,24 @@ impl AlkemioGraphqlClient {
                     entry.display_name = Some(name.to_string());
                 }
                 if type_name == Some("Document") {
-                    entry.document = parse_resolved_notification_document(node, None, None);
+                    entry.document = parse_resolved_notification_document(node, None, None, None);
                 } else if type_name == Some("Post")
                     && let Some(content) = node.get("content").and_then(|v| v.as_object())
                     && content.get("__typename").and_then(|v| v.as_str()) == Some("DocumentContent")
                     && let Some(doc_obj) = content.get("document").and_then(|v| v.as_object())
                 {
-                    entry.document =
-                        parse_resolved_notification_document(doc_obj, node_about_name, node_url);
+                    let discussion_room_id = node
+                        .get("room")
+                        .and_then(|r| r.get("id"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                        .map(RoomId);
+                    entry.document = parse_resolved_notification_document(
+                        doc_obj,
+                        node_about_name,
+                        node_url,
+                        discussion_room_id,
+                    );
                 }
             }
         }
@@ -1685,18 +1757,15 @@ fn parse_resolved_notification_document(
     doc: &serde_json::Map<String, serde_json::Value>,
     fallback_title: Option<&str>,
     fallback_url: Option<&str>,
+    discussion_room_id: Option<RoomId>,
 ) -> Option<ResolvedNotificationDocument> {
     let id = doc
         .get("id")
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s.trim()).ok())?;
-    let engine = trimmed_non_empty(doc.get("engine"))?;
+    let engine = trimmed_non_empty(doc.get("engine")).unwrap_or_default();
     let doc_type = trimmed_non_empty(doc.get("docType"))?;
-    let kind = match (engine, doc_type) {
-        ("yjs", "RICHTEXT") => DocumentKind::Memo,
-        ("yjs", "EXCALIDRAW") => DocumentKind::Whiteboard,
-        _ => return None,
-    };
+    let kind = DocumentKind::from_engine_and_type(engine, doc_type)?;
     let title = doc
         .get("about")
         .or_else(|| doc.get("docAbout"))
@@ -1711,6 +1780,7 @@ fn parse_resolved_notification_document(
         kind,
         title,
         url,
+        discussion_room_id,
     })
 }
 

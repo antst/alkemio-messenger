@@ -103,17 +103,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withLink
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -458,6 +450,7 @@ fun TimelinePane(
     onRequestMedia: (mxcUri: String, fullSize: Boolean, roomId: String) -> Unit,
     onCancelMediaTransfer: (String) -> Unit,
     onRequestUrlPreview: (String) -> Unit,
+    onOpenLink: ((String) -> Unit)? = null,
     onForwardMessage: (FfiTimelineItem) -> Unit,
     onRedactMessage: (FfiTimelineItem) -> Unit,
     onLoadMessageReaders: suspend (roomId: String, messageId: String) -> List<FfiMessageReader>,
@@ -885,6 +878,7 @@ fun TimelinePane(
                                     onRequestMedia = onRequestMedia,
                                     onCancelMediaTransfer = onCancelMediaTransfer,
                                     onRequestUrlPreview = onRequestUrlPreview,
+                                    onOpenLink = onOpenLink ?: { openSafeBrowserUrl(context, it) },
                                     onToggleAudioPlay = { item, path ->
                                         audioPlayer.togglePlay(
                                             itemId = item.id,
@@ -1446,6 +1440,7 @@ private fun TimelineTurnBlock(
     onRequestMedia: (mxcUri: String, fullSize: Boolean, roomId: String) -> Unit,
     onCancelMediaTransfer: (String) -> Unit,
     onRequestUrlPreview: (String) -> Unit,
+    onOpenLink: (String) -> Unit,
     onToggleAudioPlay: (FfiTimelineItem, String?) -> Unit,
     onSeekAudio: (String, Float) -> Unit,
     onCycleAudioSpeed: () -> Unit,
@@ -1603,6 +1598,7 @@ private fun TimelineTurnBlock(
                         },
                         onCancelMediaTransfer = onCancelMediaTransfer,
                         onRequestUrlPreview = onRequestUrlPreview,
+                        onOpenLink = onOpenLink,
                         onToggleAudioPlay = { onToggleAudioPlay(first, first.mediaMxcUri?.let { mediaPathCache[it] }) },
                         onSeekAudio = { frac -> onSeekAudio(first.id, frac) },
                         onCycleAudioSpeed = onCycleAudioSpeed,
@@ -1639,6 +1635,7 @@ private fun TimelineTurnBlock(
                     },
                     onCancelMediaTransfer = onCancelMediaTransfer,
                     onRequestUrlPreview = onRequestUrlPreview,
+                    onOpenLink = onOpenLink,
                     onToggleAudioPlay = { onToggleAudioPlay(item, item.mediaMxcUri?.let { mediaPathCache[it] }) },
                     onSeekAudio = { frac -> onSeekAudio(item.id, frac) },
                     onCycleAudioSpeed = onCycleAudioSpeed,
@@ -1672,6 +1669,7 @@ private fun TimelineMessageRow(
     onRequestMedia: (Boolean) -> Unit,
     onCancelMediaTransfer: (String) -> Unit,
     onRequestUrlPreview: (String) -> Unit,
+    onOpenLink: (String) -> Unit,
     onToggleAudioPlay: () -> Unit,
     onSeekAudio: (Float) -> Unit,
     onCycleAudioSpeed: () -> Unit,
@@ -1824,14 +1822,19 @@ private fun TimelineMessageRow(
             val showBodyText = blocks.isNotEmpty() || (!hasMedia && item.bodyPlain.isNotBlank())
             if (showBodyText) {
                 if (blocks.isEmpty()) {
-                    Text(
+                    LinkifiedText(
                         text = item.bodyPlain,
                         style = type.body,
                         color = colors.textPrimary,
+                        onOpenLink = onOpenLink,
                     )
                 } else {
                     blocks.forEach { block ->
-                        RichBlockView(block = block, isInsideOwnPanel = isOwn)
+                        ClarityRichBlockView(
+                            block = block,
+                            isInsideOwnPanel = isOwn,
+                            onOpenLink = onOpenLink,
+                        )
                     }
                 }
             }
@@ -1897,7 +1900,11 @@ private fun TimelineMessageRow(
             // SSRF-safe URL Preview Card (flips to surfaceCanvas inside surfaceOwn)
             if (showLinkPreviews && firstUrl != null) {
                 urlPreviews[firstUrl]?.let { preview ->
-                    UrlPreviewCard(preview = preview, isInsideOwnPanel = isOwn)
+                    UrlPreviewCard(
+                        preview = preview,
+                        isInsideOwnPanel = isOwn,
+                        onOpenLink = onOpenLink,
+                    )
                 }
             }
         }
@@ -2052,175 +2059,6 @@ private fun QuoteReplyCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-        }
-    }
-}
-
-@Composable
-private fun RichBlockView(
-    block: FfiRichBlock,
-    isInsideOwnPanel: Boolean,
-) {
-    val colors = ClarityTheme.colors
-    val type = ClarityTheme.typography
-    val context = LocalContext.current
-
-    when (block) {
-        is FfiRichBlock.Paragraph -> {
-            Text(
-                text = buildInlineAnnotatedString(
-                    spans = block.spans,
-                    colors = colors,
-                    isInsideOwnPanel = isInsideOwnPanel,
-                    onOpenUrl = { openSafeBrowserUrl(context, it) },
-                ),
-                style = type.body,
-                color = colors.textPrimary,
-            )
-        }
-        is FfiRichBlock.Quote -> {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Min)
-                    .padding(vertical = 2.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(3.dp)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .background(colors.textTertiary),
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = buildInlineAnnotatedString(
-                        spans = block.spans,
-                        colors = colors,
-                        isInsideOwnPanel = isInsideOwnPanel,
-                        onOpenUrl = { openSafeBrowserUrl(context, it) },
-                    ),
-                    style = type.body,
-                    color = colors.textSecondary,
-                )
-            }
-        }
-        is FfiRichBlock.CodeBlock -> {
-            val codeBg = if (isInsideOwnPanel) colors.surfaceCanvas else colors.surfaceRaised
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                    .background(codeBg)
-                    .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
-                    .padding(10.dp),
-            ) {
-                Text(
-                    text = block.code,
-                    style = type.mono,
-                    color = colors.textPrimary,
-                )
-            }
-        }
-        is FfiRichBlock.BulletList -> {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                block.items.forEach { spans ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(text = "•", style = type.body, color = colors.textSecondary)
-                        Text(
-                            text = buildInlineAnnotatedString(
-                                spans = spans,
-                                colors = colors,
-                                isInsideOwnPanel = isInsideOwnPanel,
-                                onOpenUrl = { openSafeBrowserUrl(context, it) },
-                            ),
-                            style = type.body,
-                            color = colors.textPrimary,
-                        )
-                    }
-                }
-            }
-        }
-        is FfiRichBlock.OrderedList -> {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                block.items.forEachIndexed { idx, spans ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "${block.start.toInt() + idx}.",
-                            style = type.body,
-                            color = colors.textSecondary,
-                        )
-                        Text(
-                            text = buildInlineAnnotatedString(
-                                spans = spans,
-                                colors = colors,
-                                isInsideOwnPanel = isInsideOwnPanel,
-                                onOpenUrl = { openSafeBrowserUrl(context, it) },
-                            ),
-                            style = type.body,
-                            color = colors.textPrimary,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun buildInlineAnnotatedString(
-    spans: List<FfiInlineSpan>,
-    colors: ClarityPalette,
-    isInsideOwnPanel: Boolean,
-    onOpenUrl: (String) -> Unit,
-): AnnotatedString = buildAnnotatedString {
-    val inlineCodeBg = if (isInsideOwnPanel) colors.surfaceCanvas else colors.surfaceRaised
-    for (span in spans) {
-        when (span) {
-            is FfiInlineSpan.Text -> append(span.text)
-            is FfiInlineSpan.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(span.text) }
-            is FfiInlineSpan.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(span.text) }
-            is FfiInlineSpan.Underline -> withStyle(SpanStyle(textDecoration = TextDecoration.Underline)) { append(span.text) }
-            is FfiInlineSpan.Strikethrough -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(span.text) }
-            is FfiInlineSpan.Code -> withStyle(
-                SpanStyle(
-                    fontFamily = FontFamily.Monospace,
-                    background = inlineCodeBg,
-                ),
-            ) { append(span.code) }
-            is FfiInlineSpan.Spoiler -> withStyle(
-                SpanStyle(
-                    color = colors.textSecondary,
-                    background = inlineCodeBg,
-                ),
-            ) { append(span.text) }
-            is FfiInlineSpan.Link -> {
-                val link = LinkAnnotation.Url(
-                    url = span.url,
-                    styles = TextLinkStyles(
-                        style = SpanStyle(
-                            color = colors.accent,
-                            textDecoration = TextDecoration.Underline,
-                        ),
-                    ),
-                    linkInteractionListener = { onOpenUrl(span.url) },
-                )
-                withLink(link) { append(span.label) }
-            }
-            is FfiInlineSpan.StyledLink -> {
-                val link = LinkAnnotation.Url(
-                    url = span.url,
-                    styles = TextLinkStyles(
-                        style = SpanStyle(
-                            color = colors.accent,
-                            fontWeight = if (span.bold) FontWeight.SemiBold else FontWeight.Normal,
-                            fontStyle = if (span.italic) FontStyle.Italic else FontStyle.Normal,
-                            textDecoration = if (span.strikethrough) TextDecoration.LineThrough else TextDecoration.Underline,
-                        ),
-                    ),
-                    linkInteractionListener = { onOpenUrl(span.url) },
-                )
-                withLink(link) { append(span.label) }
-            }
         }
     }
 }

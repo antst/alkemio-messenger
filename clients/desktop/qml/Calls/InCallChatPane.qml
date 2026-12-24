@@ -12,32 +12,6 @@ Rectangle {
     property var appController: null
     property bool isUndocked: false
 
-    function escapeHtml(raw) {
-        return raw.replace(/&/g, "&amp;")
-                  .replace(/</g, "&lt;")
-                  .replace(/>/g, "&gt;")
-                  .replace(/"/g, "&quot;")
-    }
-
-    function formatInlineRichText(raw) {
-        let s = escapeHtml(raw)
-        // Inline code spans `code`
-        const codeBg = ClarityTokens.dark ? "#2A2F36" : "#E8EDF2"
-        s = s.replace(/`([^`\n]+)`/g, function(_, code) {
-            return "<span style=\"font-family:monospace;background-color:" + codeBg + ";\">&nbsp;" + code + "&nbsp;</span>"
-        })
-        // Bold **text**
-        s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-        // Italic *text*
-        s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
-        // Clickable https:// / http:// links
-        const linkColor = ClarityTokens.accent.toString()
-        s = s.replace(/(https?:\/\/[^\s<]+)/g, function(url) {
-            return "<a href=\"" + url + "\" style=\"color:" + linkColor + ";text-decoration:underline;\">" + url + "</a>"
-        })
-        return s.replace(/\r?\n/g, "<br/>")
-    }
-
     function parseBodyBlocks(shown) {
         if (!shown || shown.length === 0) return []
         const blocks = []
@@ -288,18 +262,17 @@ Rectangle {
                                             Layout.fillWidth: true
                                             implicitHeight: isCode ? codeCard.implicitHeight : richPara.implicitHeight
 
-                                            Text {
+                                            ClarityLinkText {
                                                 id: richPara
                                                 visible: !parent.isCode
                                                 width: parent.width
-                                                textFormat: Text.RichText
-                                                text: parent.isCode ? "" : root.formatInlineRichText(parent.modelData.text)
+                                                plainText: parent.isCode ? "" : parent.modelData.text
                                                 color: ClarityTokens.textPrimary
-                                                linkColor: ClarityTokens.accent
                                                 font.pixelSize: ClarityTokens.fontSize_bodySmall
-                                                wrapMode: Text.Wrap
-                                                onLinkActivated: (link) => {
-                                                    if (root.appController && typeof root.appController.openExternalUrl === "function") {
+                                                onLinkClicked: (link) => {
+                                                    if (root.appController && typeof root.appController.openLink === "function") {
+                                                        root.appController.openLink(link)
+                                                    } else if (root.appController && typeof root.appController.openExternalUrl === "function") {
                                                         root.appController.openExternalUrl(link)
                                                     }
                                                 }

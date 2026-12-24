@@ -43,6 +43,7 @@ Rectangle {
             if (dt === "office_sheet") return ClarityIcons.docOfficeSheet
             if (dt === "office_slides") return ClarityIcons.docOfficeSlides
             if (dt === "office_drawing") return ClarityIcons.docOfficeDrawing
+            if (dt === "pdf") return ClarityIcons.composerFile
             return ClarityIcons.docMemo
         }
         return post.response_count > 0 ? ClarityIcons.spacesDiscussion : ClarityIcons.docMemo
@@ -53,6 +54,7 @@ Rectangle {
         const k = it.kind ? String(it.kind) : ""
         if (k === "whiteboard") return ClarityIcons.docWhiteboard
         if (k === "office_doc") return ClarityIcons.docOfficeSheet
+        if (k === "pdf") return ClarityIcons.composerFile
         if (k === "space") return ClarityIcons.navSpaces
         return ClarityIcons.docMemo
     }
@@ -418,7 +420,9 @@ Rectangle {
                                     parts.push(String(modelData.current_stage_name))
                                 }
                                 if (modelData.member_count && Number(modelData.member_count) > 0) {
-                                    parts.push(String(modelData.member_count) + " " + ClarityStrings.spacesMembers.toLowerCase())
+                                    const mc = Number(modelData.member_count)
+                                    parts.push(mc === 1 ? ClarityStrings.spacesMembersOne
+                                                        : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: mc }))
                                 }
                                 return parts.join(" · ")
                             }
@@ -802,7 +806,7 @@ Rectangle {
                                 Layout.fillWidth: true
                                 textFormat: Text.PlainText
                                 text: (modelData.author && modelData.author.display_name) ? String(modelData.author.display_name) : ""
-                                color: ClarityTokens.textSecondary
+                                color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                 font.pixelSize: ClarityTokens.fontSize_caption
                                 elide: Text.ElideRight
                             }
@@ -857,10 +861,14 @@ Rectangle {
                             parts.push(String(modelData.stage_name))
                         }
                         if (modelData.response_count && Number(modelData.response_count) > 0) {
-                            parts.push(ClarityStrings.format(ClarityStrings.spacesResponsesCount, { count: Number(modelData.response_count) }))
+                            const rc = Number(modelData.response_count)
+                            parts.push(rc === 1 ? ClarityStrings.spacesResponsesOne
+                                                : ClarityStrings.format(ClarityStrings.spacesResponsesMany, { count: rc }))
                         }
                         if (modelData.content_kind === "poll" && modelData.poll && modelData.poll.total_votes !== undefined) {
-                            parts.push(ClarityStrings.format(ClarityStrings.spacesPollVotesCount, { count: Number(modelData.poll.total_votes) }))
+                            const vc = Number(modelData.poll.total_votes)
+                            parts.push(vc === 1 ? ClarityStrings.spacesPollVotesOne
+                                                : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: vc }))
                         }
                         return parts.join(" · ")
                     }
@@ -893,7 +901,9 @@ Rectangle {
                                 Layout.topMargin: 2
                                 iconUrl: root.iconForPost(modelData)
                                 size: 16
-                                color: selected ? ClarityTokens.accent : ClarityTokens.textSecondary
+                                color: selected
+                                       ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                       : ClarityTokens.textSecondary
                             }
 
                             ColumnLayout {
@@ -915,7 +925,7 @@ Rectangle {
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
                                     text: subMeta
-                                    color: ClarityTokens.textSecondary
+                                    color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                     elide: Text.ElideRight
                                 }

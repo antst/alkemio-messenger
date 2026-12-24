@@ -110,7 +110,8 @@ final class ClaritySlice4Tests: XCTestCase {
             actorAvatarColorIndex: 0,
             isRead: false,
             createdAtMs: 1_766_150_000_000,
-            browserUrl: "https://alkem.io/hub/circular-economy/posts/1"
+            browserUrl: "https://alkem.io/hub/circular-economy/posts/1",
+            briefingSection: .moved
         )
         let readItem = FfiAlkemioNotificationItem(
             id: "notif-2",
@@ -124,7 +125,8 @@ final class ClaritySlice4Tests: XCTestCase {
             actorAvatarColorIndex: 1,
             isRead: true,
             createdAtMs: 1_766_140_000_000,
-            browserUrl: "https://alkem.io/hub/product-design"
+            browserUrl: "https://alkem.io/hub/product-design",
+            briefingSection: .earlier
         )
 
         var markedIds: [[String]] = []

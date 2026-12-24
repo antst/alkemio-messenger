@@ -19,10 +19,12 @@ import uniffi.alkemio_ffi.DocumentIntent
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorPresence
 import uniffi.alkemio_ffi.FfiActorProfile
+import uniffi.alkemio_ffi.FfiAlkemioLinkTarget
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
 import uniffi.alkemio_ffi.FfiBoardSession
+import uniffi.alkemio_ffi.FfiCachedPdfDocument
 import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderSummary
@@ -45,6 +47,7 @@ import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionSender
+import uniffi.alkemio_ffi.FfiResolvedDocumentTarget
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomMessageContextPage
@@ -407,6 +410,13 @@ interface AlkemioClientGateway {
     }
     suspend fun acquireRoomInterest(roomUuid: String, kind: FfiRoomKind): ULong = 0uL
     suspend fun releaseRoomInterest(leaseId: ULong) {}
+    suspend fun setRoomInterestSlot(slot: String, roomUuid: String?, kind: FfiRoomKind) {}
+    suspend fun clearAllRoomInterestSlots() {}
+    suspend fun resolveAlkemioLink(url: String): FfiAlkemioLinkTarget = FfiAlkemioLinkTarget.ExternalUrl(url)
+    suspend fun resolveDocumentTarget(documentUuid: String): FfiResolvedDocumentTarget? = null
+    suspend fun fetchDocumentPdf(documentUuid: String): FfiCachedPdfDocument {
+        throw UnsupportedOperationException("fetchDocumentPdf not implemented")
+    }
     suspend fun fetchRoomMessageContext(
         roomUuid: String,
         eventUuid: String,
@@ -737,6 +747,14 @@ class RealAlkemioClientGateway(
     override suspend fun acquireRoomInterest(roomUuid: String, kind: FfiRoomKind): ULong =
         client.acquireRoomInterest(roomUuid, kind)
     override suspend fun releaseRoomInterest(leaseId: ULong) = client.releaseRoomInterest(leaseId)
+    override suspend fun setRoomInterestSlot(slot: String, roomUuid: String?, kind: FfiRoomKind) =
+        client.setRoomInterestSlot(slot, roomUuid, kind)
+    override suspend fun clearAllRoomInterestSlots() = client.clearAllRoomInterestSlots()
+    override suspend fun resolveAlkemioLink(url: String): FfiAlkemioLinkTarget = client.resolveAlkemioLink(url)
+    override suspend fun resolveDocumentTarget(documentUuid: String): FfiResolvedDocumentTarget? =
+        client.resolveDocumentTarget(documentUuid)
+    override suspend fun fetchDocumentPdf(documentUuid: String): FfiCachedPdfDocument =
+        client.fetchDocumentPdf(documentUuid)
     override suspend fun fetchRoomMessageContext(
         roomUuid: String,
         eventUuid: String,
