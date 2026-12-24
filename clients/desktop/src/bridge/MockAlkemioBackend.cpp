@@ -463,8 +463,8 @@ void MockAlkemioBackend::seedDemoData() {
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-3"),
-            .category = QStringLiteral("Invitation"),
-            .kind = QStringLiteral("SPACE_INVITE"),
+            .category = QStringLiteral("space_member"),
+            .kind = QStringLiteral("invitation_received"),
             .title = QStringLiteral("Sofia Morales invited you to Community Energy Grid"),
             .body = QStringLiteral("Join the working group coordinating municipal clean-energy microgrid pilots."),
             .actorName = QStringLiteral("Sofia Morales"),
@@ -490,6 +490,7 @@ void MockAlkemioBackend::seedDemoData() {
             .createdAtMs = now - 26 * hr,
             .browserUrl = QStringLiteral("https://alkem.io/alkemio/updates/clarity-milestone"),
             .targetSpaceId = QStringLiteral("space-coastal"),
+            .targetPostId = QStringLiteral("post-coastal-callout"),
         },
     };
 
@@ -1507,7 +1508,15 @@ void MockAlkemioBackend::seedDemoData() {
             {QStringLiteral("created_at_ms"), now - 4 * hr},
             {QStringLiteral("updated_at_ms"), now - 50 * min},
             {QStringLiteral("comments_enabled"), true},
-            {QStringLiteral("room"), postCallout.value(QStringLiteral("room"))},
+            {QStringLiteral("room"),
+             QVariantMap{
+                 {QStringLiteral("id"), QStringLiteral("room-resp-coastal-2-comments")},
+                 {QStringLiteral("kind"), QStringLiteral("comments")},
+                 {QStringLiteral("message_count"), 2},
+                 {QStringLiteral("last_message_at_ms"), now - 12 * min},
+                 {QStringLiteral("can_create_message"), true},
+                 {QStringLiteral("can_react"), true},
+             }},
         },
         QVariantMap{
             {QStringLiteral("id"), QStringLiteral("resp-coastal-3")},
@@ -1522,7 +1531,15 @@ void MockAlkemioBackend::seedDemoData() {
             {QStringLiteral("created_at_ms"), now - 2 * hr},
             {QStringLiteral("updated_at_ms"), now - 30 * min},
             {QStringLiteral("comments_enabled"), true},
-            {QStringLiteral("room"), postCallout.value(QStringLiteral("room"))},
+            {QStringLiteral("room"),
+             QVariantMap{
+                 {QStringLiteral("id"), QStringLiteral("room-resp-coastal-3-comments")},
+                 {QStringLiteral("kind"), QStringLiteral("comments")},
+                 {QStringLiteral("message_count"), 1},
+                 {QStringLiteral("last_message_at_ms"), now - 20 * min},
+                 {QStringLiteral("can_create_message"), true},
+                 {QStringLiteral("can_react"), true},
+             }},
         },
     };
     m_postResponses.insert(QStringLiteral("post-coastal-callout"), calloutResponses);
@@ -1647,6 +1664,52 @@ void MockAlkemioBackend::seedDemoData() {
                 .bodyPlain = QStringLiteral("Yes — the harbor guild included quarterly winter inspections in Annex B."),
                 .sendState = SendState::Sent,
                 .isReadByPeer = true,
+            },
+        });
+
+    m_timelines.insert(
+        QStringLiteral("room-resp-coastal-2-comments"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-resp2-1"),
+                .roomId = QStringLiteral("room-resp-coastal-2-comments"),
+                .senderId = QStringLiteral("actor-sofia"),
+                .senderName = QStringLiteral("Sofia Morales"),
+                .senderAvatarMonogram = QStringLiteral("SM"),
+                .senderAvatarColorIndex = 4,
+                .isSelf = false,
+                .timestampMs = now - 35 * min,
+                .bodyPlain = QStringLiteral("> \"14 hectares of intertidal marshland\"\n\nThe regional ecology team confirmed sediment baseline surveys can start next month."),
+                .sendState = SendState::Sent,
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-resp2-2"),
+                .roomId = QStringLiteral("room-resp-coastal-2-comments"),
+                .senderId = QStringLiteral("actor-liam"),
+                .senderName = QStringLiteral("Liam Patel"),
+                .senderAvatarMonogram = QStringLiteral("LP"),
+                .senderAvatarColorIndex = 2,
+                .isSelf = false,
+                .timestampMs = now - 12 * min,
+                .bodyPlain = QStringLiteral("Added the co-funding letter from the dike authority to the attachment list."),
+                .sendState = SendState::Sent,
+            },
+        });
+
+    m_timelines.insert(
+        QStringLiteral("room-resp-coastal-3-comments"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-resp3-1"),
+                .roomId = QStringLiteral("room-resp-coastal-3-comments"),
+                .senderId = QStringLiteral("actor-noah"),
+                .senderName = QStringLiteral("Noah Kim"),
+                .senderAvatarMonogram = QStringLiteral("NK"),
+                .senderAvatarColorIndex = 3,
+                .isSelf = false,
+                .timestampMs = now - 20 * min,
+                .bodyPlain = QStringLiteral("LoRaWAN gateway coverage covers all 8 sluice gates with 18 dB margin."),
+                .sendState = SendState::Sent,
             },
         });
 
@@ -2436,6 +2499,8 @@ void MockAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
         cb(BackendResult<int>::err(err));
         return;
     }
+    ++m_markAlkemioNotificationsReadCalls;
+    m_lastMarkedNotificationReadIds = ids;
     for (auto &it : m_alkemioNotifications) {
         if (!it.isRead && ids.contains(it.id)) {
             it.isRead = true;
@@ -4911,19 +4976,19 @@ void MockAlkemioBackend::seedActivityStillOpenItemForDemo() {
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     m_alkemioNotifications.append(AlkemioNotificationItemDto{
         .id = QStringLiteral("notif-still-open"),
-        .category = QStringLiteral("Invitation"),
-        .kind = QStringLiteral("SPACE_INVITE"),
-        .title = QStringLiteral("Liam Patel invited you to Harbor Pilot"),
-        .body = QStringLiteral("Still awaiting your response for the field sensor working group."),
-        .actorName = QStringLiteral("Liam Patel"),
-        .actorAvatarMonogram = QStringLiteral("LP"),
-        .actorAvatarColorIndex = 2,
+        .category = QStringLiteral("space_member"),
+        .kind = QStringLiteral("invitation_received"),
+        .title = QStringLiteral("Harbor Pilot · Reviewer invitation still open"),
+        .body = QStringLiteral("You viewed this invitation earlier; accept or decline when ready."),
+        .actorName = QStringLiteral("Maya Lin"),
+        .actorAvatarMonogram = QStringLiteral("ML"),
+        .actorAvatarColorIndex = 1,
         .isRead = true,
         .createdAtMs = now - 14LL * 3'600'000,
-        .browserUrl = QStringLiteral("https://alkem.io/coastal/harbor-pilot"),
+        .browserUrl = QStringLiteral("https://alkem.io/coastal/harbor-pilot/invitations"),
         .targetSpaceId = QStringLiteral("space-coastal-harbor"),
         .targetRequestId = QStringLiteral("req-harbor-still-open"),
-        .requestAvailableEvents = QStringList{QStringLiteral("ACCEPT"), QStringLiteral("REJECT")},
+        .requestAvailableEvents = {QStringLiteral("ACCEPT"), QStringLiteral("REJECT")},
     });
 }
 

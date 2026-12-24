@@ -111,7 +111,9 @@ Item {
             root.appController.activeNavSection = "spaces"
             root.appController.activateSpaceLens("space-coastal")
             root.appController.enterReviewMode("post-coastal-callout")
-            root.appController.openSpaceDiscussion("room-post-callout-comments", "Pilot location proposals", "comments")
+            root.appController.openSpaceDiscussion("room-post-callout-comments", "Rotterdam South — Floating Breakwater", "comments")
+            // Step to Response 2 / 3 so QA verifies rebound Discussion drawer!
+            root.appController.stepSpaceResponse(1)
         }
     }
 
@@ -119,7 +121,7 @@ Item {
         if (root.appController) {
             root.appController.activeNavSection = "notifications"
             root.appController.seedActivityStillOpenForDemo()
-            root.appController.selectNotification("notif-3")
+            root.appController.selectNotification("notif-4")
         }
     }
 

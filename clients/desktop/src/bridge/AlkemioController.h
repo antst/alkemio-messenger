@@ -618,6 +618,9 @@ public:
                                          const QString &spaceId = QString(),
                                          const QString &postId = QString(),
                                          const QString &title = QString());
+    Q_INVOKABLE void openSpaceFromNotification(const QString &spaceId,
+                                               const QString &postId = QString(),
+                                               const QString &notificationId = QString());
     Q_INVOKABLE void activityQueueNext();
     Q_INVOKABLE void activityQueueDone();
     Q_INVOKABLE void returnToPreviousContext();
@@ -726,6 +729,7 @@ private:
     void fetchActiveSpaceActivity();
     void loadSpaceLensState(const QString &spaceId);
     void persistSpaceLensState(std::optional<qint64> welcomedAtMs = std::nullopt);
+    void rebindDiscussionForActiveResponse();
     void recordRecentWork(const QString &objectId,
                           const QString &kind,
                           const QString &title,
@@ -876,8 +880,10 @@ private:
     QVariantMap m_activeSpaceDetail;
     QVariantMap m_activeSpaceLensState;
     bool m_lensStateLoaded = false;
+    bool m_lensStateLoadFailed = false;
     std::uint64_t m_lensStateGen = 0;
-    bool m_pendingCommentDeepLink = false;
+    bool m_inDeepLinkActivation = false;
+    bool m_suppressAutoSelectForDeepLink = false;
     QString m_spaceScope = QStringLiteral("all");
     QString m_activeSpaceStageId;
     QVariantList m_spaceVisibleStages;
@@ -885,6 +891,7 @@ private:
     QString m_spacePostsEndCursor;
     bool m_spacePostsHasNextPage = false;
     QVariantList m_spaceMembers;
+    std::uint64_t m_spaceMembersGen = 0;
     QString m_spaceMembersTerms;
     QString m_spaceMembersEndCursor;
     bool m_spaceMembersHasNextPage = false;

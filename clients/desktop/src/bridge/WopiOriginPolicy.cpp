@@ -105,7 +105,12 @@ std::int64_t WopiOriginPolicy::computeRefreshDelayMs(std::int64_t expiresAtMs,
     if (expiresAtMs <= 0 || nowMs <= 0) {
         return 0;
     }
-    const std::int64_t remainingUntilLead = expiresAtMs - nowMs - kRefreshLeadMs;
+    const std::int64_t remaining = expiresAtMs - nowMs;
+    // Short-lived WOPI token (< 20 min remaining): skip proactive refresh rather than spinning every 60s.
+    if (remaining <= kRefreshLeadMs) {
+        return 0;
+    }
+    const std::int64_t remainingUntilLead = remaining - kRefreshLeadMs;
     if (remainingUntilLead > kMaxTimerChunkMs) {
         return kMaxTimerChunkMs;
     }

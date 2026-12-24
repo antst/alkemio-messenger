@@ -266,6 +266,18 @@ Rectangle {
                         return selectedIds.length >= minC && selectedIds.length <= effMax
                     }
 
+                    readonly property string pollChoicesHint: {
+                        if (!pollObj || pollObj.status === "closed") return ""
+                        const minC = (pollObj.min_choices !== undefined && Number(pollObj.min_choices) > 0) ? Number(pollObj.min_choices) : 1
+                        const allowsMulti = Boolean(pollObj.allows_multiple)
+                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
+                                     ? Number(pollObj.max_choices) : (allowsMulti ? 0 : 1)
+                        if (!allowsMulti || maxC === 1) return qsTr("Choose 1")
+                        if (maxC > minC) return qsTr("Choose %1–%2").arg(minC).arg(maxC)
+                        if (maxC === minC) return qsTr("Choose %1").arg(minC)
+                        return qsTr("Choose at least %1").arg(minC)
+                    }
+
                     Connections {
                         target: root.appController
                         ignoreUnknownSignals: true
@@ -396,13 +408,12 @@ Rectangle {
                                 spacing: ClarityTokens.space_s8
 
                                 Text {
+                                    objectName: "activityInlinePollHint"
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
                                     text: (inlinePollHeader.pollObj && inlinePollHeader.pollObj.my_votes && inlinePollHeader.pollObj.my_votes.length > 0)
                                           ? ClarityStrings.spacesPollVoted
-                                          : qsTr("Choose %1–%2")
-                                                .arg(inlinePollHeader.pollObj ? (inlinePollHeader.pollObj.min_choices || 1) : 1)
-                                                .arg(inlinePollHeader.pollObj ? (inlinePollHeader.pollObj.max_choices || 1) : 1)
+                                          : inlinePollHeader.pollChoicesHint
                                     color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                 }
@@ -433,10 +444,13 @@ Rectangle {
                     readonly property string reqId: modelData && modelData.targetRequestId ? String(modelData.targetRequestId) : ""
                     readonly property string targetSpaceId: modelData && modelData.targetSpaceId ? String(modelData.targetSpaceId) : ""
                     readonly property bool isSpaceInvitation: {
-                        if (reqId.length === 0 || targetSpaceId.length === 0 || !modelData) return false
+                        if (!modelData) return false
+                        if (modelData.isActionableSpaceInvitation !== undefined) {
+                            return Boolean(modelData.isActionableSpaceInvitation)
+                        }
+                        if (reqId.length === 0 || targetSpaceId.length === 0) return false
                         const kindLower = modelData.kind ? String(modelData.kind).toLowerCase() : ""
-                        const catLower = modelData.category ? String(modelData.category).toLowerCase() : ""
-                        return kindLower.indexOf("invit") >= 0 || catLower.indexOf("invit") >= 0
+                        return kindLower === "invitation_received" || kindLower === "vc_invited"
                     }
                     readonly property var reqEvents: (modelData && modelData.requestAvailableEvents) ? modelData.requestAvailableEvents : []
                     readonly property string acceptVerb: {

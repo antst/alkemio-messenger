@@ -29,8 +29,17 @@ Rectangle {
     readonly property string targetSpaceId: (hasSelection && item.targetSpaceId) ? String(item.targetSpaceId) : ""
     readonly property string targetPostId: (hasSelection && item.targetPostId) ? String(item.targetPostId) : ""
     readonly property string targetRequestId: (hasSelection && item.targetRequestId) ? String(item.targetRequestId) : ""
-    readonly property bool isSpaceInvitation:
-        Boolean(hasSelection && targetRequestId.length > 0 && targetSpaceId.length > 0 && item.isInvitation)
+    readonly property bool isSpaceInvitation: {
+        if (!hasSelection) return false
+        if (item.isActionableSpaceInvitation !== undefined) {
+            return Boolean(item.isActionableSpaceInvitation)
+        }
+        if (targetRequestId.length === 0 || targetSpaceId.length === 0) return false
+        const kindLower = item.kind ? String(item.kind).toLowerCase() : ""
+        return kindLower === "invitation_received" || kindLower === "vc_invited"
+    }
+    readonly property bool hasSpaceTarget:
+        Boolean(hasSelection && targetSpaceId.length > 0 && !item.hasDocumentTarget && !isSpaceInvitation)
     readonly property var requestEvents: (hasSelection && item.requestAvailableEvents) ? item.requestAvailableEvents : []
     readonly property string acceptEventVerb: {
         for (let i = 0; i < requestEvents.length; ++i) {
@@ -94,7 +103,7 @@ Rectangle {
     }
 
     readonly property string contextHintText: {
-        if (!hasSelection) return ""
+        if (!hasSelection || hasSpaceTarget) return ""
         if (item.isSpaceUpdate) return ClarityStrings.feedSpaceBrowserHint
         return ""
     }
@@ -373,7 +382,9 @@ Rectangle {
                                     spacing: ClarityTokens.space_s2
 
                                     Text {
+                                        objectName: "activityDetailActorName"
                                         Layout.fillWidth: true
+                                        textFormat: Text.PlainText
                                         text: (root.item.actorName && root.item.actorName.length > 0)
                                               ? root.item.actorName
                                               : root.kindBadgeLabel
@@ -385,6 +396,7 @@ Rectangle {
 
                                     Text {
                                         Layout.fillWidth: true
+                                        textFormat: Text.PlainText
                                         text: root.item.fullTimestampText && root.item.fullTimestampText.length > 0
                                               ? root.item.fullTimestampText
                                               : (root.item.timestampText ? root.item.timestampText : "")
@@ -536,6 +548,20 @@ Rectangle {
                                     }
                                 }
 
+                                // In-app Open in Space CTA (replaces stale web-only Space hint!)
+                                ClarityButton {
+                                    objectName: "activityDetailOpenSpaceBtn"
+                                    visible: root.hasSpaceTarget
+                                    variant: "primary"
+                                    implicitHeight: 38
+                                    iconSource: ClarityIcons.navSpaces
+                                    text: qsTr("Open in Space")
+                                    onClicked: if (root.appController && typeof root.appController.openSpaceFromNotification === "function") {
+                                        root.appController.openSpaceFromNotification(
+                                            root.targetSpaceId, root.targetPostId, root.selectedId)
+                                    }
+                                }
+
                                 // Exact Comment Deep-Link (`/rooms/{roomId}/context/{eventId}`)
                                 ClarityButton {
                                     objectName: "activityDetailCommentDeepLinkBtn"
@@ -555,7 +581,7 @@ Rectangle {
                                 ClarityButton {
                                     objectName: "activityDetailPrimaryBtn"
                                     visible: root.targetType !== "none"
-                                    variant: root.isSpaceInvitation ? "secondary" : "primary"
+                                    variant: (root.isSpaceInvitation || root.hasSpaceTarget) ? "secondary" : "primary"
                                     implicitHeight: 38
                                     iconSource: root.primaryActionIcon
                                     text: root.primaryActionLabel

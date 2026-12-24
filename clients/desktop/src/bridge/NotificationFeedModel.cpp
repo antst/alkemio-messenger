@@ -270,6 +270,51 @@ QString NotificationFeedModel::visibleNotificationIdAt(int row) const {
     return m_visibleItems.at(row).id;
 }
 
+QString NotificationFeedModel::notificationIdForRequest(const QString &requestId) const {
+    if (requestId.isEmpty()) {
+        return {};
+    }
+    for (const auto &it : m_allItems) {
+        if (it.targetRequestId == requestId) {
+            return it.id;
+        }
+    }
+    return {};
+}
+
+bool NotificationFeedModel::isActionableSpaceInvitationKind(const QString &kind) {
+    const QString k = kind.trimmed().toLower();
+    // Exact `server-go` open invitee kinds — explicitly excludes admin response/welcome notices
+    // (e.g. `space_admin_community_invitation_response`, `organization_admin_associate_invitation_response`).
+    return k == QLatin1String("invitation_received") ||
+           k == QLatin1String("vc_invited");
+}
+
+bool NotificationFeedModel::isActionableSpaceInvitation(const AlkemioNotificationItemDto &item) {
+    if (item.targetRequestId.isEmpty() || item.targetSpaceId.isEmpty()) {
+        return false;
+    }
+    if (!isActionableSpaceInvitationKind(item.kind)) {
+        return false;
+    }
+    if (!item.requestAvailableEvents.isEmpty()) {
+        bool hasActionVerb = false;
+        for (const auto &ev : item.requestAvailableEvents) {
+            const QString lower = ev.trimmed().toLower();
+            if (lower.contains(QLatin1String("accept")) ||
+                lower.contains(QLatin1String("reject")) ||
+                lower.contains(QLatin1String("cancel"))) {
+                hasActionVerb = true;
+                break;
+            }
+        }
+        if (!hasActionVerb) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item, const QString &filter) {
     if (filter == QLatin1String("unread")) {
         return !item.isRead;
@@ -279,8 +324,7 @@ bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item
                item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     }
     if (filter == QLatin1String("invitations")) {
-        return item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
-               item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
+        return isActionableSpaceInvitationKind(item.kind);
     }
     return true;
 }
@@ -290,29 +334,30 @@ QString NotificationFeedModel::classifyBucket(const AlkemioNotificationItemDto &
                            item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     const bool isReply = item.kind.contains(QLatin1String("reply"), Qt::CaseInsensitive) ||
                          item.kind.contains(QLatin1String("comment"), Qt::CaseInsensitive);
-    const bool isInvite = !item.targetRequestId.isEmpty() &&
-                          (item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
-                           item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive));
+    const bool isOpenInvite = isActionableSpaceInvitation(item);
     const bool isPoll = item.kind.contains(QLatin1String("poll"), Qt::CaseInsensitive) ||
                         item.category.contains(QLatin1String("poll"), Qt::CaseInsensitive);
     if (!item.isRead) {
-        if (isMention || isReply || isInvite || isPoll) {
+        if (isMention || isReply || isOpenInvite || isPoll) {
             return QStringLiteral("needs_you");
         }
         return QStringLiteral("moved");
     }
-    // Answered invitations have cleared targetRequestId so they drop cleanly into `earlier`.
-    if (isInvite || isPoll) {
+    if (isOpenInvite || isPoll) {
         return QStringLiteral("still_open");
     }
     return QStringLiteral("earlier");
 }
 
 QVariantMap NotificationFeedModel::itemToVariantMap(const AlkemioNotificationItemDto &it) {
+    const bool openInvite = isActionableSpaceInvitation(it);
+    const QString displayCategory = isActionableSpaceInvitationKind(it.kind)
+                                        ? QStringLiteral("Invitation")
+                                        : it.category;
     return {
         {QStringLiteral("entryType"), QStringLiteral("item")},
         {QStringLiteral("notificationId"), it.id},
-        {QStringLiteral("category"), it.category},
+        {QStringLiteral("category"), displayCategory},
         {QStringLiteral("kind"), it.kind},
         {QStringLiteral("title"), it.title},
         {QStringLiteral("body"), it.body},
@@ -335,6 +380,7 @@ QVariantMap NotificationFeedModel::itemToVariantMap(const AlkemioNotificationIte
         {QStringLiteral("targetPostId"), it.targetPostId},
         {QStringLiteral("targetRequestId"), it.targetRequestId},
         {QStringLiteral("requestAvailableEvents"), it.requestAvailableEvents},
+        {QStringLiteral("isActionableSpaceInvitation"), openInvite},
         {QStringLiteral("sectionBucket"), classifyBucket(it)},
     };
 }

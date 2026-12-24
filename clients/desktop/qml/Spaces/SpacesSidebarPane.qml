@@ -648,6 +648,14 @@ Rectangle {
 
                         MenuItem {
                             text: ClarityStrings.spacesAllStages
+                            contentItem: Text {
+                                textFormat: Text.PlainText
+                                text: parent.text
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideRight
+                            }
                             onTriggered: if (root.appController) root.appController.setSpaceStageId("")
                         }
 
@@ -659,6 +667,14 @@ Rectangle {
                                 readonly property string sid: modelData.id ? String(modelData.id) : ""
                                 text: (modelData.name ? String(modelData.name) : "") +
                                       (modelData.is_current ? (" · " + ClarityStrings.spacesCurrentStage) : "")
+                                contentItem: Text {
+                                    textFormat: Text.PlainText
+                                    text: parent.text
+                                    color: ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                }
                                 onTriggered: if (root.appController) root.appController.setSpaceStageId(sid)
                             }
                         }

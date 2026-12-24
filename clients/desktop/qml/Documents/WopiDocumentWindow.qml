@@ -24,8 +24,9 @@ Window {
     readonly property string docTitle: (wopi && wopi.title) ? String(wopi.title) : ClarityStrings.officeTypeText
     readonly property bool hasLoadError: Boolean(wopi && wopi.errorText && String(wopi.errorText).length > 0)
     readonly property bool hasLoadedSession: Boolean(wopi && wopi.editorUrl && String(wopi.editorUrl).length > 0)
-    // Opus R2 #7: NEVER show "View only" badge when the session failed to load!
-    readonly property bool isViewOnly: Boolean(wopi && hasLoadedSession && !hasLoadError && !wopi.canEdit && !wopi.loading)
+    // Opus R3 polish: Keep "View only" visible during a background refresh error while the read-only
+    // editor is still loaded; hide ONLY when the initial session failed to load (`!hasLoadedSession`).
+    readonly property bool isViewOnly: Boolean(wopi && hasLoadedSession && !wopi.canEdit && !wopi.loading)
     readonly property bool hasWebUrl: Boolean(wopi && wopi.hasWebUrl)
     readonly property string verifiedHost: (wopi && wopi.verifiedHost) ? String(wopi.verifiedHost) : ""
     readonly property bool hasDiscussion: Boolean(wopi && wopi.hasDiscussion)

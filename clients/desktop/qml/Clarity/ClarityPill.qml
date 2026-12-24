@@ -54,6 +54,7 @@ AbstractButton {
             Text {
                 visible: root.emoji.length > 0
                 anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
                 text: root.emoji
                 font.family: "Noto Color Emoji"
                 font.pixelSize: 15

@@ -68,8 +68,11 @@ public:
     QStringList needsYouIds() const { return m_needsYouIds; }
     int needsYouCount() const { return static_cast<int>(m_needsYouIds.size()); }
 
+    static bool isActionableSpaceInvitationKind(const QString &kind);
+    static bool isActionableSpaceInvitation(const AlkemioNotificationItemDto &item);
     static QString classifyBucket(const AlkemioNotificationItemDto &item);
     static QVariantMap itemToVariantMap(const AlkemioNotificationItemDto &item);
+    QString notificationIdForRequest(const QString &requestId) const;
 
     void setLoading(bool loading, bool failed = false);
     void setPage(const AlkemioNotificationsPageDto &page, bool append);

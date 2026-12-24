@@ -18,7 +18,7 @@ Rectangle {
     readonly property bool isLoading: Boolean(wopiController && wopiController.loading)
     readonly property bool hasError: Boolean(wopiController && wopiController.errorText && String(wopiController.errorText).length > 0)
     readonly property bool hasLoadedSession: Boolean(wopiController && wopiController.editorUrl && String(wopiController.editorUrl).length > 0)
-    readonly property bool isViewOnly: Boolean(wopiController && hasLoadedSession && !hasError && !wopiController.canEdit && !isLoading)
+    readonly property bool isViewOnly: Boolean(wopiController && hasLoadedSession && !wopiController.canEdit && !isLoading)
     readonly property bool hasWebUrl: Boolean(wopiController && wopiController.hasWebUrl)
     readonly property string verifiedHost: (wopiController && wopiController.verifiedHost) ? String(wopiController.verifiedHost) : ""
     readonly property string titleText: (wopiController && wopiController.title) ? String(wopiController.title) : ClarityStrings.officeTypeText

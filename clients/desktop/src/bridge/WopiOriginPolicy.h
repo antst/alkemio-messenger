@@ -44,7 +44,8 @@ public:
     static bool shouldReloadNow(std::int64_t expiresAtMs, std::int64_t nowMs);
 
     /// Computes how many milliseconds from `nowMs` to wait before the next timer wakeup:
-    /// - Returns `0` when `expiresAtMs <= 0` or `nowMs <= 0`.
+    /// - Returns `0` when `expiresAtMs <= 0`, `nowMs <= 0`, or when total remaining lifetime is
+    ///   already `<= kRefreshLeadMs` (short-lived token: skip proactive refresh rather than spinning).
     /// - When `expiresAtMs - nowMs - kRefreshLeadMs > kMaxTimerChunkMs`, returns `kMaxTimerChunkMs`
     ///   (caller MUST check `shouldReloadNow` on wakeup and re-arm WITHOUT reloading the live editor!).
     /// - Otherwise returns `max(kMinRefreshBackoffMs, expiresAtMs - nowMs - kRefreshLeadMs)`.

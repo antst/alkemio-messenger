@@ -1660,11 +1660,99 @@ Item {
                     isSpaceUpdate: true
                 }
                 const hintBox = findChild(detail, "activityDetailContextHint")
+                const actorNameTxt = findChild(detail, "activityDetailActorName")
+                const openSpaceBtn = findChild(detail, "activityDetailOpenSpaceBtn")
+                const acceptBtn = findChild(detail, "activityDetailAcceptInviteBtn")
+                verify(actorNameTxt !== null && openSpaceBtn !== null && acceptBtn !== null)
+                compare(actorNameTxt.textFormat, Text.PlainText)
                 compare(kindBadge.text, ClarityStrings.feedKindSpace)
                 compare(primaryBtn.text, ClarityStrings.feedOpenInBrowserAction)
                 compare(browserBtn.visible, false)
                 compare(hintBox.visible, true)
+                compare(openSpaceBtn.visible, false)
                 compare(toggleBtn.text, ClarityStrings.feedMarkUnread)
+
+                // 4b. ui-qa-qt-r2 #6: Space update WITH targetSpaceId shows "Open in Space" CTA and hides stale web-only hint!
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-4",
+                    category: "Space",
+                    kind: "SPACE_POST",
+                    title: "Pilot location proposals published",
+                    body: "3 responses submitted.",
+                    actorName: "Noah Kim",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "NK",
+                    actorAvatarColorIndex: 3,
+                    isRead: true,
+                    timestampText: "Yesterday",
+                    fullTimestampText: "Yesterday · 11:00",
+                    effectiveUrl: "https://alkem.io/coastal/posts/pilot-location-proposals",
+                    targetType: "browser",
+                    targetSpaceId: "space-coastal",
+                    targetPostId: "post-coastal-callout",
+                    hasDocumentTarget: false,
+                    isInvitation: false,
+                    isActionableSpaceInvitation: false,
+                    isMention: false,
+                    isSpaceUpdate: true
+                }
+                compare(openSpaceBtn.visible, true)
+                compare(hintBox.visible, false)
+                compare(primaryBtn.visible, true)
+                compare(primaryBtn.variant, "secondary")
+
+                // 4c. Opus R3 #1: Exact invitee allowlist (read & unread invitation_received actionable;
+                //     organization_invited_to_space & admin response notices NOT actionable!)
+                mockActivity.selectedNotificationId = "notif-inv-read"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-inv-read",
+                    category: "Invitation",
+                    kind: "invitation_received",
+                    title: "Reviewer invitation",
+                    body: "Join Harbor Pilot",
+                    actorName: "Maya Lin",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "ML",
+                    actorAvatarColorIndex: 1,
+                    isRead: true,
+                    timestampText: "14h ago",
+                    fullTimestampText: "Yesterday · 19:00",
+                    effectiveUrl: "https://alkem.io/coastal/harbor-pilot/invitations",
+                    targetType: "browser",
+                    targetSpaceId: "space-coastal-harbor",
+                    targetRequestId: "req-harbor-still-open",
+                    requestAvailableEvents: ["ACCEPT", "REJECT"],
+                    isInvitation: true,
+                    isActionableSpaceInvitation: true,
+                    isMention: false,
+                    isSpaceUpdate: false
+                }
+                compare(acceptBtn.visible, true)
+
+                mockActivity.selectedNotificationId = "notif-org-welcome"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-org-welcome",
+                    category: "Space",
+                    kind: "organization_invited_to_space",
+                    title: "Welcome to Coastal Lab",
+                    body: "Already accepted.",
+                    actorName: "Alkemio",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "AL",
+                    actorAvatarColorIndex: 0,
+                    isRead: false,
+                    timestampText: "5m ago",
+                    fullTimestampText: "Today · 14:25",
+                    effectiveUrl: "https://alkem.io/coastal",
+                    targetType: "browser",
+                    targetSpaceId: "space-coastal",
+                    targetRequestId: "req-already-accepted",
+                    isInvitation: false,
+                    isActionableSpaceInvitation: false,
+                    isMention: false,
+                    isSpaceUpdate: true
+                }
+                compare(acceptBtn.visible, false)
 
                 // 5. Chat notification target shows Open Chat primary CTA
                 mockActivity.selectedNotificationId = "notif-chat"
@@ -2264,10 +2352,15 @@ Item {
                 compare(wHost.visible, true)
                 compare(wDiscDrawer.visible, false)
 
-                // Opus #7: Hide View-only badge on load error & hide Open in browser when !hasWebUrl!
+                // Opus R3 polish #10: Keep View-only badge visible during background refresh error when editorUrl
+                // is already loaded; hide View-only badge ONLY when no live session is loaded (!editorUrl)!
                 mockWopi.errorText = "Network offline"
+                compare(wViewOnly.visible, true)
+                mockWopi.editorUrl = ""
                 compare(wViewOnly.visible, false)
+                mockWopi.editorUrl = "https://office.alkem.io/browser/dist/cool.html"
                 mockWopi.errorText = ""
+                compare(wViewOnly.visible, true)
                 mockWopi.hasWebUrl = false
                 compare(wOpenBrowser.visible, false)
 
@@ -2280,6 +2373,110 @@ Item {
             } finally {
                 wopiWin.destroy()
                 mockWopi.destroy()
+            }
+
+            // 4. ui-qa-qt-r2 #7: Inline Activity poll hint formats min/max cleanly (NEVER "Choose 1–1"!)
+            const pollFeedMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string selectedNotificationId: ""
+                    property var notifications: ListModel {
+                        property string filter: "all"
+                        property int unreadCount: 0
+                        property bool loading: false
+                        property bool loadFailed: false
+                        property bool hasNextPage: false
+                        property var briefingEntries: [{ entryType: "caught_up_divider" }]
+                    }
+                    property var activityOpenPolls: [{
+                        id: "post-poll-1",
+                        title: "Single-choice poll",
+                        space_title: "Coastal Lab",
+                        poll: {
+                            question: "Single-choice poll",
+                            status: "open",
+                            allows_multiple: false,
+                            min_choices: 1,
+                            max_choices: 1,
+                            my_votes: [],
+                            options: [
+                                { id: "o1", value: "Option A" },
+                                { id: "o2", value: "Option B" }
+                            ]
+                        }
+                    }]
+                    function selectNotification(id) {}
+                    function markAllNotificationsRead() {}
+                    function refreshNotificationsFeed(a) {}
+                    function submitPollVote(pid, ids) {}
+                }
+            `, testRoot)
+            const feedComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
+            compare(feedComp.status, Component.Ready)
+            const feedPane = feedComp.createObject(testRoot, { appController: pollFeedMock, width: 340, height: 480 })
+            verify(feedPane !== null)
+            try {
+                waitForRendering(feedPane)
+                const pollHint = findChild(feedPane, "activityInlinePollHint")
+                verify(pollHint !== null)
+                compare(pollHint.text, "Choose 1")
+                pollFeedMock.activityOpenPolls = [{
+                    id: "post-poll-1",
+                    title: "Range poll",
+                    space_title: "Coastal Lab",
+                    poll: {
+                        question: "Range poll",
+                        status: "open",
+                        allows_multiple: true,
+                        min_choices: 1,
+                        max_choices: 2,
+                        my_votes: [],
+                        options: [{ id: "o1", value: "A" }, { id: "o2", value: "B" }]
+                    }
+                }]
+                compare(pollHint.text, "Choose 1\u20132")
+                pollFeedMock.activityOpenPolls = [{
+                    id: "post-poll-1",
+                    title: "Min-only poll",
+                    space_title: "Coastal Lab",
+                    poll: {
+                        question: "Min-only poll",
+                        status: "open",
+                        allows_multiple: true,
+                        min_choices: 2,
+                        max_choices: 0,
+                        my_votes: [],
+                        options: [{ id: "o1", value: "A" }, { id: "o2", value: "B" }]
+                    }
+                }]
+                compare(pollHint.text, "Choose at least 2")
+            } finally {
+                feedPane.destroy()
+                pollFeedMock.destroy()
+            }
+
+            // 5. Opus R3 #4: ClarityPill emoji Text enforces Text.PlainText
+            const pill = Qt.createQmlObject(`
+                import QtQuick 6.8
+                import Alkemio.Clarity
+                ClarityPill { emoji: "<b>!</b>"; text: "Test" }
+            `, testRoot)
+            verify(pill !== null)
+            try {
+                let checkedEmojiPlainText = false
+                const findTextNodes = (item) => {
+                    if (!item) return
+                    if (item.text === "<b>!</b>") {
+                        compare(item.textFormat, Text.PlainText)
+                        checkedEmojiPlainText = true
+                    }
+                    const kids = item.children || []
+                    for (let i = 0; i < kids.length; ++i) findTextNodes(kids[i])
+                }
+                findTextNodes(pill.contentItem)
+                compare(checkedEmojiPlainText, true)
+            } finally {
+                pill.destroy()
             }
         }
     }

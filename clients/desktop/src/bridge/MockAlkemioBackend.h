@@ -242,6 +242,8 @@ public:
     int totalRoomInterestAcquires() const { return m_totalRoomInterestAcquires; }
     int totalRoomInterestReleases() const { return m_totalRoomInterestReleases; }
     QPair<QString, QString> lastMembershipRequestResponse() const { return m_lastMembershipResponse; }
+    int markAlkemioNotificationsReadCallCount() const { return m_markAlkemioNotificationsReadCalls; }
+    QStringList lastMarkedNotificationReadIds() const { return m_lastMarkedNotificationReadIds; }
     int wopiOpenCallCount() const { return m_wopiOpenCallCount; }
     void setNextWopiExpiryOffsetMsForTest(std::int64_t offsetMs) { m_wopiExpiryOffsetMs = offsetMs; }
     void seedActivityStillOpenItemForDemo();
@@ -315,6 +317,8 @@ private:
     QHash<QString, QVariantMap> m_spaceLensStates;
     QVariantList m_continueWorkingItems;
     QPair<QString, QString> m_lastMembershipResponse;
+    int m_markAlkemioNotificationsReadCalls = 0;
+    QStringList m_lastMarkedNotificationReadIds;
     int m_wopiOpenCallCount = 0;
     std::int64_t m_wopiExpiryOffsetMs = 3'600'000;
 };
