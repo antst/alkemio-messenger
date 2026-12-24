@@ -67,6 +67,10 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("call-stage-grid") ||
                             scene == QLatin1String("call-stage-devices") ||
                             scene == QLatin1String("call-stage-share-focus") ||
+                            scene == QLatin1String("call-remote-share-focus") ||
+                            scene == QLatin1String("call-grid-share-tile") ||
+                            scene == QLatin1String("call-docked-chat") ||
+                            scene == QLatin1String("call-undocked-chat") ||
                             scene == QLatin1String("call-minimized-incoming") ||
                             scene == QLatin1String("inspector-rich-thread") ||
                             scene == QLatin1String("composer-emoji-mentions") ||
@@ -178,15 +182,18 @@ int main(int argc, char *argv[]) {
         const bool captureMemoWin = (scene == QLatin1String("memo-popout"));
         const bool captureBoardWin =
             (scene == QLatin1String("whiteboard-viewer") || scene == QLatin1String("whiteboard-edit"));
-        QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, capturePath]() {
+        const bool captureCallWin = (scene == QLatin1String("call-undocked-chat"));
+        QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, captureCallWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {
                 if (auto *sw = rootWindow->findChild<QQuickWindow *>(QStringLiteral("settingsWindow"))) {
                     targetWindow = sw;
                 }
-            } else if (captureMemoWin || captureBoardWin) {
-                const QString wantName = captureBoardWin ? QStringLiteral("whiteboardWindow")
-                                                         : QStringLiteral("documentWindow");
+            } else if (captureMemoWin || captureBoardWin || captureCallWin) {
+                const QString wantName = captureCallWin
+                    ? QStringLiteral("callWindow")
+                    : (captureBoardWin ? QStringLiteral("whiteboardWindow")
+                                       : QStringLiteral("documentWindow"));
                 for (QWindow *w : QGuiApplication::topLevelWindows()) {
                     if (auto *qw = qobject_cast<QQuickWindow *>(w);
                         qw && qw->objectName() == wantName) {

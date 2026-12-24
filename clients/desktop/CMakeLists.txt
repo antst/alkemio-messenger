@@ -292,6 +292,8 @@ qt_add_qml_module(alkemio_app_qml
         qml/Inspector/ChatInfoInspector.qml
         qml/Inspector/ThreadInspector.qml
         qml/Calls/CallStage.qml
+        qml/Calls/CallWindow.qml
+        qml/Calls/InCallChatPane.qml
         qml/Calls/MinimizedCallCard.qml
         qml/Calls/IncomingCallCard.qml
         qml/Calls/ScreenSharePickerDialog.qml

@@ -1,0 +1,314 @@
+import QtQuick 6.8
+import QtQuick.Controls
+import QtQuick.Layouts
+import Alkemio.Clarity
+
+// Dedicated In-Call Chat Pane bound strictly to `appController.callTimeline` (`callRoomId`),
+// independent of the main window's `selectedRoomId`. Hosted as Col 3 (Docked) in MessengerShell
+// or Col 2 (Undocked) in CallWindow.
+Rectangle {
+    id: root
+
+    property var appController: null
+    property bool isUndocked: false
+
+    color: ClarityTokens.surfaceCanvas
+
+    // Left hairline divider separating CallStage from In-Call Chat
+    Rectangle {
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: Clarity.hairline(Screen.devicePixelRatio)
+        color: ClarityTokens.separator
+        z: 10
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // 52 px Clarity Header
+        Item {
+            Layout.fillWidth: true
+            Layout.preferredHeight: ClarityTokens.layout_headerHeight
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: ClarityTokens.space_s16
+                anchors.rightMargin: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s8
+
+                ClarityIcon {
+                    iconUrl: ClarityIcons.callChat
+                    size: 16
+                    color: ClarityTokens.accent
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: ClarityStrings.callsChat
+                        color: ClarityTokens.textPrimary
+                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                        font.weight: ClarityTokens.fontWeight_rowTitle
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        visible: text.length > 0
+                        Layout.fillWidth: true
+                        text: (root.appController && root.appController.callRoomTitle)
+                              ? root.appController.callRoomTitle : ""
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        elide: Text.ElideRight
+                    }
+                }
+
+                ClarityButton {
+                    objectName: "inCallChatCloseBtn"
+                    variant: "icon"
+                    implicitWidth: 28
+                    implicitHeight: 28
+                    iconSource: ClarityIcons.actionClose
+                    accessibleLabel: ClarityStrings.callsHideChat
+                    onClicked: if (root.appController) root.appController.setCallChatVisible(false)
+                }
+            }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: Clarity.hairline(Screen.devicePixelRatio)
+                color: ClarityTokens.separator
+            }
+        }
+
+        // Virtualized Call-Room Timeline
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            ListView {
+                id: callChatListView
+                objectName: "inCallChatListView"
+                anchors.fill: parent
+                clip: true
+                spacing: ClarityTokens.space_s4
+                topMargin: ClarityTokens.space_s12
+                bottomMargin: ClarityTokens.space_s12
+                model: root.appController ? root.appController.callTimeline : null
+
+                property bool pinnedToBottom: true
+
+                function pinIfSticky() {
+                    if (pinnedToBottom && count > 0) {
+                        positionViewAtEnd()
+                    }
+                }
+
+                onCountChanged: Qt.callLater(pinIfSticky)
+                onContentHeightChanged: Qt.callLater(pinIfSticky)
+                onMovementEnded: pinnedToBottom = atYEnd
+                onAtYEndChanged: if (atYEnd) pinnedToBottom = true
+                Component.onCompleted: Qt.callLater(pinIfSticky)
+
+                Connections {
+                    target: callChatListView.model
+                    function onModelReset() {
+                        Qt.callLater(callChatListView.pinIfSticky)
+                    }
+                }
+
+                ScrollBar.vertical: ScrollBar {
+                    policy: ScrollBar.AsNeeded
+                }
+
+                delegate: Item {
+                    id: callMsgDelegate
+                    required property string messageId
+                    required property string senderName
+                    required property string senderAvatarMxc
+                    required property string senderAvatarMonogram
+                    required property int senderAvatarColorIndex
+                    required property bool isSelf
+                    required property string timeText
+                    required property string bodyPlain
+                    required property string displayBodyPlain
+                    required property string mediaFilename
+                    required property string mediaFriendlyLabel
+                    required property bool isGroupStart
+
+                    width: ListView.view ? ListView.view.width : 300
+                    height: msgBox.implicitHeight + ClarityTokens.space_s4
+
+                    Rectangle {
+                        id: msgBox
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: ClarityTokens.space_s12
+                        anchors.rightMargin: ClarityTokens.space_s12
+                        radius: ClarityTokens.radius_r10
+                        color: callMsgDelegate.isSelf ? ClarityTokens.surfaceOwn : "transparent"
+                        implicitHeight: msgCol.implicitHeight + ClarityTokens.space_s12
+
+                        RowLayout {
+                            id: msgCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: ClarityTokens.space_s8
+                            spacing: ClarityTokens.space_s8
+
+                            Item {
+                                Layout.preferredWidth: 28
+                                Layout.preferredHeight: 28
+                                Layout.alignment: Qt.AlignTop
+
+                                ClarityAvatar {
+                                    visible: callMsgDelegate.isGroupStart
+                                    anchors.fill: parent
+                                    size: 28
+                                    mxcUri: callMsgDelegate.senderAvatarMxc
+                                    monogram: callMsgDelegate.senderAvatarMonogram
+                                    colorIndex: callMsgDelegate.senderAvatarColorIndex
+                                    ringColor: callMsgDelegate.isSelf ? ClarityTokens.surfaceOwn : ClarityTokens.surfaceCanvas
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+
+                                RowLayout {
+                                    visible: callMsgDelegate.isGroupStart
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s8
+
+                                    Text {
+                                        text: callMsgDelegate.senderName
+                                        color: callMsgDelegate.isSelf ? ClarityTokens.accent : ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_secondary
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+
+                                    Text {
+                                        text: callMsgDelegate.timeText
+                                        color: ClarityTokens.textTertiary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                    }
+                                }
+
+                                Text {
+                                    readonly property string primaryText: callMsgDelegate.displayBodyPlain.length > 0
+                                        ? callMsgDelegate.displayBodyPlain
+                                        : callMsgDelegate.bodyPlain
+                                    readonly property bool isAttachmentFallback: primaryText.length === 0
+                                    Layout.fillWidth: true
+                                    text: !isAttachmentFallback
+                                          ? primaryText
+                                          : (callMsgDelegate.mediaFilename.length > 0
+                                             ? ("📎 " + callMsgDelegate.mediaFilename)
+                                             : (callMsgDelegate.mediaFriendlyLabel.length > 0
+                                                ? callMsgDelegate.mediaFriendlyLabel
+                                                : ""))
+                                    color: isAttachmentFallback ? ClarityTokens.textSecondary : ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                    font.italic: isAttachmentFallback
+                                    wrapMode: Text.Wrap
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Calm empty state when the call room has no messages yet
+            Text {
+                visible: callChatListView.count === 0
+                anchors.centerIn: parent
+                width: Math.min(220, parent.width - ClarityTokens.space_s32)
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                text: ClarityStrings.format(ClarityStrings.composerPlaceholderChat, {
+                    name: (root.appController && root.appController.callRoomTitle) ? root.appController.callRoomTitle : ClarityStrings.callsChat
+                })
+                color: ClarityTokens.textTertiary
+                font.pixelSize: ClarityTokens.fontSize_secondary
+            }
+        }
+
+        // Bottom Call-Room Composer
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(120, Math.max(56, composerRow.implicitHeight + ClarityTokens.space_s16))
+            color: ClarityTokens.surfaceCanvas
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: Clarity.hairline(Screen.devicePixelRatio)
+                color: ClarityTokens.separator
+            }
+
+            RowLayout {
+                id: composerRow
+                anchors.fill: parent
+                anchors.margins: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s8
+
+                function submitMessage() {
+                    const trimmed = callChatInput.text.trim()
+                    if (trimmed.length === 0 || !root.appController) return
+                    root.appController.sendCallChatMessage(trimmed)
+                    callChatInput.text = ""
+                    callChatListView.pinnedToBottom = true
+                    Qt.callLater(callChatListView.pinIfSticky)
+                }
+
+                TextField {
+                    id: callChatInput
+                    objectName: "inCallChatInput"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 36
+                    placeholderText: ClarityStrings.format(ClarityStrings.composerPlaceholderChat, {
+                        name: (root.appController && root.appController.callRoomTitle) ? root.appController.callRoomTitle : ClarityStrings.callsChat
+                    })
+                    color: ClarityTokens.textPrimary
+                    placeholderTextColor: ClarityTokens.textTertiary
+                    font.pixelSize: ClarityTokens.fontSize_bodySmall
+                    leftPadding: ClarityTokens.space_s12
+                    rightPadding: ClarityTokens.space_s12
+                    onAccepted: composerRow.submitMessage()
+
+                    background: Rectangle {
+                        radius: ClarityTokens.radius_r10
+                        color: ClarityTokens.surfaceRaised
+                        border.width: callChatInput.activeFocus ? 1.5 : 0
+                        border.color: ClarityTokens.accent
+                    }
+                }
+
+                ClarityButton {
+                    objectName: "inCallChatSendBtn"
+                    variant: "primary"
+                    implicitWidth: 36
+                    implicitHeight: 36
+                    cornerRadius: 18
+                    enabled: callChatInput.text.trim().length > 0
+                    iconSource: ClarityIcons.composerSend
+                    accessibleLabel: ClarityStrings.a11ySendMessage
+                    onClicked: composerRow.submitMessage()
+                }
+            }
+        }
+    }
+}

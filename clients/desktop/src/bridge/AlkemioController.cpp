@@ -281,6 +281,9 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         }
                         maybeMarkActiveRoomRead();
                     }
+                    if (m_callSession.active && roomId == m_callSession.roomId) {
+                        refreshCallTimeline(/*fetchHistoryIfEmpty=*/false);
+                    }
                 });
         connect(m_backend.get(), &AlkemioBackend::membersUpdated, this,
                 [this](const QString &roomId) {
@@ -334,6 +337,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_actorPresenceById.clear();
                         m_members.updatePresence({});
                         m_timeline.updateSenderPresence({});
+                        m_callTimeline.updateSenderPresence({});
                         m_pendingAuthorizeUrl.clear();
                         m_pendingLoginState.clear();
                         setAuthState(QStringLiteral("ready"));
@@ -357,6 +361,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_actorPresenceById.clear();
                         m_members.updatePresence({});
                         m_timeline.updateSenderPresence({});
+                        m_callTimeline.updateSenderPresence({});
                         if (!m_timelineAtBottom) {
                             m_timelineAtBottom = true;
                             emit timelineAtBottomChanged();
@@ -379,6 +384,15 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_threadReplies.setItems({});
                         if (m_callSession.active) {
                             leaveCall();
+                        } else {
+                            m_activeCallUndocked = false;
+                            m_callChatVisible = false;
+                            m_callChatUnreadCount = 0;
+                            m_lastSeenCallChatMessageId.clear();
+                            m_callTimeline.setItems({});
+                            m_activeScreenSharePresenterId.clear();
+                            m_hasPreShareCallLayout = false;
+                            m_preShareCallLayout = CallLayoutMode::Grid;
                         }
                         // Clear local incoming call UI on sign-out WITHOUT sending m.call.decline to the caller.
                         m_incomingCallEnded = false;
@@ -564,6 +578,9 @@ void AlkemioController::setActiveNavSection(const QString &section) {
     }
     emit activeNavSectionChanged();
     if (m_activeNavSection == QLatin1String("notifications")) {
+        if (m_callSession.active && m_callSession.stageExpanded && !m_activeCallUndocked) {
+            minimizeCallStage();
+        }
         if (m_notifications.rowCount() == 0) {
             refreshNotificationsFeed(false);
         } else if (!m_selectedNotificationId.isEmpty() &&
@@ -988,6 +1005,7 @@ void AlkemioController::refreshCachedActorPresence() {
     m_rooms.updatePresence(m_actorPresenceById);
     m_members.updatePresence(m_actorPresenceById);
     m_timeline.updateSenderPresence(m_actorPresenceById);
+    m_callTimeline.updateSenderPresence(m_actorPresenceById);
     emit selectedRoomChanged();
 }
 
@@ -1015,6 +1033,7 @@ void AlkemioController::requestActorPresenceRefresh(const QString &actorId) {
             self->m_rooms.updatePresence(self->m_actorPresenceById);
             self->m_members.updatePresence(self->m_actorPresenceById);
             self->m_timeline.updateSenderPresence(self->m_actorPresenceById);
+            self->m_callTimeline.updateSenderPresence(self->m_actorPresenceById);
             emit self->selectedRoomChanged();
         });
 }
@@ -2396,6 +2415,7 @@ void AlkemioController::refreshRoomsAndSelection() {
     }
     m_members.updatePresence(m_actorPresenceById);
     m_timeline.updateSenderPresence(m_actorPresenceById);
+    m_callTimeline.updateSenderPresence(m_actorPresenceById);
     refreshFoldersAndBadges();
     refreshTopReactionEmojis();
     refreshMyProfile();
@@ -3133,7 +3153,8 @@ void AlkemioController::sendThreadReply(const QString &text) {
 // =========================================================================
 
 QString AlkemioController::callSurfaceMode() const {
-    switch (RustCoreHelpers::resolveCallSurface(m_callSession.active, m_callSession.stageExpanded)) {
+    switch (RustCoreHelpers::resolveCallSurface(
+        m_callSession.active, m_callSession.stageExpanded && !m_activeCallUndocked)) {
     case CallSurfaceMode::Hidden: return QStringLiteral("hidden");
     case CallSurfaceMode::Stage: return QStringLiteral("stage");
     case CallSurfaceMode::MinimizedCard: return QStringLiteral("minimized");
@@ -3281,6 +3302,15 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     m_callMediaConnected = false;
     m_pendingMicCommands = 0;
     m_pendingCameraCommands = 0;
+    m_activeCallUndocked = false;
+    m_callChatVisible = false;
+    m_callChatUnreadCount = 0;
+    m_lastSeenCallChatMessageId.clear();
+    m_activeScreenSharePresenterId.clear();
+    m_hasPreShareCallLayout = false;
+    m_preShareCallLayout = CallLayoutMode::Grid;
+
+    setActiveNavSection(QStringLiteral("chats"));
 
     m_callSession.active = true;
     m_callSession.roomId = room->id;
@@ -3365,14 +3395,18 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
         }
         m_callSession.participants = std::move(participants);
         m_callElapsedTimer.start();
+        refreshCallTimeline(/*fetchHistoryIfEmpty=*/true);
         emit callStateChanged();
+        emit callChatChanged();
         emit callElapsedChanged();
         return;
     }
 
     // Real WP-M6b MatrixRTC signaling -> LiveKit WebRTC media pipeline
     m_callSession.participants = std::move(participants);
+    refreshCallTimeline(/*fetchHistoryIfEmpty=*/true);
     emit callStateChanged();
+    emit callChatChanged();
     emit callElapsedChanged();
 
     const QString targetRoomId = room->id;
@@ -3523,6 +3557,14 @@ void AlkemioController::leaveCall() {
     m_callMediaConnected = false;
     m_pendingMicCommands = 0;
     m_pendingCameraCommands = 0;
+    m_activeCallUndocked = false;
+    m_callChatVisible = false;
+    m_callChatUnreadCount = 0;
+    m_lastSeenCallChatMessageId.clear();
+    m_callTimeline.setItems({});
+    m_activeScreenSharePresenterId.clear();
+    m_hasPreShareCallLayout = false;
+    m_preShareCallLayout = CallLayoutMode::Grid;
     setLocalCallParticipantId(QString());
 
     const auto caps = m_callSession.capabilities;
@@ -3542,6 +3584,7 @@ void AlkemioController::leaveCall() {
     }
 
     emit callStateChanged();
+    emit callChatChanged();
     emit callElapsedChanged();
     if (m_authState == QLatin1String("ready")) {
         maybeMarkActiveRoomRead();
@@ -3566,10 +3609,124 @@ void AlkemioController::expandCallStage() {
     if (!m_callSession.active) {
         return;
     }
+    if (m_activeCallUndocked) {
+        emit focusCallWindowRequested();
+        return;
+    }
+    setActiveNavSection(QStringLiteral("chats"));
     m_callSession.stageExpanded = true;
     m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, true);
     m_activityDwellTimer.stop();
     m_dwellNotificationId.clear();
+    emit callStateChanged();
+}
+
+void AlkemioController::undockCallWindow() {
+    if (!m_callSession.active) {
+        return;
+    }
+    if (m_activeCallUndocked) {
+        emit focusCallWindowRequested();
+        return;
+    }
+    m_activeCallUndocked = true;
+    m_callSession.stageExpanded = true;
+    // Main window shows compact MinimizedCallCard ("In separate window") while the pop-out
+    // CallWindow hosts the live stage, keeping the main window 100% free for Chats/Activity/Docs.
+    m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, false);
+    emit callStateChanged();
+    emit focusCallWindowRequested();
+    if (m_authState == QLatin1String("ready")) {
+        maybeMarkActiveRoomRead();
+        maybeMarkOpenThreadRead();
+    }
+}
+
+void AlkemioController::dockCallWindow() {
+    if (!m_callSession.active) {
+        return;
+    }
+    m_activeCallUndocked = false;
+    setActiveNavSection(QStringLiteral("chats"));
+    m_callSession.stageExpanded = true;
+    m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, true);
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
+    emit callStateChanged();
+    emit windowActivateRequested();
+}
+
+void AlkemioController::focusCallWindow() {
+    if (!m_callSession.active || !m_activeCallUndocked) {
+        return;
+    }
+    emit focusCallWindowRequested();
+}
+
+void AlkemioController::toggleCallChat() {
+    setCallChatVisible(!m_callChatVisible);
+}
+
+void AlkemioController::setCallChatVisible(bool visible) {
+    if (!m_callSession.active) {
+        visible = false;
+    }
+    const bool changed = (m_callChatVisible != visible) || (visible && m_callChatUnreadCount > 0);
+    m_callChatVisible = visible;
+    if (m_callChatVisible) {
+        m_callChatUnreadCount = 0;
+        refreshCallTimeline(/*fetchHistoryIfEmpty=*/true);
+    }
+    if (changed) {
+        emit callChatChanged();
+    }
+}
+
+void AlkemioController::sendCallChatMessage(const QString &text) {
+    if (!m_backend || !m_callSession.active || m_callSession.roomId.isEmpty()) {
+        return;
+    }
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    const QString targetRoomId = m_callSession.roomId;
+    const std::uint64_t sessionGen = m_sessionGen;
+    const std::uint64_t callGen = m_callGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->sendTextMessage(
+        targetRoomId, trimmed, QString(),
+        [self, sessionGen, callGen, targetRoomId](BackendResult<TimelineItemDto> res) {
+            if (!self || sessionGen != self->m_sessionGen) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->showErrorToast(*res.error);
+                return;
+            }
+            if (self->m_callSession.active && callGen == self->m_callGen &&
+                self->m_callSession.roomId == targetRoomId) {
+                self->refreshCallTimeline(/*fetchHistoryIfEmpty=*/false);
+            }
+        });
+}
+
+void AlkemioController::setRemoteScreenShareForDemo(const QString &participantId, bool sharing) {
+    if (!m_backend || !m_backend->isSimulatedCallsBackend() || !m_callSession.active) {
+        return;
+    }
+    QString targetId = participantId.trimmed();
+    for (auto &p : m_callSession.participants) {
+        if (p.isLocal) {
+            continue;
+        }
+        if (targetId.isEmpty() || p.id == targetId) {
+            p.hasScreenShare = sharing;
+            targetId = p.id;
+            break;
+        }
+    }
+    reconcileScreenShareLayout(m_callSession.participants, m_callSession.isScreenSharing);
     emit callStateChanged();
 }
 
@@ -3672,12 +3829,12 @@ void AlkemioController::startScreenShare(const QString &sourceId,
     m_callSession.shareOptions.optimization = (optimization == QLatin1String("motion"))
         ? ScreenShareOptimization::SmoothVideo
         : ScreenShareOptimization::SharpText;
-    m_callSession.layoutMode = CallLayoutMode::ShareFocus;
     for (auto &p : m_callSession.participants) {
         if (p.isLocal) {
             p.hasScreenShare = true;
         }
     }
+    reconcileScreenShareLayout(m_callSession.participants, /*localIsScreenSharing=*/true);
     if (!m_backend->isSimulatedCallsBackend() && m_callMediaConnected) {
         const int targetFps = RustCoreHelpers::screenShareTargetFps(m_callSession.shareOptions.optimization);
         startLiveScreenCapture(sourceId, targetFps);
@@ -3686,12 +3843,144 @@ void AlkemioController::startScreenShare(const QString &sourceId,
 }
 
 QString AlkemioController::callSharingParticipantId() const {
+    // Prefer any remote participant sharing their screen, then local presenter.
     for (const auto &p : m_callSession.participants) {
-        if (p.hasScreenShare) {
+        if (!p.isLocal && p.hasScreenShare && !p.id.isEmpty()) {
             return p.id;
         }
     }
+    for (const auto &p : m_callSession.participants) {
+        if (p.isLocal && p.hasScreenShare) {
+            return p.id.isEmpty() ? QStringLiteral("local") : p.id;
+        }
+    }
+    if (m_callSession.isScreenSharing) {
+        const QString localId = localCallParticipantId();
+        return localId.isEmpty() ? QStringLiteral("local") : localId;
+    }
     return {};
+}
+
+QString AlkemioController::callSharingPresenterName() const {
+    const QString presenterId = callSharingParticipantId();
+    if (presenterId.isEmpty()) {
+        return {};
+    }
+    for (const auto &p : m_callSession.participants) {
+        if (p.id == presenterId) {
+            return p.displayName;
+        }
+    }
+    return m_callSession.isScreenSharing ? QStringLiteral("You") : QStringLiteral("Participant");
+}
+
+void AlkemioController::reconcileScreenShareLayout(const QVector<CallParticipantDto> &participants,
+                                                   bool localIsScreenSharing) {
+    QString nextPresenterId;
+    for (const auto &p : participants) {
+        if (!p.isLocal && p.hasScreenShare && !p.id.isEmpty()) {
+            nextPresenterId = p.id;
+            break;
+        }
+    }
+    if (nextPresenterId.isEmpty()) {
+        for (const auto &p : participants) {
+            if (p.isLocal && p.hasScreenShare) {
+                nextPresenterId = p.id.isEmpty() ? QStringLiteral("local") : p.id;
+                break;
+            }
+        }
+    }
+    if (nextPresenterId.isEmpty() && localIsScreenSharing) {
+        const QString localId = localCallParticipantId();
+        nextPresenterId = localId.isEmpty() ? QStringLiteral("local") : localId;
+    }
+
+    const bool hadActiveShare = !m_activeScreenSharePresenterId.isEmpty();
+    const bool hasActiveShare = !nextPresenterId.isEmpty();
+    const bool presenterChanged =
+        hadActiveShare && hasActiveShare && (nextPresenterId != m_activeScreenSharePresenterId);
+
+    const auto transition = RustCoreHelpers::reconcileCallLayoutForScreenShare(
+        m_callSession.layoutMode,
+        m_hasPreShareCallLayout,
+        m_preShareCallLayout,
+        hadActiveShare,
+        hasActiveShare,
+        presenterChanged);
+    m_callSession.layoutMode = transition.layoutMode;
+    m_hasPreShareCallLayout = transition.hasPreShareLayout;
+    m_preShareCallLayout = transition.preShareLayout;
+    m_activeScreenSharePresenterId = nextPresenterId;
+}
+
+void AlkemioController::refreshCallTimeline(bool fetchHistoryIfEmpty) {
+    if (!m_backend || !m_callSession.active || m_callSession.roomId.isEmpty()) {
+        m_callTimeline.setItems({});
+        return;
+    }
+    const QString callRoomId = m_callSession.roomId;
+    const auto items = m_backend->cachedTimeline(callRoomId);
+    m_callTimeline.setItems(items);
+    if (!m_actorPresenceById.isEmpty()) {
+        m_callTimeline.updateSenderPresence(m_actorPresenceById);
+    }
+
+    const QString latestId = items.isEmpty() ? QString() : items.last().id;
+    if (m_lastSeenCallChatMessageId.isEmpty() || m_callChatVisible) {
+        m_lastSeenCallChatMessageId = latestId;
+        if (m_callChatVisible && m_callChatUnreadCount != 0) {
+            m_callChatUnreadCount = 0;
+            emit callChatChanged();
+        }
+    } else if (!latestId.isEmpty() && latestId != m_lastSeenCallChatMessageId) {
+        int delta = 0;
+        bool foundPrev = false;
+        for (const auto &it : items) {
+            if (foundPrev) {
+                if (!it.isSelf) {
+                    ++delta;
+                }
+            } else if (it.id == m_lastSeenCallChatMessageId) {
+                foundPrev = true;
+            }
+        }
+        if (!foundPrev && !items.last().isSelf) {
+            delta = 1;
+        }
+        m_lastSeenCallChatMessageId = latestId;
+        if (delta > 0) {
+            m_callChatUnreadCount += delta;
+            emit callChatChanged();
+        }
+    }
+
+    if (fetchHistoryIfEmpty && items.isEmpty()) {
+        const std::uint64_t sessionGen = m_sessionGen;
+        const std::uint64_t callGen = m_callGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->fetchOlderHistory(
+            callRoomId,
+            [self, sessionGen, callGen, callRoomId](BackendResult<QVector<TimelineItemDto>> res) {
+                if (!self || sessionGen != self->m_sessionGen || callGen != self->m_callGen ||
+                    !self->m_callSession.active || self->m_callSession.roomId != callRoomId) {
+                    return;
+                }
+                if (!res.isOk()) {
+                    return;
+                }
+                const auto hydrated = self->m_backend->cachedTimeline(callRoomId);
+                self->m_callTimeline.setItems(hydrated.isEmpty() ? *res.value : hydrated);
+                if (!self->m_actorPresenceById.isEmpty()) {
+                    self->m_callTimeline.updateSenderPresence(self->m_actorPresenceById);
+                }
+                if (self->m_lastSeenCallChatMessageId.isEmpty() && self->m_callTimeline.rowCount() > 0) {
+                    const QModelIndex lastIdx = self->m_callTimeline.index(self->m_callTimeline.rowCount() - 1, 0);
+                    self->m_lastSeenCallChatMessageId =
+                        self->m_callTimeline.data(lastIdx, TimelineModel::MessageIdRole).toString();
+                }
+            });
+    }
 }
 
 void AlkemioController::requestSystemPortalScreenShare(bool includeSystemAudio,
@@ -3740,9 +4029,7 @@ void AlkemioController::stopScreenShare() {
     }
     m_callSession.isScreenSharing = false;
     m_callSession.sharingSourceTitle.clear();
-    if (m_callSession.layoutMode == CallLayoutMode::ShareFocus) {
-        m_callSession.layoutMode = CallLayoutMode::Grid;
-    }
+    reconcileScreenShareLayout(m_callSession.participants, /*localIsScreenSharing=*/false);
     emit callStateChanged();
 }
 
@@ -4023,7 +4310,10 @@ void AlkemioController::syncLiveCallSnapshot() {
         return true;
     };
 
-    const bool changed =
+    const CallLayoutMode prevLayout = m_callSession.layoutMode;
+    const QString prevPresenter = m_activeScreenSharePresenterId;
+
+    const bool baseChanged =
         nextConn != m_callSession.connectionState ||
         nextErr != m_callSession.errorMessage ||
         nextMic != m_callSession.isMicEnabled ||
@@ -4031,16 +4321,19 @@ void AlkemioController::syncLiveCallSnapshot() {
         nextShare != m_callSession.isScreenSharing ||
         !participantsEqual(nextParticipants, m_callSession.participants);
 
-    if (!changed) {
-        return;
-    }
-
     m_callSession.connectionState = nextConn;
     m_callSession.errorMessage = nextErr;
     m_callSession.isMicEnabled = nextMic;
     m_callSession.isCameraEnabled = nextCam;
     m_callSession.isScreenSharing = nextShare;
     m_callSession.participants = std::move(nextParticipants);
+    reconcileScreenShareLayout(m_callSession.participants, m_callSession.isScreenSharing);
+
+    if (!baseChanged && m_callSession.layoutMode == prevLayout &&
+        m_activeScreenSharePresenterId == prevPresenter) {
+        return;
+    }
+
     emit callStateChanged();
 }
 

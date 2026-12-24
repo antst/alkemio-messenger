@@ -129,8 +129,14 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool callMicEnabled READ callMicEnabled NOTIFY callStateChanged)
     Q_PROPERTY(bool callCameraEnabled READ callCameraEnabled NOTIFY callStateChanged)
     Q_PROPERTY(bool callScreenSharing READ callScreenSharing NOTIFY callStateChanged)
+    Q_PROPERTY(bool hasActiveScreenShare READ hasActiveScreenShare NOTIFY callStateChanged)
     Q_PROPERTY(QString callSharingSourceTitle READ callSharingSourceTitle NOTIFY callStateChanged)
     Q_PROPERTY(QString callSharingParticipantId READ callSharingParticipantId NOTIFY callStateChanged)
+    Q_PROPERTY(QString callSharingPresenterName READ callSharingPresenterName NOTIFY callStateChanged)
+    Q_PROPERTY(bool activeCallUndocked READ activeCallUndocked NOTIFY callStateChanged)
+    Q_PROPERTY(bool callChatVisible READ callChatVisible NOTIFY callChatChanged)
+    Q_PROPERTY(int callChatUnreadCount READ callChatUnreadCount NOTIFY callChatChanged)
+    Q_PROPERTY(TimelineModel *callTimeline READ callTimeline CONSTANT)
     Q_PROPERTY(QVariantList callParticipants READ callParticipantsVariant NOTIFY callStateChanged)
     Q_PROPERTY(QVariantMap screenShareCapabilities READ screenShareCapabilitiesMap NOTIFY callStateChanged)
     Q_PROPERTY(QVariantList screenShareSources READ screenShareSourcesVariant NOTIFY callStateChanged)
@@ -274,7 +280,13 @@ public:
     bool callMicEnabled() const { return m_callSession.isMicEnabled; }
     bool callCameraEnabled() const { return m_callSession.isCameraEnabled; }
     bool callScreenSharing() const { return m_callSession.isScreenSharing; }
+    bool hasActiveScreenShare() const { return !callSharingParticipantId().isEmpty(); }
     QString callSharingSourceTitle() const { return m_callSession.sharingSourceTitle; }
+    QString callSharingPresenterName() const;
+    bool activeCallUndocked() const { return m_activeCallUndocked; }
+    bool callChatVisible() const { return m_callChatVisible; }
+    int callChatUnreadCount() const { return m_callChatUnreadCount; }
+    TimelineModel *callTimeline() { return &m_callTimeline; }
     QVariantList callParticipantsVariant() const;
     QVariantMap screenShareCapabilitiesMap() const;
     QVariantList screenShareSourcesVariant() const;
@@ -376,6 +388,13 @@ public:
     Q_INVOKABLE void leaveCall();
     Q_INVOKABLE void minimizeCallStage();
     Q_INVOKABLE void expandCallStage();
+    Q_INVOKABLE void undockCallWindow();
+    Q_INVOKABLE void dockCallWindow();
+    Q_INVOKABLE void focusCallWindow();
+    Q_INVOKABLE void toggleCallChat();
+    Q_INVOKABLE void setCallChatVisible(bool visible);
+    Q_INVOKABLE void sendCallChatMessage(const QString &text);
+    Q_INVOKABLE void setRemoteScreenShareForDemo(const QString &participantId, bool sharing);
     Q_INVOKABLE void toggleCallMic();
     Q_INVOKABLE void toggleCallCamera();
     Q_INVOKABLE void setCallLayoutMode(const QString &mode);
@@ -486,6 +505,8 @@ signals:
     void topReactionEmojisChanged();
     void activeThreadChanged();
     void callStateChanged();
+    void callChatChanged();
+    void focusCallWindowRequested();
     void callElapsedChanged();
     void incomingCallChanged();
     void windowActivateRequested();
@@ -515,6 +536,9 @@ private:
     static QVariantMap profileToVariantMap(const ActorProfileDto &p);
 
     void syncLiveCallSnapshot();
+    void reconcileScreenShareLayout(const QVector<CallParticipantDto> &participants,
+                                    bool localIsScreenSharing);
+    void refreshCallTimeline(bool fetchHistoryIfEmpty);
     void pumpLiveCallVideoFrames();
     void startLocalCameraForCall();
     void stopLocalCameraForCall();
@@ -533,6 +557,7 @@ private:
     SharedContentModel m_sharedContent;
     TimelineModel m_timeline;
     TimelineModel m_threadReplies;
+    TimelineModel m_callTimeline;
     MemberListModel m_members;
     SoundPlayer m_soundPlayer;
     alkemio::calls::CallVideoHub m_callVideoHub;
@@ -555,6 +580,13 @@ private:
     QString m_pendingIncomingCallId;
     int m_pendingMicCommands = 0;
     int m_pendingCameraCommands = 0;
+    bool m_activeCallUndocked = false;
+    bool m_callChatVisible = false;
+    int m_callChatUnreadCount = 0;
+    QString m_lastSeenCallChatMessageId;
+    QString m_activeScreenSharePresenterId;
+    bool m_hasPreShareCallLayout = false;
+    CallLayoutMode m_preShareCallLayout = CallLayoutMode::Grid;
     std::atomic<bool> m_videoPollInFlight{false};
     mutable QMutex m_localParticipantIdMutex;
     QString m_localParticipantId;

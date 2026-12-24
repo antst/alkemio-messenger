@@ -4540,6 +4540,238 @@ private slots:
         QCOMPARE(controller.authState(), QStringLiteral("signed_out"));
         QVERIFY(controller.actorPresenceMap().isEmpty());
     }
+
+    void callsRemoteScreenShareAutoFocusRestoreUndockAndIndependentCallChat() {
+        class LiveCallsV004Backend final : public MockAlkemioBackend {
+        public:
+            explicit LiveCallsV004Backend() : MockAlkemioBackend(true) {}
+
+            CallMediaSnapshotDto snapshot;
+            int disconnectCalls = 0;
+            QVector<QPair<QString, QString>> sentMessages;
+
+            bool isSimulatedCallsBackend() const override { return false; }
+
+            void joinCallSignaling(const QString &roomId,
+                                   const QString &callId,
+                                   std::function<void(BackendResult<LiveKitJoinDto>)> cb) override {
+                LiveKitJoinDto info;
+                info.roomId = roomId;
+                info.callId = callId;
+                info.livekitUrl = QStringLiteral("wss://lk.example.test");
+                info.jwt = QStringLiteral("jwt-test");
+                info.joinToken = QStringLiteral("join-tok-1");
+                cb(BackendResult<LiveKitJoinDto>::ok(info));
+            }
+            void connectCallMedia(const QString & /*url*/,
+                                  const QString & /*jwt*/,
+                                  const QString & /*ownDisplayName*/,
+                                  bool /*enableMic*/,
+                                  bool /*enableCamera*/,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                snapshot.connectionState = CallConnectionState::Connected;
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void disconnectCallMedia(std::function<void(BackendResult<Unit>)> cb) override {
+                ++disconnectCalls;
+                snapshot.connectionState = CallConnectionState::Disconnected;
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void leaveCallSignaling(const QString & /*roomId*/,
+                                    std::function<void(BackendResult<Unit>)> cb) override {
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            CallMediaSnapshotDto callMediaSnapshot() const override { return snapshot; }
+
+            void sendTextMessage(const QString &roomId,
+                                 const QString &bodyPlain,
+                                 const QString &replyToId,
+                                 std::function<void(BackendResult<TimelineItemDto>)> cb) override {
+                sentMessages.append({roomId, bodyPlain});
+                MockAlkemioBackend::sendTextMessage(roomId, bodyPlain, replyToId, std::move(cb));
+            }
+
+            void emitRemoteSnapshot(const QVector<CallParticipantDto> &participants,
+                                    bool localSharing = false) {
+                snapshot.connectionState = CallConnectionState::Connected;
+                snapshot.isMicEnabled = true;
+                snapshot.isScreenSharing = localSharing;
+                snapshot.participants = participants;
+                emit callMediaChanged();
+            }
+
+            void injectIncomingPeerMessage(const QString &roomId,
+                                           const QString &msgId,
+                                           const QString &body) {
+                TimelineItemDto item;
+                item.id = msgId;
+                item.roomId = roomId;
+                item.senderId = QStringLiteral("actor-maya");
+                item.senderName = QStringLiteral("Maya Lin");
+                item.senderAvatarMonogram = QStringLiteral("ML");
+                item.senderAvatarColorIndex = 1;
+                item.isSelf = false;
+                item.timestampMs = 1'766'400'000'000LL;
+                item.bodyPlain = body;
+                item.sendState = SendState::Sent;
+                m_extraTimelineByRoom[roomId].append(item);
+                emit timelineUpdated(roomId);
+            }
+
+            QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override {
+                auto items = MockAlkemioBackend::cachedTimeline(roomId);
+                items.append(m_extraTimelineByRoom.value(roomId));
+                return items;
+            }
+
+        private:
+            QHash<QString, QVector<TimelineItemDto>> m_extraTimelineByRoom;
+        };
+
+        auto backend = std::make_unique<LiveCallsV004Backend>();
+        auto *spy = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+
+        AlkemioController controller(std::move(backend), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+
+        // Join call in room-core-team and start in Speaker layout
+        controller.selectRoom(QStringLiteral("room-core-team"));
+        controller.joinRoomCall(QStringLiteral("room-core-team"), false);
+        QCOMPARE(controller.hasActiveCall(), true);
+        QCOMPARE(controller.callSurfaceMode(), QStringLiteral("stage"));
+        QCOMPARE(controller.activeCallUndocked(), false);
+        controller.setCallLayoutMode(QStringLiteral("speaker"));
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("speaker"));
+
+        auto makePart = [](const QString &id, const QString &name, bool isLocal, bool sharing) {
+            CallParticipantDto p;
+            p.id = id;
+            p.displayName = name;
+            p.avatarMonogram = name.left(2).toUpper();
+            p.isLocal = isLocal;
+            p.hasScreenShare = sharing;
+            return p;
+        };
+
+        // 1. Remote participant Maya starts sharing -> auto-switches to ShareFocus (saving Speaker)
+        spy->emitRemoteSnapshot({
+            makePart(QStringLiteral("actor-self"), QStringLiteral("You"), true, false),
+            makePart(QStringLiteral("actor-maya"), QStringLiteral("Maya Lin"), false, true),
+            makePart(QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"), false, false),
+        });
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("share_focus"));
+        QCOMPARE(controller.hasActiveScreenShare(), true);
+        QCOMPARE(controller.callSharingParticipantId(), QStringLiteral("actor-maya"));
+        QCOMPARE(controller.callSharingPresenterName(), QStringLiteral("Maya Lin"));
+
+        // 1b. When Maya stops sharing cleanly, restores prior layout ("speaker")!
+        spy->emitRemoteSnapshot({
+            makePart(QStringLiteral("actor-self"), QStringLiteral("You"), true, false),
+            makePart(QStringLiteral("actor-maya"), QStringLiteral("Maya Lin"), false, false),
+            makePart(QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"), false, false),
+        });
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("speaker"));
+        QCOMPARE(controller.hasActiveScreenShare(), false);
+
+        // 2. Maya starts sharing again -> auto ShareFocus; manual switch to Grid while Maya is still sharing
+        //    is PRESERVED across snapshots!
+        spy->emitRemoteSnapshot({
+            makePart(QStringLiteral("actor-self"), QStringLiteral("You"), true, false),
+            makePart(QStringLiteral("actor-maya"), QStringLiteral("Maya Lin"), false, true),
+            makePart(QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"), false, false),
+        });
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("share_focus"));
+        controller.setCallLayoutMode(QStringLiteral("grid"));
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("grid"));
+        spy->emitRemoteSnapshot({
+            makePart(QStringLiteral("actor-self"), QStringLiteral("You"), true, false),
+            makePart(QStringLiteral("actor-maya"), QStringLiteral("Maya Lin"), false, true),
+            makePart(QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"), false, false),
+        });
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("grid"));
+        QCOMPARE(controller.hasActiveScreenShare(), true);
+
+        // 3. Different remote presenter (Liam) starts sharing -> presenter_changed switches to ShareFocus
+        //    (saving the user's manual "grid" layout)!
+        spy->emitRemoteSnapshot({
+            makePart(QStringLiteral("actor-self"), QStringLiteral("You"), true, false),
+            makePart(QStringLiteral("actor-maya"), QStringLiteral("Maya Lin"), false, false),
+            makePart(QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"), false, true),
+        });
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("share_focus"));
+        QCOMPARE(controller.callSharingParticipantId(), QStringLiteral("actor-liam"));
+        QCOMPARE(controller.callSharingPresenterName(), QStringLiteral("Liam Patel"));
+
+        // 4. Liam stops sharing -> restores saved pre-share layout ("grid") cleanly!
+        spy->emitRemoteSnapshot({
+            makePart(QStringLiteral("actor-self"), QStringLiteral("You"), true, false),
+            makePart(QStringLiteral("actor-maya"), QStringLiteral("Maya Lin"), false, false),
+            makePart(QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"), false, false),
+        });
+        QCOMPARE(controller.callLayoutMode(), QStringLiteral("grid"));
+        QCOMPARE(controller.hasActiveScreenShare(), false);
+        QCOMPARE(controller.callSharingParticipantId(), QString());
+
+        // 5. Undock & Dock transitions preserve the live session (ZERO disconnectCallMedia!)
+        QSignalSpy focusWinSpy(&controller, &AlkemioController::focusCallWindowRequested);
+        QSignalSpy activateMainSpy(&controller, &AlkemioController::windowActivateRequested);
+
+        controller.undockCallWindow();
+        QCOMPARE(controller.hasActiveCall(), true);
+        QCOMPARE(controller.activeCallUndocked(), true);
+        QCOMPARE(controller.callSurfaceMode(), QStringLiteral("minimized"));
+        QCOMPARE(focusWinSpy.count(), 1);
+        QCOMPARE(spy->disconnectCalls, 0);
+
+        // 6. Independent callTimeline while browsing another room in main window + unread badge + sendCallChatMessage
+        const int initialCallTimelineCount = controller.callTimeline()->rowCount();
+        QVERIFY(initialCallTimelineCount > 0);
+        controller.selectRoom(QStringLiteral("room-maya"));
+        QCOMPARE(controller.selectedRoomId(), QStringLiteral("room-maya"));
+        const int mayaCountBefore = controller.timeline()->rowCount();
+        QCOMPARE(controller.callTimeline()->rowCount(), initialCallTimelineCount);
+
+        // Incoming peer message in room-core-team while call chat is closed -> increments callChatUnreadCount
+        QCOMPARE(controller.callChatVisible(), false);
+        QCOMPARE(controller.callChatUnreadCount(), 0);
+        spy->injectIncomingPeerMessage(
+            QStringLiteral("room-core-team"), QStringLiteral("msg-call-incoming-1"), QStringLiteral("Sharing slides now"));
+        QCOMPARE(controller.callTimeline()->rowCount(), initialCallTimelineCount + 1);
+        QCOMPARE(controller.callChatUnreadCount(), 1);
+        QCOMPARE(controller.timeline()->rowCount(), mayaCountBefore);
+
+        // Opening call chat clears unread count
+        controller.toggleCallChat();
+        QCOMPARE(controller.callChatVisible(), true);
+        QCOMPARE(controller.callChatUnreadCount(), 0);
+
+        // Sending in-call chat message routes strictly to callRoomId ("room-core-team"), NOT selectedRoomId ("room-maya")
+        controller.sendCallChatMessage(QStringLiteral("Looks great from undocked call!"));
+        QCOMPARE(spy->sentMessages.size(), 1);
+        QCOMPARE(spy->sentMessages.at(0).first, QStringLiteral("room-core-team"));
+        QCOMPARE(spy->sentMessages.at(0).second, QStringLiteral("Looks great from undocked call!"));
+        QCOMPARE(controller.callTimeline()->rowCount(), initialCallTimelineCount + 2);
+        QCOMPARE(controller.timeline()->rowCount(), mayaCountBefore);
+
+        // Docking back returns stage to main window Col 2 without disconnecting
+        controller.dockCallWindow();
+        QCOMPARE(controller.hasActiveCall(), true);
+        QCOMPARE(controller.activeCallUndocked(), false);
+        QCOMPARE(controller.callSurfaceMode(), QStringLiteral("stage"));
+        QCOMPARE(activateMainSpy.count(), 1);
+        QCOMPARE(spy->disconnectCalls, 0);
+
+        // Leaving call resets undock, call chat, and screen-share state cleanly
+        controller.leaveCall();
+        QCOMPARE(controller.hasActiveCall(), false);
+        QCOMPARE(controller.activeCallUndocked(), false);
+        QCOMPARE(controller.callChatVisible(), false);
+        QCOMPARE(controller.callChatUnreadCount(), 0);
+        QCOMPARE(controller.callTimeline()->rowCount(), 0);
+        QCOMPARE(spy->disconnectCalls, 1);
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

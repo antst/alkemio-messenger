@@ -53,6 +53,15 @@ cb::CppCallLayoutMode toCppLayout(CallLayoutMode m) {
     return cb::CppCallLayoutMode::Grid;
 }
 
+CallLayoutMode fromCppLayout(cb::CppCallLayoutMode m) {
+    switch (m) {
+    case cb::CppCallLayoutMode::Grid: return CallLayoutMode::Grid;
+    case cb::CppCallLayoutMode::Speaker: return CallLayoutMode::Speaker;
+    case cb::CppCallLayoutMode::ShareFocus: return CallLayoutMode::ShareFocus;
+    }
+    return CallLayoutMode::Grid;
+}
+
 cb::CppScreenShareOptimization toCppOpt(ScreenShareOptimization opt) {
     switch (opt) {
     case ScreenShareOptimization::SharpText: return cb::CppScreenShareOptimization::SharpText;
@@ -234,6 +243,46 @@ CallSurfaceMode RustCoreHelpers::resolveCallSurface(bool hasActiveCall, bool sta
 #else
     if (!hasActiveCall) return CallSurfaceMode::Hidden;
     return stageExpanded ? CallSurfaceMode::Stage : CallSurfaceMode::MinimizedCard;
+#endif
+}
+
+RustCoreHelpers::CallLayoutTransitionDto RustCoreHelpers::reconcileCallLayoutForScreenShare(
+    CallLayoutMode currentLayout,
+    bool hasPreShareLayout,
+    CallLayoutMode preShareLayout,
+    bool hadActiveShare,
+    bool hasActiveShare,
+    bool presenterChanged) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    const auto t = cb::reconcile_call_layout_for_screen_share(
+        toCppLayout(currentLayout),
+        hasPreShareLayout,
+        toCppLayout(preShareLayout),
+        hadActiveShare,
+        hasActiveShare,
+        presenterChanged);
+    return CallLayoutTransitionDto{
+        .layoutMode = fromCppLayout(t.layout_mode),
+        .hasPreShareLayout = t.has_pre_share_layout,
+        .preShareLayout = fromCppLayout(t.pre_share_layout),
+    };
+#else
+    if (hasActiveShare) {
+        if (!hadActiveShare || presenterChanged) {
+            const CallLayoutMode saved = hasPreShareLayout
+                ? preShareLayout
+                : (currentLayout == CallLayoutMode::ShareFocus ? CallLayoutMode::Grid : currentLayout);
+            return CallLayoutTransitionDto{CallLayoutMode::ShareFocus, true, saved};
+        }
+        return CallLayoutTransitionDto{currentLayout, hasPreShareLayout, preShareLayout};
+    }
+    if (hadActiveShare) {
+        const CallLayoutMode restored = hasPreShareLayout
+            ? preShareLayout
+            : (currentLayout == CallLayoutMode::ShareFocus ? CallLayoutMode::Grid : currentLayout);
+        return CallLayoutTransitionDto{restored, false, CallLayoutMode::Grid};
+    }
+    return CallLayoutTransitionDto{currentLayout, false, CallLayoutMode::Grid};
 #endif
 }
 

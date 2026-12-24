@@ -92,7 +92,30 @@ Item {
         property bool callMicEnabled: true
         property bool callCameraEnabled: false
         property bool callScreenSharing: false
+        property bool hasActiveScreenShare: false
         property string callSharingSourceTitle: ""
+        property string callSharingParticipantId: ""
+        property string callSharingPresenterName: ""
+        property bool activeCallUndocked: false
+        property bool callChatVisible: false
+        property int callChatUnreadCount: 0
+        property ListModel callTimeline: ListModel {
+            ListElement { messageId: "cm1"; senderName: "Maya Lin"; senderAvatarMxc: ""; senderAvatarMonogram: "ML"; senderAvatarColorIndex: 1; isSelf: false; timeText: "14:05"; bodyPlain: "Can everyone see the roadmap?"; displayBodyPlain: "Can everyone see the roadmap?"; mediaFilename: ""; mediaFriendlyLabel: ""; isGroupStart: true }
+        }
+        property int undockCallCount: 0
+        property int dockCallCount: 0
+        property int focusCallCount: 0
+        property int leaveCallCount: 0
+        property string lastCallChatMessage: ""
+        function undockCallWindow() { undockCallCount += 1; activeCallUndocked = true; callSurfaceMode = "minimized" }
+        function dockCallWindow() { dockCallCount += 1; activeCallUndocked = false; callSurfaceMode = "stage" }
+        function focusCallWindow() { focusCallCount += 1 }
+        function toggleCallChat() { callChatVisible = !callChatVisible; if (callChatVisible) callChatUnreadCount = 0 }
+        function setCallChatVisible(v) { callChatVisible = v; if (callChatVisible) callChatUnreadCount = 0 }
+        function sendCallChatMessage(txt) {
+            lastCallChatMessage = txt
+            callTimeline.append({ messageId: "cm-sent", senderName: "You", senderAvatarMxc: "", senderAvatarMonogram: "AM", senderAvatarColorIndex: 0, isSelf: true, timeText: "14:06", bodyPlain: txt, displayBodyPlain: txt, mediaFilename: "", mediaFriendlyLabel: "", isGroupStart: true })
+        }
         property var callParticipants: [
             { id: "local", displayName: "You", avatarMxc: "", avatarMonogram: "AM", avatarColorIndex: 0, isLocal: true, isSpeaking: false, isMuted: false, hasCamera: false, hasScreenShare: false },
             { id: "actor-maya", displayName: "Maya Lin", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, isLocal: false, isSpeaking: true, isMuted: false, hasCamera: false, hasScreenShare: false }
@@ -194,7 +217,7 @@ Item {
         function startVideoCall() {}
         function minimizeCallStage() { callSurfaceMode = "minimized" }
         function expandCallStage() { callSurfaceMode = "stage" }
-        function leaveCall() { hasActiveCall = false; callSurfaceMode = "hidden" }
+        function leaveCall() { leaveCallCount += 1; hasActiveCall = false; activeCallUndocked = false; callSurfaceMode = "hidden" }
         function toggleCallMic() { callMicEnabled = !callMicEnabled }
         function toggleCallCamera() { callCameraEnabled = !callCameraEnabled }
         function setCallLayoutMode(m) { callLayoutMode = m }
@@ -984,6 +1007,96 @@ Item {
             compare(title.text, ClarityStrings.inspectorThread)
             compare(sub.text, "in Product Design & Launch · 3 replies")
             threadInspectorProbe.visible = false
+        }
+
+        function test_calls_grid_share_tile_undock_close_to_dock_and_incall_chat() {
+            // 1. Grid layout renders dedicated 16:9 screen share tile for remote presenter
+            mockApp.hasActiveCall = true
+            mockApp.activeCallUndocked = false
+            mockApp.callSurfaceMode = "stage"
+            mockApp.callLayoutMode = "grid"
+            mockApp.callScreenSharing = false
+            mockApp.hasActiveScreenShare = true
+            mockApp.callSharingParticipantId = "actor-maya"
+            mockApp.callSharingPresenterName = "Maya Lin"
+            mockApp.callChatVisible = false
+            mockApp.callChatUnreadCount = 3
+            mockApp.undockCallCount = 0
+            mockApp.dockCallCount = 0
+            mockApp.focusCallCount = 0
+            mockApp.leaveCallCount = 0
+            mockApp.lastCallChatMessage = ""
+
+            const gridShareTile = findChild(callStageProbe, "callGridScreenShareTile")
+            const gridShareLabel = findChild(callStageProbe, "callGridShareTileLabel")
+            const chatBadge = findChild(callStageProbe, "callChatUnreadBadge")
+            const chatBtn = findChild(callStageProbe, "callTopChatBtn")
+            const undockBtn = findChild(callStageProbe, "callTopUndockBtn")
+            verify(gridShareTile !== null)
+            verify(gridShareLabel !== null)
+            verify(chatBadge !== null)
+            verify(chatBtn !== null)
+            verify(undockBtn !== null)
+
+            compare(gridShareTile.visible, true)
+            compare(gridShareLabel.text, ClarityStrings.format(ClarityStrings.callsScreenShareTile, { name: "Maya Lin" }))
+            compare(chatBadge.visible, true)
+
+            // Clicking top Chat toggle opens chat and clears unread badge
+            chatBtn.clicked(null)
+            compare(mockApp.callChatVisible, true)
+            compare(mockApp.callChatUnreadCount, 0)
+            compare(chatBadge.visible, false)
+
+            // 2. Undocking switches MinimizedCallCard to separate-window controls
+            undockBtn.clicked(null)
+            compare(mockApp.undockCallCount, 1)
+            compare(mockApp.activeCallUndocked, true)
+            compare(minimizedCallProbe.visible, true)
+            const focusBtn = findChild(minimizedCallProbe, "minimizedCallFocusBtn")
+            const dockBtn = findChild(minimizedCallProbe, "minimizedCallDockBtn")
+            const minSub = findChild(minimizedCallProbe, "minimizedCallSubtitle")
+            verify(focusBtn !== null && dockBtn !== null && minSub !== null)
+            verify(minSub.text.indexOf(ClarityStrings.callsInSeparateWindow) >= 0)
+            focusBtn.clicked()
+            compare(mockApp.focusCallCount, 1)
+
+            // 3. CallWindow OS close button cleanly docks back WITHOUT hanging up, and hosts Col 2 InCallChatPane
+            const callWinComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Calls/CallWindow.qml")
+            compare(callWinComp.status, Component.Ready)
+            const callWin = callWinComp.createObject(testRoot, { appController: mockApp })
+            verify(callWin !== null)
+            try {
+                const undockedChat = findChild(callWin.contentItem, "undockedInCallChatPane")
+                const chatInput = findChild(callWin.contentItem, "inCallChatInput")
+                const chatSendBtn = findChild(callWin.contentItem, "inCallChatSendBtn")
+                verify(undockedChat !== null && chatInput !== null && chatSendBtn !== null)
+                compare(undockedChat.visible, true)
+
+                chatInput.text = "Hello from undocked Col 2 chat"
+                chatSendBtn.clicked()
+                compare(mockApp.lastCallChatMessage, "Hello from undocked Col 2 chat")
+                compare(chatInput.text, "")
+
+                // OS close intercepts and calls dockCallWindow() instead of leaveCall()
+                const dockBefore = mockApp.dockCallCount
+                callWin.close()
+                compare(mockApp.dockCallCount, dockBefore + 1)
+                compare(mockApp.activeCallUndocked, false)
+                compare(mockApp.hasActiveCall, true)
+                compare(mockApp.leaveCallCount, 0)
+            } finally {
+                callWin.explicitQuitRequested = true
+                callWin.destroy()
+            }
+
+            // Reset shared mockApp call fields
+            mockApp.hasActiveScreenShare = false
+            mockApp.callSharingParticipantId = ""
+            mockApp.callSharingPresenterName = ""
+            mockApp.callChatVisible = false
+            mockApp.callChatUnreadCount = 0
+            mockApp.leaveCall()
         }
 
         function test_read_by_popover_and_folder_reorder() {

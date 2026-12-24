@@ -12,15 +12,28 @@ Rectangle {
     id: root
 
     property var appController: null
+    property bool isUndocked: false
     signal openScreenSharePickerRequested()
 
-    readonly property bool activeStage: Boolean(appController && appController.callSurfaceMode === "stage")
+    readonly property bool activeStage: isUndocked
+        ? Boolean(appController && appController.hasActiveCall && appController.activeCallUndocked)
+        : Boolean(appController && appController.callSurfaceMode === "stage")
     readonly property string layoutMode: (appController && appController.callLayoutMode) ? appController.callLayoutMode : "grid"
     readonly property var participants: (appController && appController.callParticipants) ? appController.callParticipants : []
     readonly property int gridColumns: (appController && appController.callGridColumns > 0) ? appController.callGridColumns : 2
     readonly property bool isSharing: Boolean(appController && appController.callScreenSharing)
     readonly property string sharingTitle: (appController && appController.callSharingSourceTitle) ? appController.callSharingSourceTitle : ""
     readonly property string sharingParticipantId: (appController && appController.callSharingParticipantId) ? appController.callSharingParticipantId : ""
+    readonly property bool hasActiveShare: Boolean(
+        appController && (appController.hasActiveScreenShare || appController.callScreenSharing || sharingParticipantId.length > 0))
+    readonly property string sharingPresenterName: {
+        if (appController && appController.callSharingPresenterName && appController.callSharingPresenterName.length > 0) {
+            return appController.callSharingPresenterName
+        }
+        return isSharing ? ClarityStrings.callsYou : ""
+    }
+    readonly property bool callChatOpen: Boolean(appController && appController.callChatVisible)
+    readonly property int callChatUnread: (appController && appController.callChatUnreadCount > 0) ? appController.callChatUnreadCount : 0
     readonly property var videoHub: (appController && appController.callVideoHub) ? appController.callVideoHub : null
     readonly property var mediaDevices: (appController && appController.mediaDevices) ? appController.mediaDevices : null
     property int videoStreamEpoch: 0
@@ -58,6 +71,7 @@ Rectangle {
         id: tile
         property var participant: ({})
         property bool compact: false
+        property bool streamActive: false
 
         readonly property string participantId: (participant && participant.id) ? String(participant.id) : ""
         readonly property bool speaking: Boolean(participant && participant.isSpeaking)
@@ -65,18 +79,20 @@ Rectangle {
         readonly property bool hasCamera: Boolean(participant && participant.hasCamera)
         readonly property bool hasLiveVideo: {
             void root.videoStreamEpoch
-            return Boolean(root.videoHub && participantId.length > 0 && root.videoHub.hasActiveFrame(participantId, false))
+            return Boolean(streamActive && root.videoHub && participantId.length > 0 &&
+                           root.videoHub.hasActiveFrame(participantId, false))
         }
         property string attachedParticipantId: ""
 
         function syncVideoSink() {
-            if (attachedParticipantId === participantId) {
+            const wantId = streamActive ? participantId : ""
+            if (attachedParticipantId === wantId) {
                 return
             }
             if (root.videoHub && attachedParticipantId.length > 0) {
                 root.videoHub.detachSink(attachedParticipantId, false, tileVideoOut.videoSink)
             }
-            attachedParticipantId = participantId
+            attachedParticipantId = wantId
             if (root.videoHub && attachedParticipantId.length > 0) {
                 root.videoHub.attachSink(attachedParticipantId, false, tileVideoOut.videoSink)
             }
@@ -84,6 +100,7 @@ Rectangle {
 
         Component.onCompleted: syncVideoSink()
         onParticipantIdChanged: syncVideoSink()
+        onStreamActiveChanged: syncVideoSink()
         Component.onDestruction: {
             if (root.videoHub && attachedParticipantId.length > 0) {
                 root.videoHub.detachSink(attachedParticipantId, false, tileVideoOut.videoSink)
@@ -189,7 +206,7 @@ Rectangle {
         }
     }
 
-    // Top Stage Header: Room name + elapsed timer chip (left), Sharing pill (center), Back to chat (right)
+    // Top Stage Header: Room name + elapsed timer chip (left), Sharing pill (center), Actions (right)
     Item {
         id: topBar
         anchors.top: parent.top
@@ -199,42 +216,48 @@ Rectangle {
         height: 40
         z: 20
 
-        // Top-left live call chip
+        // Top-left live call chip (elides room title cleanly when Col 2 is narrow alongside Col 3 chat)
         Rectangle {
+            id: topLeftChip
             objectName: "callStageTopChip"
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
             height: 36
-            width: topChipRow.implicitWidth + ClarityTokens.space_s24
+            readonly property real maxAvailableW: Math.max(120, topBar.width - topRightControls.width - ClarityTokens.space_s12)
+            width: Math.min(maxAvailableW, topChipRow.implicitWidth + ClarityTokens.space_s24)
             radius: ClarityTokens.radius_capsule
             color: ClarityTokens.surfaceHud
             border.width: 1
             border.color: Qt.rgba(1, 1, 1, 0.10)
 
-            Row {
+            RowLayout {
                 id: topChipRow
-                anchors.centerIn: parent
+                anchors.fill: parent
+                anchors.leftMargin: ClarityTokens.space_s12
+                anchors.rightMargin: ClarityTokens.space_s12
                 spacing: ClarityTokens.space_s8
 
                 Rectangle {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 8
-                    height: 8
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: 8
+                    Layout.preferredHeight: 8
                     radius: 4
                     color: ClarityTokens.success
                 }
 
                 Text {
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignVCenter
                     text: (root.appController && root.appController.callRoomTitle) ? root.appController.callRoomTitle : ""
                     color: "#F2F4F6"
                     font.pixelSize: ClarityTokens.fontSize_rowTitle
                     font.weight: ClarityTokens.fontWeight_rowTitle
+                    elide: Text.ElideRight
                 }
 
                 Text {
                     objectName: "callStageElapsedText"
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.alignment: Qt.AlignVCenter
                     text: (root.appController && root.appController.callElapsedText) ? root.appController.callElapsedText : "00:00"
                     color: "#A3ACB5"
                     font.pixelSize: ClarityTokens.fontSize_secondary
@@ -285,47 +308,163 @@ Rectangle {
             }
         }
 
-        // Top-right "Back to chat" minimize button
-        Rectangle {
+        // Top-right actions: Chat toggle + Undock/Dock + Back to chat (docked only)
+        Row {
+            id: topRightControls
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            height: 36
-            width: backBtnRow.implicitWidth + ClarityTokens.space_s24
-            radius: ClarityTokens.radius_capsule
-            color: backArea.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : ClarityTokens.surfaceHud
-            border.width: 1
-            border.color: Qt.rgba(1, 1, 1, 0.12)
+            spacing: ClarityTokens.space_s8
 
-            Row {
-                id: backBtnRow
-                anchors.centerIn: parent
-                spacing: ClarityTokens.space_s8
+            // In-Call Chat toggle pill (with unread badge when closed)
+            Rectangle {
+                height: 36
+                width: chatBtnRow.implicitWidth + ClarityTokens.space_s24
+                radius: ClarityTokens.radius_capsule
+                color: root.callChatOpen
+                       ? Qt.rgba(0.18, 0.77, 0.85, 0.24)
+                       : (chatBtnArea.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : ClarityTokens.surfaceHud)
+                border.width: 1
+                border.color: root.callChatOpen ? ClarityTokens.accent : Qt.rgba(1, 1, 1, 0.12)
 
-                ClarityIcon {
-                    anchors.verticalCenter: parent.verticalCenter
-                    iconUrl: ClarityIcons.actionChevronLeft
-                    size: 15
-                    color: "#F2F4F6"
+                Row {
+                    id: chatBtnRow
+                    anchors.centerIn: parent
+                    spacing: ClarityTokens.space_s8
+
+                    ClarityIcon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        iconUrl: ClarityIcons.callChat
+                        size: 15
+                        color: root.callChatOpen ? "#2EC4DA" : "#F2F4F6"
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: ClarityStrings.callsChat
+                        color: "#F2F4F6"
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                        font.weight: Font.Medium
+                    }
+
+                    Rectangle {
+                        objectName: "callChatUnreadBadge"
+                        visible: !root.callChatOpen && root.callChatUnread > 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 18
+                        width: Math.max(18, unreadTxt.implicitWidth + 10)
+                        radius: 9
+                        color: ClarityTokens.accent
+
+                        Text {
+                            id: unreadTxt
+                            anchors.centerIn: parent
+                            text: root.callChatUnread > 99 ? "99+" : String(root.callChatUnread)
+                            color: ClarityTokens.textOnAccent
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                    }
                 }
 
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: ClarityStrings.callsBackToChat
-                    color: "#F2F4F6"
-                    font.pixelSize: ClarityTokens.fontSize_secondary
-                    font.weight: Font.Medium
+                MouseArea {
+                    id: chatBtnArea
+                    objectName: "callTopChatBtn"
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    Accessible.role: Accessible.Button
+                    Accessible.name: root.callChatOpen ? ClarityStrings.callsHideChat : ClarityStrings.callsShowChat
+                    onClicked: if (root.appController) root.appController.toggleCallChat()
                 }
             }
 
-            MouseArea {
-                id: backArea
-                objectName: "callBackToChatButton"
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                Accessible.role: Accessible.Button
-                Accessible.name: ClarityStrings.callsBackToChat
-                onClicked: if (root.appController) root.appController.minimizeCallStage()
+            // Undock (when docked) / Dock (when undocked) pill
+            Rectangle {
+                height: 36
+                width: dockBtnRow.implicitWidth + ClarityTokens.space_s24
+                radius: ClarityTokens.radius_capsule
+                color: dockBtnArea.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : ClarityTokens.surfaceHud
+                border.width: 1
+                border.color: Qt.rgba(1, 1, 1, 0.12)
+
+                Row {
+                    id: dockBtnRow
+                    anchors.centerIn: parent
+                    spacing: ClarityTokens.space_s8
+
+                    ClarityIcon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        iconUrl: root.isUndocked ? ClarityIcons.callDock : ClarityIcons.callUndock
+                        size: 15
+                        color: "#F2F4F6"
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.isUndocked ? ClarityStrings.callsDock : ClarityStrings.callsUndock
+                        color: "#F2F4F6"
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                        font.weight: Font.Medium
+                    }
+                }
+
+                MouseArea {
+                    id: dockBtnArea
+                    objectName: root.isUndocked ? "callTopDockBtn" : "callTopUndockBtn"
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    Accessible.role: Accessible.Button
+                    Accessible.name: root.isUndocked ? ClarityStrings.callsDock : ClarityStrings.callsUndock
+                    onClicked: {
+                        if (!root.appController) return
+                        if (root.isUndocked) root.appController.dockCallWindow()
+                        else root.appController.undockCallWindow()
+                    }
+                }
+            }
+
+            // "Back to chat" minimize button (docked only)
+            Rectangle {
+                visible: !root.isUndocked
+                height: 36
+                width: backBtnRow.implicitWidth + ClarityTokens.space_s24
+                radius: ClarityTokens.radius_capsule
+                color: backArea.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : ClarityTokens.surfaceHud
+                border.width: 1
+                border.color: Qt.rgba(1, 1, 1, 0.12)
+
+                Row {
+                    id: backBtnRow
+                    anchors.centerIn: parent
+                    spacing: ClarityTokens.space_s8
+
+                    ClarityIcon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        iconUrl: ClarityIcons.actionChevronLeft
+                        size: 15
+                        color: "#F2F4F6"
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: ClarityStrings.callsBackToChat
+                        color: "#F2F4F6"
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                        font.weight: Font.Medium
+                    }
+                }
+
+                MouseArea {
+                    id: backArea
+                    objectName: "callBackToChatButton"
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    Accessible.role: Accessible.Button
+                    Accessible.name: ClarityStrings.callsBackToChat
+                    onClicked: if (root.appController) root.appController.minimizeCallStage()
+                }
             }
         }
     }
@@ -339,21 +478,154 @@ Rectangle {
         anchors.bottom: hudCapsule.top
         anchors.margins: ClarityTokens.space_s20
 
-        // 1. GRID LAYOUT (16:9 tiles arranged by Rust compute_call_grid_columns)
+        // 1. GRID LAYOUT (16:9 tiles arranged by Rust compute_call_grid_columns + dedicated Screen Share tile)
         Grid {
             id: callGrid
             objectName: "callStageGrid"
             visible: root.layoutMode === "grid"
             anchors.centerIn: parent
-            columns: Math.max(1, root.gridColumns)
+            readonly property int totalTiles: root.participants.length + (root.hasActiveShare ? 1 : 0)
+            columns: {
+                const baseCols = Math.max(1, root.gridColumns)
+                if (totalTiles <= 1) return 1
+                if (totalTiles <= 4) return Math.max(2, baseCols)
+                return Math.max(3, baseCols)
+            }
             columnSpacing: ClarityTokens.space_s12
             rowSpacing: ClarityTokens.space_s12
 
-            readonly property int rowCount: Math.max(1, Math.ceil(root.participants.length / columns))
+            readonly property int rowCount: Math.max(1, Math.ceil(totalTiles / columns))
             readonly property real maxTileW: (stageArea.width - (columns - 1) * columnSpacing) / columns
             readonly property real maxTileH: (stageArea.height - (rowCount - 1) * rowSpacing) / rowCount
             readonly property real tileW: Math.floor(Math.max(180, Math.min(maxTileW, maxTileH * 16.0 / 9.0)))
             readonly property real tileH: Math.floor(tileW * 9.0 / 16.0)
+
+            // Dedicated visible 16:9 Screen Share Tile so manual Grid NEVER hides a live screen share!
+            Rectangle {
+                id: gridShareTile
+                objectName: "callGridScreenShareTile"
+                visible: root.hasActiveShare
+                width: visible ? callGrid.tileW : 0
+                height: visible ? callGrid.tileH : 0
+                radius: 12
+                color: "#14171C"
+                border.width: 1.5
+                border.color: Qt.rgba(0.18, 0.77, 0.85, 0.65)
+                clip: true
+
+                readonly property bool streamActive: root.activeStage && root.layoutMode === "grid" && root.hasActiveShare
+                readonly property bool hasLiveShareVideo: {
+                    void root.videoStreamEpoch
+                    return Boolean(streamActive && root.videoHub && root.sharingParticipantId.length > 0 &&
+                                   root.videoHub.hasActiveFrame(root.sharingParticipantId, true))
+                }
+                property string attachedShareId: ""
+
+                function syncGridShareSink() {
+                    const wantId = streamActive ? root.sharingParticipantId : ""
+                    if (attachedShareId === wantId) {
+                        return
+                    }
+                    if (root.videoHub && attachedShareId.length > 0) {
+                        root.videoHub.detachSink(attachedShareId, true, gridShareVideoOut.videoSink)
+                    }
+                    attachedShareId = wantId
+                    if (root.videoHub && attachedShareId.length > 0) {
+                        root.videoHub.attachSink(attachedShareId, true, gridShareVideoOut.videoSink)
+                    }
+                }
+
+                Component.onCompleted: syncGridShareSink()
+                onStreamActiveChanged: syncGridShareSink()
+                Connections {
+                    target: root
+                    function onSharingParticipantIdChanged() { gridShareTile.syncGridShareSink() }
+                }
+                Component.onDestruction: {
+                    if (root.videoHub && attachedShareId.length > 0) {
+                        root.videoHub.detachSink(attachedShareId, true, gridShareVideoOut.videoSink)
+                    }
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: parent.radius
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "#152831" }
+                        GradientStop { position: 1.0; color: "#11161C" }
+                    }
+                }
+
+                VideoOutput {
+                    id: gridShareVideoOut
+                    objectName: "callGridShareVideoOutput"
+                    anchors.fill: parent
+                    visible: gridShareTile.hasLiveShareVideo
+                    fillMode: VideoOutput.PreserveAspectFit
+                }
+
+                // Calm centered icon when awaiting first frame (bottom-left chip owns the presenter label)
+                Rectangle {
+                    visible: !gridShareTile.hasLiveShareVideo
+                    anchors.centerIn: parent
+                    width: 56
+                    height: 56
+                    radius: 28
+                    color: Qt.rgba(0.18, 0.77, 0.85, 0.18)
+                    border.width: 1
+                    border.color: Qt.rgba(0.18, 0.77, 0.85, 0.45)
+
+                    ClarityIcon {
+                        anchors.centerIn: parent
+                        iconUrl: ClarityIcons.callScreenShare
+                        size: 24
+                        color: "#2EC4DA"
+                    }
+                }
+
+                // Bottom-left screen share tile chip
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.bottom: parent.bottom
+                    anchors.margins: ClarityTokens.space_s12
+                    height: 28
+                    width: gridShareChipRow.implicitWidth + ClarityTokens.space_s16
+                    radius: ClarityTokens.radius_capsule
+                    color: ClarityTokens.surfaceHud
+
+                    Row {
+                        id: gridShareChipRow
+                        anchors.centerIn: parent
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            iconUrl: ClarityIcons.callScreenShare
+                            size: 12
+                            color: "#2EC4DA"
+                        }
+
+                        Text {
+                            objectName: "callGridShareTileLabel"
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: ClarityStrings.format(ClarityStrings.callsScreenShareTile, {
+                                name: root.sharingPresenterName.length > 0 ? root.sharingPresenterName : ClarityStrings.callsYou
+                            })
+                            color: "#F2F4F6"
+                            font.pixelSize: ClarityTokens.fontSize_secondary
+                            font.weight: Font.Medium
+                        }
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    Accessible.role: Accessible.Button
+                    Accessible.name: ClarityStrings.callsLayoutShareFocus
+                    onClicked: if (root.appController) root.appController.setCallLayoutMode("share_focus")
+                }
+            }
 
             Repeater {
                 model: root.participants
@@ -361,6 +633,7 @@ Rectangle {
                 CallTile {
                     required property var modelData
                     participant: modelData
+                    streamActive: root.activeStage && root.layoutMode === "grid"
                     width: callGrid.tileW
                     height: callGrid.tileH
                 }
@@ -377,6 +650,7 @@ Rectangle {
             CallTile {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                streamActive: root.activeStage && root.layoutMode === "speaker"
                 participant: {
                     for (let i = 0; i < root.participants.length; ++i) {
                         if (root.participants[i].isSpeaking) return root.participants[i]
@@ -397,6 +671,7 @@ Rectangle {
                         required property var modelData
                         participant: modelData
                         compact: true
+                        streamActive: false
                         width: 192
                         height: 108
                     }
@@ -436,27 +711,30 @@ Rectangle {
                 // - Renders real 30fps shared screen VideoOutput when frames arrive via CallVideoHub.
                 // - Falls back cleanly to a calm, non-repetitive status card (source title & Stop Sharing
                 //   live exclusively in the top-center sharing pill so nothing is duplicated).
+                readonly property bool streamActive: root.activeStage && root.layoutMode === "share_focus" && root.hasActiveShare
                 readonly property bool hasLiveShareVideo: {
                     void root.videoStreamEpoch
-                    return Boolean(root.videoHub && root.sharingParticipantId.length > 0 &&
+                    return Boolean(streamActive && root.videoHub && root.sharingParticipantId.length > 0 &&
                                    root.videoHub.hasActiveFrame(root.sharingParticipantId, true))
                 }
                 property string attachedShareId: ""
 
                 function syncShareSink() {
-                    if (attachedShareId === root.sharingParticipantId) {
+                    const wantId = streamActive ? root.sharingParticipantId : ""
+                    if (attachedShareId === wantId) {
                         return
                     }
                     if (root.videoHub && attachedShareId.length > 0) {
                         root.videoHub.detachSink(attachedShareId, true, shareVideoOut.videoSink)
                     }
-                    attachedShareId = root.sharingParticipantId
+                    attachedShareId = wantId
                     if (root.videoHub && attachedShareId.length > 0) {
                         root.videoHub.attachSink(attachedShareId, true, shareVideoOut.videoSink)
                     }
                 }
 
                 Component.onCompleted: syncShareSink()
+                onStreamActiveChanged: syncShareSink()
                 Connections {
                     target: root
                     function onSharingParticipantIdChanged() {
@@ -501,7 +779,11 @@ Rectangle {
 
                     Text {
                         Layout.alignment: Qt.AlignHCenter
-                        text: qsTr("Screen share active")
+                        text: root.isSharing
+                              ? qsTr("Screen share active")
+                              : ClarityStrings.format(ClarityStrings.callsScreenShareTile, {
+                                    name: root.sharingPresenterName.length > 0 ? root.sharingPresenterName : "Participant"
+                                })
                         color: "#F2F4F6"
                         font.pixelSize: ClarityTokens.fontSize_title + 2
                         font.weight: ClarityTokens.fontWeight_title
@@ -509,15 +791,17 @@ Rectangle {
 
                     Text {
                         Layout.alignment: Qt.AlignHCenter
-                        text: qsTr("Everyone in this call can see your shared screen")
+                        text: root.isSharing
+                              ? qsTr("Everyone in this call can see your shared screen")
+                              : qsTr("Waiting for shared screen video frames…")
                         color: "#A3ACB5"
                         font.pixelSize: ClarityTokens.fontSize_secondary
                     }
                 }
 
-                // Bottom-left presenter badge shown ONLY when viewing a live remote share stream
+                // Bottom-left presenter badge shown when viewing a remote share stream
                 Rectangle {
-                    visible: shareStageFrame.hasLiveShareVideo && !root.isSharing
+                    visible: !root.isSharing && root.hasActiveShare
                     anchors.left: parent.left
                     anchors.bottom: parent.bottom
                     anchors.margins: ClarityTokens.space_s12
@@ -539,9 +823,10 @@ Rectangle {
                         }
 
                         Text {
+                            objectName: "callShareFocusPresenterLabel"
                             anchors.verticalCenter: parent.verticalCenter
-                            text: ClarityStrings.format(ClarityStrings.callsSharingStatus, {
-                                title: root.sharingTitle.length > 0 ? root.sharingTitle : "Screen"
+                            text: ClarityStrings.format(ClarityStrings.callsScreenShareTile, {
+                                name: root.sharingPresenterName.length > 0 ? root.sharingPresenterName : "Participant"
                             })
                             color: "#F2F4F6"
                             font.pixelSize: ClarityTokens.fontSize_secondary
@@ -564,6 +849,7 @@ Rectangle {
                         required property var modelData
                         participant: modelData
                         compact: true
+                        streamActive: root.activeStage && root.layoutMode === "share_focus"
                         width: 192
                         height: 108
                     }
@@ -757,7 +1043,7 @@ Rectangle {
                     onClicked: {
                         if (!root.appController) return
                         if (root.layoutMode === "grid") root.appController.setCallLayoutMode("speaker")
-                        else if (root.layoutMode === "speaker" && root.isSharing) root.appController.setCallLayoutMode("share_focus")
+                        else if (root.layoutMode === "speaker" && root.hasActiveShare) root.appController.setCallLayoutMode("share_focus")
                         else root.appController.setCallLayoutMode("grid")
                     }
                 }
