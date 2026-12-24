@@ -254,6 +254,7 @@ public struct UndockedCallWindowView: View {
                             .frame(width: chatWidth)
                     }
                 }
+                .background(ClarityTokens.Colors.surfaceCanvas)
             } else {
                 VStack(spacing: ClarityTokens.Space.s12) {
                     ClarityIconView(.callPhoneOff, size: 32, lineWidth: 1.5)
@@ -276,8 +277,14 @@ public struct UndockedCallWindowView: View {
     }
 }
 
-/// Stable AppKit identifier for the pop-out macOS Call window (`Window("Call", id: "call")`).
-public let alkemioCallWindowIdentifier = NSUserInterfaceItemIdentifier("alkemio-call-window")
+/// Weak AppKit registry for the pop-out macOS Call window (`Window("Call", id: "call")`) so
+/// we can focus/close it cleanly without mutating SwiftUI's internal `window.identifier`.
+@MainActor
+public final class AlkemioCallWindowRegistry {
+    public static let shared = AlkemioCallWindowRegistry()
+    public weak var window: NSWindow?
+    private init() {}
+}
 
 /// Non-invasive `NSWindow.willCloseNotification` observer so closing the pop-out Call window
 /// docks the active call cleanly without hijacking SwiftUI's internal `NSWindowDelegate`.
@@ -307,10 +314,11 @@ private struct CallWindowWillCloseObserver: NSViewRepresentable {
         coordinator.detach()
     }
 
+    @MainActor
     final class Coordinator {
         var onWillClose: () -> Void
         private weak var observedWindow: NSWindow?
-        private var token: NSObjectProtocol?
+        private nonisolated(unsafe) var token: NSObjectProtocol?
 
         init(onWillClose: @escaping () -> Void) {
             self.onWillClose = onWillClose
@@ -319,14 +327,16 @@ private struct CallWindowWillCloseObserver: NSViewRepresentable {
         func attach(to window: NSWindow?) {
             guard let window, observedWindow !== window else { return }
             detach()
-            window.identifier = alkemioCallWindowIdentifier
+            AlkemioCallWindowRegistry.shared.window = window
             observedWindow = window
             token = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification,
                 object: window,
                 queue: .main
             ) { [weak self] _ in
-                self?.onWillClose()
+                Task { @MainActor [weak self] in
+                    self?.onWillClose()
+                }
             }
         }
 
@@ -335,11 +345,16 @@ private struct CallWindowWillCloseObserver: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(token)
                 self.token = nil
             }
+            if let observedWindow, AlkemioCallWindowRegistry.shared.window === observedWindow {
+                AlkemioCallWindowRegistry.shared.window = nil
+            }
             observedWindow = nil
         }
 
         deinit {
-            detach()
+            if let token {
+                NotificationCenter.default.removeObserver(token)
+            }
         }
     }
 }

@@ -1978,13 +1978,22 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     #if os(iOS)
     private func handleIOSBroadcastStateChanged(isBroadcasting: Bool) async {
         if isBroadcasting {
-            guard isRoomConnected, activeScreenSharePublication == nil else { return }
+            guard isRoomConnected else {
+                BroadcastManager.shared.requestStop()
+                return
+            }
+            guard activeScreenSharePublication == nil else { return }
             let descriptor = ScreenShareSourceDescriptor(
                 id: "ios-screen",
                 kind: .display,
                 title: "Screen"
             )
-            try? await startScreenShare(source: descriptor, options: ScreenShareOptions())
+            do {
+                try await startScreenShare(source: descriptor, options: ScreenShareOptions())
+            } catch {
+                NSLog("[Alkemio Calls] iOS broadcast screen-share publish failed: %@", String(describing: error))
+                BroadcastManager.shared.requestStop()
+            }
         } else {
             guard activeScreenSharePublication != nil
                     || activeScreenShareSource != nil

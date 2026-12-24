@@ -376,6 +376,7 @@ public final class MessengerStore {
     public var callRoomTimelineItems: [FfiTimelineItem] = []
     public var callRoomDraftText: String = ""
     public var callRoomUnreadCount: UInt32 = 0
+    private var hasCallRoomTimelineBaseline: Bool = false
     @ObservationIgnored public var onOpenCallWindow: (() -> Void)?
     @ObservationIgnored public var onCloseCallWindow: (() -> Void)?
     @ObservationIgnored public var onFocusCallWindow: (() -> Void)?
@@ -5936,12 +5937,13 @@ public final class MessengerStore {
         guard activeCall?.roomId == roomId else { return }
         guard let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) else { return }
         let existingIds = Set(callRoomTimelineItems.map(\.id))
-        if countUnreadDelta && !isCallChatActuallyOnScreen && !existingIds.isEmpty {
+        if countUnreadDelta && !isCallChatActuallyOnScreen && hasCallRoomTimelineBaseline {
             let newIncoming = cached.filter { $0.senderId != myActorId && !existingIds.contains($0.id) }.count
             if newIncoming > 0 {
                 callRoomUnreadCount &+= UInt32(newIncoming)
             }
         }
+        hasCallRoomTimelineBaseline = true
         callRoomTimelineItems = cached
     }
 
@@ -6277,6 +6279,7 @@ public final class MessengerStore {
         callRoomTimelineItems = []
         callRoomDraftText = ""
         callRoomUnreadCount = 0
+        hasCallRoomTimelineBaseline = false
         activeScreenSharePresenterId = nil
         preShareCallLayoutMode = nil
         callLayoutMode = .grid

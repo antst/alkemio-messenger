@@ -985,11 +985,12 @@ public struct MobileCallStageView: View {
             ?? store.callParticipants.first(where: { $0.screenShareVideoTrack != nil })
 
         if let sharePresenter, let shareTrack = sharePresenter.screenShareVideoTrack {
-            let presenterName = normalizeCallParticipantName(
-                rawName: sharePresenter.name,
-                isLocal: sharePresenter.isLocal
-            )
-            let tileLabel = ClarityStrings.callsScreenShareTile.replacingOccurrences(of: "{name}", with: presenterName)
+            let tileLabel: String = sharePresenter.isLocal
+                ? "Your screen"
+                : ClarityStrings.callsScreenShareTile.replacingOccurrences(
+                    of: "{name}",
+                    with: normalizeCallParticipantName(rawName: sharePresenter.name, isLocal: false)
+                )
             VStack(spacing: 10) {
                 ZStack(alignment: .bottomLeading) {
                     SwiftUIVideoView(shareTrack, layoutMode: .fit, mirrorMode: .off)

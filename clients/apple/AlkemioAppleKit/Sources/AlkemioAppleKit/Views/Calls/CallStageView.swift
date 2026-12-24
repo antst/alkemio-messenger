@@ -459,7 +459,7 @@ public struct CallStageView: View {
             hudAutoHideTask?.cancel()
             hudAutoHideTask = nil
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Top Overlay Bar (No duplicate header, no second Leave button)
@@ -1126,14 +1126,18 @@ public struct CallStageView: View {
                         Text("Using system audio & video devices")
                     }
                 } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.8))
+                    Color.clear
                         .frame(width: 22, height: 44)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
+                .overlay {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .allowsHitTesting(false)
+                }
                 .help(ClarityStrings.callsAudioDevices)
                 .accessibilityLabel(ClarityStrings.callsAudioDevices)
                 #endif
@@ -1184,14 +1188,18 @@ public struct CallStageView: View {
                         Text("Using system camera")
                     }
                 } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.8))
+                    Color.clear
                         .frame(width: 22, height: 44)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
+                .overlay {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .allowsHitTesting(false)
+                }
                 .help("Camera")
                 .accessibilityLabel("Camera")
                 #endif
@@ -1276,15 +1284,19 @@ public struct CallStageView: View {
                     }
                 }
             } label: {
-                Image(systemName: layoutMenuIcon)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.white)
+                Color.clear
                     .frame(width: 44, height: 44)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .frame(width: 44, height: 44)
             .background(Color.white.opacity(0.12), in: Circle())
+            .overlay {
+                Image(systemName: layoutMenuIcon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white)
+                    .allowsHitTesting(false)
+            }
             .help(layoutMenuLabel)
             .accessibilityLabel(layoutMenuLabel)
 

@@ -71,19 +71,61 @@ public final class PlaybackAudioSessionRefCounter: @unchecked Sendable {
     }
 }
 
-/// Configures the iOS `AVAudioSession` for `.playback` so inline/lightbox video and audio play
-/// with sound even when the hardware silent switch is enabled — strictly skipped when a call is
-/// active or the session is already in `.playAndRecord`.
-func configureIOSPlaybackAudioSession(isVideo: Bool, isCallActive: Bool = false) {
+/// Per-player balanced audio-session lease so pause/resume and scroll-away teardown can never
+/// leak a retain count or double-release another active player's playback session.
+public struct AudioSessionPlaybackLease: Equatable, Sendable {
+    public private(set) var holdsRetain: Bool = false
+
+    public init() {}
+
+    @discardableResult
+    public mutating func acquire(
+        isCallActive: Bool,
+        currentCategoryRawValue: String?,
+        counter: PlaybackAudioSessionRefCounter = .shared
+    ) -> Bool {
+        guard !holdsRetain,
+              AudioSessionPlaybackPolicy.shouldConfigurePlaybackSession(
+                  isCallActive: isCallActive,
+                  currentCategoryRawValue: currentCategoryRawValue
+              )
+        else { return false }
+        _ = counter.retainPlayback()
+        holdsRetain = true
+        return true
+    }
+
+    @discardableResult
+    public mutating func release(
+        isCallActive: Bool,
+        currentCategoryRawValue: String?,
+        counter: PlaybackAudioSessionRefCounter = .shared
+    ) -> Bool {
+        guard holdsRetain else { return false }
+        holdsRetain = false
+        let droppedToZero = counter.releasePlayback()
+        guard droppedToZero,
+              AudioSessionPlaybackPolicy.shouldDeactivatePlaybackSession(
+                  isCallActive: isCallActive,
+                  currentCategoryRawValue: currentCategoryRawValue
+              )
+        else { return false }
+        return true
+    }
+}
+
+/// Configures the iOS `AVAudioSession` for `.playback` using a balanced per-player lease.
+func acquireIOSPlaybackAudioSession(
+    lease: inout AudioSessionPlaybackLease,
+    isVideo: Bool,
+    isCallActive: Bool = false
+) {
     #if os(iOS)
     let session = AVAudioSession.sharedInstance()
-    guard AudioSessionPlaybackPolicy.shouldConfigurePlaybackSession(
+    guard lease.acquire(
         isCallActive: isCallActive,
         currentCategoryRawValue: session.category.rawValue
-    ) else {
-        return
-    }
-    _ = PlaybackAudioSessionRefCounter.shared.retainPlayback()
+    ) else { return }
     do {
         try session.setCategory(.playback, mode: isVideo ? .moviePlayback : .default)
         try session.setActive(true)
@@ -93,21 +135,26 @@ func configureIOSPlaybackAudioSession(isVideo: Bool, isCallActive: Bool = false)
     #endif
 }
 
-/// Deactivates the playback `AVAudioSession` off the main thread with `.notifyOthersOnDeactivation`
-/// ONLY when no other inline/lightbox player is active and no call is active.
-func deactivateIOSPlaybackAudioSessionAsync(isCallActive: Bool = false) {
+/// Releases the per-player playback lease and deactivates `AVAudioSession` off-main ONLY when the
+/// active count transitions to `0` and no call is active.
+func releaseIOSPlaybackAudioSessionAsync(
+    lease: inout AudioSessionPlaybackLease,
+    isCallActive: Bool = false
+) {
     #if os(iOS)
-    let shouldDeactivate = PlaybackAudioSessionRefCounter.shared.releasePlayback()
-    guard shouldDeactivate, !isCallActive else { return }
+    let session = AVAudioSession.sharedInstance()
+    let shouldDeactivate = lease.release(
+        isCallActive: isCallActive,
+        currentCategoryRawValue: session.category.rawValue
+    )
+    guard shouldDeactivate else { return }
     DispatchQueue.global(qos: .utility).async {
-        let session = AVAudioSession.sharedInstance()
+        let bgSession = AVAudioSession.sharedInstance()
         guard AudioSessionPlaybackPolicy.shouldDeactivatePlaybackSession(
             isCallActive: false,
-            currentCategoryRawValue: session.category.rawValue
-        ) else {
-            return
-        }
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            currentCategoryRawValue: bgSession.category.rawValue
+        ) else { return }
+        try? bgSession.setActive(false, options: .notifyOthersOnDeactivation)
     }
     #endif
 }
@@ -488,6 +535,7 @@ public struct InlineVideoPlayerView: View {
     @State private var isLoading: Bool = false
     @State private var loadFailed: Bool = false
     @State private var resolvedLocalURL: URL?
+    @State private var audioLease = AudioSessionPlaybackLease()
 
     public init(
         mxcUri: String,
@@ -538,7 +586,8 @@ public struct InlineVideoPlayerView: View {
                     InlineIOSVideoPlayerView(
                         player: player,
                         durationMs: durationMs,
-                        isCallActive: store.activeCall != nil
+                        isCallActive: store.activeCall != nil,
+                        audioLease: $audioLease
                     )
                     .frame(maxWidth: 360)
                     .frame(height: 210)
@@ -756,7 +805,7 @@ public struct InlineVideoPlayerView: View {
             MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                 newPlayer.pause()
             }
-            configureIOSPlaybackAudioSession(isVideo: true, isCallActive: store.activeCall != nil)
+            acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: true, isCallActive: store.activeCall != nil)
             newPlayer.play()
         }
     }
@@ -797,14 +846,11 @@ public struct InlineVideoPlayerView: View {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
-        let hadPlayer = player != nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
         isLoading = false
-        if hadPlayer {
-            deactivateIOSPlaybackAudioSessionAsync(isCallActive: store.activeCall != nil)
-        }
+        releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
     }
 }
 
@@ -857,6 +903,7 @@ private struct InlineIOSVideoPlayerView: View {
     let player: AVPlayer
     let durationMs: UInt64?
     let isCallActive: Bool
+    @Binding var audioLease: AudioSessionPlaybackLease
 
     @State private var playbackState: InlineVideoPlaybackState
     @State private var showControls: Bool = true
@@ -866,10 +913,16 @@ private struct InlineIOSVideoPlayerView: View {
     @State private var statusObserver: NSKeyValueObservation?
     @State private var controlsHideTask: Task<Void, Never>?
 
-    init(player: AVPlayer, durationMs: UInt64?, isCallActive: Bool) {
+    init(
+        player: AVPlayer,
+        durationMs: UInt64?,
+        isCallActive: Bool,
+        audioLease: Binding<AudioSessionPlaybackLease>
+    ) {
         self.player = player
         self.durationMs = durationMs
         self.isCallActive = isCallActive
+        self._audioLease = audioLease
         let initialDuration = durationMs.map { Double($0) / 1000.0 } ?? 0
         _playbackState = State(initialValue: InlineVideoPlaybackState(
             currentTime: 0,
@@ -988,13 +1041,13 @@ private struct InlineIOSVideoPlayerView: View {
             player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         if playbackState.isPlaying {
-            configureIOSPlaybackAudioSession(isVideo: true, isCallActive: isCallActive)
+            acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: true, isCallActive: isCallActive)
             player.play()
             scheduleControlsAutoHide()
         } else {
             controlsHideTask?.cancel()
             player.pause()
-            deactivateIOSPlaybackAudioSessionAsync(isCallActive: isCallActive)
+            releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: isCallActive)
             showControls = true
         }
     }
@@ -1086,6 +1139,7 @@ public struct InlineAudioPlayerView: View {
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var isScrubbing: Bool = false
+    @State private var audioLease = AudioSessionPlaybackLease()
 
     public init(
         mxcUri: String,
@@ -1281,6 +1335,7 @@ public struct InlineAudioPlayerView: View {
                 player.pause()
                 isPlaying = false
                 MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
+                releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
             } else {
                 Task { @MainActor in
                     if duration > 0 && currentTime >= duration - 0.05 {
@@ -1291,8 +1346,9 @@ public struct InlineAudioPlayerView: View {
                     MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                         player.pause()
                         self.isPlaying = false
+                        releaseIOSPlaybackAudioSessionAsync(lease: &self.audioLease, isCallActive: self.store.activeCall != nil)
                     }
-                    configureIOSPlaybackAudioSession(isVideo: false, isCallActive: store.activeCall != nil)
+                    acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: false, isCallActive: store.activeCall != nil)
                     player.playImmediately(atRate: playbackRate)
                     isPlaying = true
                 }
@@ -1379,14 +1435,16 @@ public struct InlineAudioPlayerView: View {
                     isPlaying = false
                     currentTime = duration
                     MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
+                    releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
                 }
             }
             player = newPlayer
             MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                 newPlayer.pause()
                 self.isPlaying = false
+                releaseIOSPlaybackAudioSessionAsync(lease: &self.audioLease, isCallActive: self.store.activeCall != nil)
             }
-            configureIOSPlaybackAudioSession(isVideo: false, isCallActive: store.activeCall != nil)
+            acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: false, isCallActive: store.activeCall != nil)
             newPlayer.playImmediately(atRate: playbackRate)
             isPlaying = true
         }
@@ -1405,7 +1463,6 @@ public struct InlineAudioPlayerView: View {
             NotificationCenter.default.removeObserver(endObserver)
         }
         endObserver = nil
-        let hadPlayer = player != nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -1413,9 +1470,7 @@ public struct InlineAudioPlayerView: View {
         isLoading = false
         currentTime = 0
         duration = 0
-        if hadPlayer {
-            deactivateIOSPlaybackAudioSessionAsync(isCallActive: store.activeCall != nil)
-        }
+        releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
     }
 }
 

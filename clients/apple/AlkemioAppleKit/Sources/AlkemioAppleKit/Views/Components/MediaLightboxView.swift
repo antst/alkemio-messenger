@@ -88,6 +88,7 @@ public struct MediaLightboxView: View {
     @State private var loadedImage: Image?
     @State private var loadedImageSize: CGSize = .zero
     @State private var videoPlayer: AVPlayer?
+    @State private var videoAudioLease = AudioSessionPlaybackLease()
     @State private var videoPosterImage: Image?
     @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)
     @State private var loadFailed: Bool = false
@@ -920,7 +921,7 @@ public struct MediaLightboxView: View {
             MediaPlaybackCoordinator.shared.activate(id: videoPlaybackId) {
                 player.pause()
             }
-            configureIOSPlaybackAudioSession(isVideo: true, isCallActive: store.activeCall != nil)
+            acquireIOSPlaybackAudioSession(lease: &videoAudioLease, isVideo: true, isCallActive: store.activeCall != nil)
             player.play()
         } else {
             #if os(macOS)
@@ -954,13 +955,10 @@ public struct MediaLightboxView: View {
         videoPlaybackObserver?.invalidate()
         videoPlaybackObserver = nil
         MediaPlaybackCoordinator.shared.deactivate(id: videoPlaybackId)
-        let hadPlayer = videoPlayer != nil
         videoPlayer?.pause()
         videoPlayer?.replaceCurrentItem(with: nil)
         videoPlayer = nil
-        if hadPlayer {
-            deactivateIOSPlaybackAudioSessionAsync(isCallActive: store.activeCall != nil)
-        }
+        releaseIOSPlaybackAudioSessionAsync(lease: &videoAudioLease, isCallActive: store.activeCall != nil)
     }
 
     /// Captures the exact filesystem target approved by the user in `NSSavePanel` at validation

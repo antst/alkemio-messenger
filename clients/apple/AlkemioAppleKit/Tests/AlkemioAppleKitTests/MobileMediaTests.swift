@@ -552,14 +552,31 @@ final class MobileMediaTests: XCTestCase {
 
     func testPlaybackAudioSessionRefCounterDeactivatesOnlyWhenLastPlayerStops() {
         let counter = PlaybackAudioSessionRefCounter()
-        XCTAssertEqual(counter.retainPlayback(), 1)
-        XCTAssertEqual(counter.retainPlayback(), 2)
-        // Scrolling-away paused video cell releases while voice note is still active -> must NOT deactivate
-        XCTAssertFalse(counter.releasePlayback())
-        // Voice note stops -> drops to 0 -> NOW deactivate
-        XCTAssertTrue(counter.releasePlayback())
-        // Extra release on 0 is a safe no-op
-        XCTAssertFalse(counter.releasePlayback())
+        let ambient = "AVAudioSessionCategoryAmbient"
+
+        // 1. Voice-note pause & resume stays balanced (never leaks count >= 1)
+        var voiceNote = AudioSessionPlaybackLease()
+        XCTAssertTrue(voiceNote.acquire(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertTrue(voiceNote.holdsRetain)
+        // Re-acquiring while already held is a no-op
+        XCTAssertFalse(voiceNote.acquire(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        // Pause releases cleanly -> count drops to 0
+        XCTAssertTrue(voiceNote.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertFalse(voiceNote.holdsRetain)
+        // Resume re-acquires cleanly, teardown releases cleanly
+        XCTAssertTrue(voiceNote.acquire(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertTrue(voiceNote.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+
+        // 2. Video-B pause -> Voice-Note-A play -> Video-B scroll-away teardown NEVER cuts off Voice-Note-A
+        var videoB = AudioSessionPlaybackLease()
+        var voiceNoteA = AudioSessionPlaybackLease()
+        XCTAssertTrue(videoB.acquire(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertTrue(videoB.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter)) // Video B paused
+        XCTAssertTrue(voiceNoteA.acquire(isCallActive: false, currentCategoryRawValue: ambient, counter: counter)) // Voice note A playing
+        // Video B scrolls away & tears down -> already released, MUST be a no-op (returns false)!
+        XCTAssertFalse(videoB.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        // Voice note A stops -> drops from 1 to 0 -> NOW deactivates!
+        XCTAssertTrue(voiceNoteA.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
     }
 
     @MainActor
