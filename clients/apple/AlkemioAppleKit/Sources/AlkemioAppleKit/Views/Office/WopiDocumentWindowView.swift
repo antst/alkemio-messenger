@@ -22,6 +22,7 @@ public struct WopiDocumentWindowView: View {
 
     @Environment(\.openURL) private var openURL
     @State private var showMobileDiscussionSheet: Bool = false
+    @State private var windowInstanceToken: UUID?
 
     public init(
         store: MessengerStore,
@@ -67,10 +68,12 @@ public struct WopiDocumentWindowView: View {
         store.wopiDiscussionMetaByDocId[documentId]
     }
 
+    private var wopiDiscussion: SpaceDiscussionContext? {
+        store.wopiDiscussionsByDocId[documentId]
+    }
+
     private var isDiscussionOpen: Bool {
-        guard let meta = discussionMeta else { return false }
-        return store.wopiDiscussionVisibleByDocId[documentId] == true
-            && store.spaceDiscussion?.roomId == meta.roomId
+        store.wopiDiscussionVisibleByDocId[documentId] == true && wopiDiscussion != nil
     }
 
     public var body: some View {
@@ -88,7 +91,7 @@ public struct WopiDocumentWindowView: View {
                             .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         Spacer()
                         Button(ClarityStrings.officeReload) {
-                            Task { await store.openWopiDocument(documentId: documentId) }
+                            Task { await store.openWopiDocument(documentId: documentId, forceReload: true) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -104,21 +107,32 @@ public struct WopiDocumentWindowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ClarityTokens.Colors.surfaceCanvas)
 
-            if !isCompactPhone, isDiscussionOpen, let discussion = store.spaceDiscussion {
+            if !isCompactPhone, isDiscussionOpen, let discussion = wopiDiscussion {
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-                SpaceDiscussionDrawerView(store: store, discussion: discussion)
-                    .frame(width: 320)
+                SpaceDiscussionDrawerView(
+                    store: store,
+                    discussion: discussion,
+                    wopiDocumentId: documentId
+                )
+                .frame(width: 320)
             }
         }
+        .background(ClarityTokens.Colors.surfaceCanvas)
         .sheet(isPresented: $showMobileDiscussionSheet, onDismiss: {
-            store.wopiDiscussionVisibleByDocId[documentId] = false
-            Task { await store.closeSpaceDiscussion() }
+            Task { await store.closeWopiDiscussion(documentId: documentId) }
         }) {
-            if let discussion = store.spaceDiscussion {
-                SpaceDiscussionDrawerView(store: store, discussion: discussion)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+            if let discussion = wopiDiscussion {
+                SpaceDiscussionDrawerView(
+                    store: store,
+                    discussion: discussion,
+                    wopiDocumentId: documentId
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
+        }
+        .onAppear {
+            windowInstanceToken = store.registerWopiWindowInstance(documentId: documentId)
         }
         .task(id: documentId) {
             if session == nil && !isLoading && errorMessage == nil {
@@ -126,7 +140,7 @@ public struct WopiDocumentWindowView: View {
             }
         }
         .onDisappear {
-            store.closeWopiDocument(documentId: documentId)
+            store.closeWopiDocument(documentId: documentId, instanceToken: windowInstanceToken)
         }
     }
 
@@ -181,7 +195,7 @@ public struct WopiDocumentWindowView: View {
                 buttonSize: 28,
                 helpText: ClarityStrings.officeReload
             ) {
-                Task { await store.openWopiDocument(documentId: documentId) }
+                Task { await store.openWopiDocument(documentId: documentId, forceReload: true) }
             }
 
             // NEVER pass `session.editorUrl` (which embeds the WOPI token) to the OS browser!
@@ -199,15 +213,13 @@ public struct WopiDocumentWindowView: View {
             if let meta = discussionMeta {
                 Button {
                     if isDiscussionOpen {
-                        store.wopiDiscussionVisibleByDocId[documentId] = false
                         showMobileDiscussionSheet = false
-                        Task { await store.closeSpaceDiscussion() }
+                        Task { await store.closeWopiDiscussion(documentId: documentId) }
                     } else {
-                        store.wopiDiscussionVisibleByDocId[documentId] = true
                         Task {
-                            await store.openSpaceDiscussion(
+                            await store.openWopiDiscussion(
+                                documentId: documentId,
                                 roomId: meta.roomId,
-                                kind: .comments,
                                 title: meta.title
                             )
                             if isCompactPhone {
@@ -263,7 +275,7 @@ public struct WopiDocumentWindowView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 360)
                 Button(ClarityStrings.officeReload) {
-                    Task { await store.openWopiDocument(documentId: documentId) }
+                    Task { await store.openWopiDocument(documentId: documentId, forceReload: true) }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -275,8 +287,12 @@ public struct WopiDocumentWindowView: View {
                 previewHtml: previewHtml,
                 onExternalUrl: { url in openURL(url) },
                 onCollaboraClose: {
-                    onClose?()
-                    store.closeWopiDocument(documentId: documentId)
+                    if let onClose {
+                        onClose()
+                    } else {
+                        store.onCloseWopiWindow?(documentId)
+                    }
+                    store.closeWopiDocument(documentId: documentId, instanceToken: windowInstanceToken)
                 }
             )
         } else {
@@ -364,8 +380,8 @@ private struct IsolatedWopiWebView {
             let isLinkActivated = (navigationAction.navigationType == .linkActivated)
             switch policy.decide(for: targetUrl, isMainFrame: true, isLinkActivated: isLinkActivated) {
             case .allowInWebView:
-                // Same-origin popup (e.g. Print / Download as): load in current view cleanly.
-                webView.load(navigationAction.request)
+                // Same-origin / about:blank popup: return nil WITHOUT navigating the live editor WebView away!
+                break
             case .openExternalInBrowser:
                 onExternalUrl(targetUrl)
             case .block:

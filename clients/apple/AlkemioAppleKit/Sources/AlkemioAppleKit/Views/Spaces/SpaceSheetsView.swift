@@ -53,14 +53,19 @@ public struct SpaceOutlineSheet: View {
                                     HStack(spacing: 5) {
                                         ClarityIconView(.callVideo, size: 13.5, lineWidth: 1.75)
                                         Text(ClarityStrings.spacesJoinVideoMeeting)
-                                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                        ClarityIconView(.messageExternalLink, size: 11.5, lineWidth: 1.75)
                                     }
-                                    .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .background(
-                                        ClarityTokens.Colors.accent,
+                                        ClarityTokens.Colors.surfaceRaised,
                                         in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -151,10 +156,19 @@ public struct SpaceOutlineSheet: View {
                                         dismiss()
                                         Task { await store.setSpaceStage(stage.id) }
                                     } label: {
-                                        HStack {
-                                            Text(stage.name)
-                                                .font(ClarityTokens.Typography.secondary.font.weight(.medium))
-                                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        HStack(alignment: .top) {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(stage.name)
+                                                    .font(ClarityTokens.Typography.secondary.font.weight(.medium))
+                                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                                if let stageDesc = stage.description, !stageDesc.isEmpty {
+                                                    Text(stageDesc)
+                                                        .font(ClarityTokens.Typography.caption.font)
+                                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                                        .fixedSize(horizontal: false, vertical: true)
+                                                        .multilineTextAlignment(.leading)
+                                                }
+                                            }
                                             Spacer()
                                             if stage.isCurrent {
                                                 Text("Current")

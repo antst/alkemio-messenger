@@ -682,10 +682,16 @@ public struct SpaceDetailReaderView: View {
 public struct SpaceDiscussionDrawerView: View {
     @Bindable var store: MessengerStore
     let discussion: SpaceDiscussionContext
+    let wopiDocumentId: String?
 
-    public init(store: MessengerStore, discussion: SpaceDiscussionContext) {
+    public init(
+        store: MessengerStore,
+        discussion: SpaceDiscussionContext,
+        wopiDocumentId: String? = nil
+    ) {
         self.store = store
         self.discussion = discussion
+        self.wopiDocumentId = wopiDocumentId
     }
 
     public var body: some View {
@@ -704,7 +710,13 @@ public struct SpaceDiscussionDrawerView: View {
                     buttonSize: 26,
                     helpText: ClarityStrings.inspectorClose
                 ) {
-                    Task { await store.closeSpaceDiscussion() }
+                    Task {
+                        if let docId = wopiDocumentId {
+                            await store.closeWopiDiscussion(documentId: docId)
+                        } else {
+                            await store.closeSpaceDiscussion()
+                        }
+                    }
                 }
             }
             .padding(.horizontal, ClarityTokens.Space.s12)
@@ -794,8 +806,19 @@ public struct SpaceDiscussionDrawerView: View {
                     TextField(
                         "Write a comment…",
                         text: Binding(
-                            get: { store.spaceDiscussion?.draftText ?? "" },
-                            set: { store.spaceDiscussion?.draftText = $0 }
+                            get: {
+                                if let docId = wopiDocumentId {
+                                    return store.wopiDiscussionsByDocId[docId]?.draftText ?? ""
+                                }
+                                return store.spaceDiscussion?.draftText ?? ""
+                            },
+                            set: { newValue in
+                                if let docId = wopiDocumentId {
+                                    store.wopiDiscussionsByDocId[docId]?.draftText = newValue
+                                } else {
+                                    store.spaceDiscussion?.draftText = newValue
+                                }
+                            }
                         ),
                         axis: .vertical
                     )
@@ -803,11 +826,23 @@ public struct SpaceDiscussionDrawerView: View {
                     .font(ClarityTokens.Typography.secondary.font)
                     .lineLimit(1...4)
                     .onSubmit {
-                        Task { await store.sendSpaceDiscussionMessage() }
+                        Task {
+                            if let docId = wopiDocumentId {
+                                await store.sendWopiDiscussionMessage(documentId: docId)
+                            } else {
+                                await store.sendSpaceDiscussionMessage()
+                            }
+                        }
                     }
 
                     Button {
-                        Task { await store.sendSpaceDiscussionMessage() }
+                        Task {
+                            if let docId = wopiDocumentId {
+                                await store.sendWopiDiscussionMessage(documentId: docId)
+                            } else {
+                                await store.sendSpaceDiscussionMessage()
+                            }
+                        }
                     } label: {
                         ClarityIconView(.composerSend, size: 15, lineWidth: 1.75)
                             .foregroundStyle(ClarityTokens.Colors.accent)
@@ -815,7 +850,11 @@ public struct SpaceDiscussionDrawerView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(
-                        (store.spaceDiscussion?.draftText ?? "")
+                        (
+                            wopiDocumentId.flatMap { store.wopiDiscussionsByDocId[$0]?.draftText }
+                                ?? store.spaceDiscussion?.draftText
+                                ?? ""
+                        )
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                             .isEmpty
                     )

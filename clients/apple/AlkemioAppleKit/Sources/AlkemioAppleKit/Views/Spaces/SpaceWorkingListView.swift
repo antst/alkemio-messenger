@@ -162,19 +162,19 @@ public struct SpaceWorkingListView: View {
 
     private var scopeChipsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 ForEach(SpaceWorkingScope.allCases) { scope in
                     let isSelected = (store.activeSpaceScope == scope)
                     Button {
                         Task { await store.setSpaceScope(scope) }
                     } label: {
                         Text(scopeTitle(scope))
-                            .font(ClarityTokens.Typography.caption.font.weight(isSelected ? .semibold : .medium))
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                             .foregroundStyle(
                                 isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
                             )
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
                             .background(
                                 isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
                                 in: Capsule(style: .circular)
@@ -193,6 +193,7 @@ public struct SpaceWorkingListView: View {
             .padding(.horizontal, ClarityTokens.Space.s12)
             .padding(.vertical, 8)
         }
+        .clipped()
     }
 
     private var stagePickerBar: some View {

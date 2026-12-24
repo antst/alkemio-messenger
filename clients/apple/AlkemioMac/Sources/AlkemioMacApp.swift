@@ -289,7 +289,8 @@ struct AlkemioMacApp: App {
             if let documentId, !documentId.isEmpty {
                 WopiDocumentWindowView(
                     store: store,
-                    documentId: documentId
+                    documentId: documentId,
+                    onClose: { store.onCloseWopiWindow?(documentId) }
                 )
                 .frame(minWidth: 720, minHeight: 540)
                 .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))

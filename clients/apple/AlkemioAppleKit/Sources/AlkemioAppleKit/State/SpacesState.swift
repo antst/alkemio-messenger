@@ -208,32 +208,39 @@ public struct WopiOriginPolicy: Equatable, Sendable {
     }
 
     /// Computes how many seconds until we should proactively re-mint the WOPI session before
-    /// `expiresAtMs` (20-minute lead matching `client-web`), clamped to >= 60s so we never
-    /// spin in a tight refresh loop.
+    /// `expiresAtMs` (20-minute lead matching `client-web`). Returns `nil` when already within
+    /// the lead window (`remaining - leadSeconds <= 0`) so we never spin in a 60s reload loop.
     public static func refreshDelaySeconds(
         expiresAtMs: Int64,
         nowMs: Int64,
-        leadSeconds: Double = 1200,
-        minimumBackoffSeconds: Double = 60
+        leadSeconds: Double = 1200
     ) -> Double? {
         guard expiresAtMs > 0 else { return nil }
         let remainingSec = Double(expiresAtMs - nowMs) / 1000.0
         let target = remainingSec - leadSeconds
-        return max(minimumBackoffSeconds, target)
+        guard target > 0 else { return nil }
+        return target
     }
 }
 
 /// Space invitation gating & server-go membership verb resolution (`ACCEPT` / `REJECT`).
 public enum SpaceInvitationVerbs {
-    /// Returns `true` ONLY for actionable Space membership invitations (not applications or
-    /// platform invites).
+    /// Explicit `server-go` invitee notification kinds (excludes settled admin responses like
+    /// `space_admin_community_invitation_response` and `organization_admin_associate_invitation_response`).
+    public static let inviteeKinds: Set<String> = [
+        "invitation_received",
+        "vc_invited",
+        "organization_invited_to_space",
+    ]
+
+    /// Returns `true` ONLY for actionable Space membership invitations addressed to the invitee.
     public static func isSpaceInvitation(_ item: FfiAlkemioNotificationItem) -> Bool {
         guard let reqId = item.targetRequestId, !reqId.isEmpty else { return false }
-        let upper = "\(item.category) \(item.kind)".uppercased()
-        if upper.contains("APPL") || upper.contains("PLATFORM") {
+        let kind = item.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if kind.contains("welcome") || kind.contains("response") {
             return false
         }
-        return upper.contains("INVIT")
+        return inviteeKinds.contains(kind)
     }
 
     /// Resolves exact accept/reject event verbs from `requestAvailableEvents` when available,

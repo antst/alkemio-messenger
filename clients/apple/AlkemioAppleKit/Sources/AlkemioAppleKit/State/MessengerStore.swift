@@ -525,8 +525,10 @@ public final class MessengerStore {
     public var wopiRefreshWarningByDocId: [String: String] = [:]
     public var wopiWebUrlByDocId: [String: String] = [:]
     public var wopiLoadingDocIds: Set<String> = []
+    public var openWopiWindowIds: Set<String> = []
     public var wopiDiscussionVisibleByDocId: [String: Bool] = [:]
     public var wopiDiscussionMetaByDocId: [String: (roomId: String, title: String)] = [:]
+    public var wopiDiscussionsByDocId: [String: SpaceDiscussionContext] = [:]
     public var presentedIOSWopiDocId: String?
     @ObservationIgnored public var onOpenWopiWindow: ((String) -> Void)?
     @ObservationIgnored public var onCloseWopiWindow: ((String) -> Void)?
@@ -534,7 +536,11 @@ public final class MessengerStore {
     /// Ref-counted `RoomInterest` lease tracker (`WP-M7-1b`: zero leaked/duplicate leases).
     var roomInterestTracker = RoomInterestLeaseTracker()
     var spaceLoadEpoch: UInt64 = 0
+    var spacePostsEpoch: UInt64 = 0
     var spaceDiscussionEpoch: UInt64 = 0
+    var wopiDiscussionEpochsByDocId: [String: UInt64] = [:]
+    var wopiInstanceTokensByDocId: [String: UUID] = [:]
+    var wopiRefreshRetriesByDocId: [String: Int] = [:]
     @ObservationIgnored var wopiRefreshTasksByDocId: [String: Task<Void, Never>] = [:]
     public var alkemioNotificationsError: String?
     private var alkemioNotificationsRequestEpoch: UInt64 = 0
@@ -1593,7 +1599,7 @@ public final class MessengerStore {
         }
         openMemoSessions.removeAll()
         activeMobileDocumentId = nil
-        let openWopiIds = Array(wopiSessionsByDocId.keys)
+        let openWopiIds = Array(openWopiWindowIds.union(wopiSessionsByDocId.keys))
         for docId in openWopiIds {
             onCloseWopiWindow?(docId)
         }
@@ -8783,7 +8789,7 @@ public final class MessengerStore {
         }
         openMemoSessions.removeAll()
         activeMobileDocumentId = nil
-        let openWopiIds = Array(wopiSessionsByDocId.keys)
+        let openWopiIds = Array(openWopiWindowIds.union(wopiSessionsByDocId.keys))
         for docId in openWopiIds {
             onCloseWopiWindow?(docId)
         }

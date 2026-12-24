@@ -128,7 +128,9 @@ extension MessengerStore {
     /// on-demand `RoomInterest` leases and checking the one-time `Welcome` sheet state.
     public func selectSpaceLens(_ spaceId: String?, initialPostId: String? = nil) async {
         spaceLoadEpoch &+= 1
+        spacePostsEpoch &+= 1
         let myEpoch = spaceLoadEpoch
+        let myPostsEpoch = spacePostsEpoch
         let capturedSession = sessionEpoch
 
         // Release any active Space discussion / updates RoomInterest leases before switching lens.
@@ -142,14 +144,17 @@ extension MessengerStore {
         activeSpacePosts = []
         activeSpacePostsEndCursor = nil
         activeSpacePostsHasMore = false
+        isLoadingMoreSpacePosts = false
         activeSpaceMembers = []
         activeSpaceMembersEndCursor = nil
         activeSpaceMembersHasMore = false
+        isLoadingMoreSpaceMembers = false
         selectedSpacePostId = initialPostId
         reviewModePostId = nil
         reviewResponses = []
         reviewResponsesEndCursor = nil
         reviewResponsesHasMore = false
+        isLoadingMoreReviewResponses = false
         selectedReviewResponseId = nil
         showSpaceOutlineSheet = false
         showSpaceWelcomeSheet = false
@@ -190,7 +195,7 @@ extension MessengerStore {
             )
             let detail = try await detailTask
             let page = try await postsTask
-            guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
+            guard spaceLoadEpoch == myEpoch && spacePostsEpoch == myPostsEpoch && sessionEpoch == capturedSession else { return }
             activeSpaceDetail = detail
             activeSpacePosts = page.items
             activeSpacePostsEndCursor = page.endCursor
@@ -239,7 +244,15 @@ extension MessengerStore {
 
     public func setSpaceStage(_ stageId: String?) async {
         guard let spaceId = activeSpaceLensId else { return }
+        spacePostsEpoch &+= 1
+        let myPostsEpoch = spacePostsEpoch
+        let capturedSession = sessionEpoch
         activeSpaceStageId = stageId
+        activeSpacePostsEndCursor = nil
+        activeSpacePostsHasMore = false
+        isLoadingMoreSpacePosts = false
+        spacesError = nil
+
         if let client {
             let existing = try? client.getSpaceLensState(spaceUuid: spaceId)
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
@@ -254,24 +267,27 @@ extension MessengerStore {
                 )
             )
             isLoadingSpacePosts = true
-            let myEpoch = spaceLoadEpoch
-            let capturedSession = sessionEpoch
             defer {
-                if spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession {
+                if spacePostsEpoch == myPostsEpoch && sessionEpoch == capturedSession {
                     isLoadingSpacePosts = false
                 }
             }
-            if let page = try? await client.listSpacePosts(
-                spaceUuid: spaceId,
-                stageUuid: stageId,
-                kinds: nil,
-                order: .manual,
-                first: 50,
-                after: nil
-            ), spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession {
+            do {
+                let page = try await client.listSpacePosts(
+                    spaceUuid: spaceId,
+                    stageUuid: stageId,
+                    kinds: nil,
+                    order: .manual,
+                    first: 50,
+                    after: nil
+                )
+                guard spacePostsEpoch == myPostsEpoch && sessionEpoch == capturedSession else { return }
                 activeSpacePosts = page.items
                 activeSpacePostsEndCursor = page.endCursor
                 activeSpacePostsHasMore = page.hasNextPage
+            } catch {
+                guard spacePostsEpoch == myPostsEpoch && sessionEpoch == capturedSession else { return }
+                spacesError = UserFacingError.message(for: error)
             }
         }
     }
@@ -284,26 +300,31 @@ extension MessengerStore {
               !isLoadingMoreSpacePosts
         else { return }
         isLoadingMoreSpacePosts = true
-        let myEpoch = spaceLoadEpoch
+        let myPostsEpoch = spacePostsEpoch
         let capturedSession = sessionEpoch
         defer {
-            if spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession {
+            if spacePostsEpoch == myPostsEpoch && sessionEpoch == capturedSession {
                 isLoadingMoreSpacePosts = false
             }
         }
-        if let page = try? await client.listSpacePosts(
-            spaceUuid: spaceId,
-            stageUuid: activeSpaceStageId,
-            kinds: nil,
-            order: .manual,
-            first: 50,
-            after: cursor
-        ), spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession {
+        do {
+            let page = try await client.listSpacePosts(
+                spaceUuid: spaceId,
+                stageUuid: activeSpaceStageId,
+                kinds: nil,
+                order: .manual,
+                first: 50,
+                after: cursor
+            )
+            guard spacePostsEpoch == myPostsEpoch && sessionEpoch == capturedSession else { return }
             let existingIds = Set(activeSpacePosts.map(\.id))
             let newItems = page.items.filter { !existingIds.contains($0.id) }
             activeSpacePosts.append(contentsOf: newItems)
             activeSpacePostsEndCursor = page.endCursor
             activeSpacePostsHasMore = page.hasNextPage
+        } catch {
+            guard spacePostsEpoch == myPostsEpoch && sessionEpoch == capturedSession else { return }
+            errorBanner = UserFacingError.message(for: error)
         }
     }
 
@@ -535,11 +556,15 @@ extension MessengerStore {
     }
 
     public func refreshSpaceDiscussionTimeline(for roomId: String) {
-        guard spaceDiscussion?.roomId == roomId,
-              let client,
+        guard let client,
               let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100)
         else { return }
-        spaceDiscussion?.items = cached
+        if spaceDiscussion?.roomId == roomId {
+            spaceDiscussion?.items = cached
+        }
+        for (docId, ctx) in wopiDiscussionsByDocId where ctx.roomId == roomId {
+            wopiDiscussionsByDocId[docId]?.items = cached
+        }
     }
 
     public func quoteInSpaceDiscussion(_ excerpt: String, post: FfiPostItem? = nil) async {
@@ -638,12 +663,20 @@ extension MessengerStore {
 
     // MARK: - Collabora Office (`WOPI`) Isolated Document Sessions
 
+    public func registerWopiWindowInstance(documentId: String) -> UUID {
+        let token = UUID()
+        wopiInstanceTokensByDocId[documentId] = token
+        openWopiWindowIds.insert(documentId)
+        return token
+    }
+
     public func openWopiDocument(
         documentId: String,
         webUrl: String? = nil,
         discussionRoomId: String? = nil,
         discussionTitle: String? = nil,
-        isBackgroundRefresh: Bool = false
+        isBackgroundRefresh: Bool = false,
+        forceReload: Bool = false
     ) async {
         guard let client else { return }
         if let webUrl, !webUrl.isEmpty {
@@ -656,13 +689,18 @@ extension MessengerStore {
             )
         }
         if !isBackgroundRefresh {
-            wopiLoadingDocIds.insert(documentId)
-            wopiErrorByDocId[documentId] = nil
+            openWopiWindowIds.insert(documentId)
             #if os(macOS)
             onOpenWopiWindow?(documentId)
             #else
             presentedIOSWopiDocId = documentId
             #endif
+            // Clicking an already-open document brings the existing window forward without re-minting.
+            if !forceReload && wopiSessionsByDocId[documentId] != nil {
+                return
+            }
+            wopiLoadingDocIds.insert(documentId)
+            wopiErrorByDocId[documentId] = nil
         }
 
         let capturedSession = sessionEpoch
@@ -677,34 +715,158 @@ extension MessengerStore {
             wopiLoadingDocIds.remove(documentId)
             wopiErrorByDocId[documentId] = nil
             wopiRefreshWarningByDocId[documentId] = nil
+            wopiRefreshRetriesByDocId[documentId] = 0
             scheduleWopiSessionRefresh(for: documentId, expiresAtMs: session.expiresAtMs)
         } catch {
             guard sessionEpoch == capturedSession else { return }
             wopiLoadingDocIds.remove(documentId)
             if isBackgroundRefresh && wopiSessionsByDocId[documentId] != nil {
-                // Keep the live WebView open and show a calm inline warning + bounded retry.
+                // Keep the live WebView open and show a calm inline warning + bounded retry (max 3).
                 wopiRefreshWarningByDocId[documentId] = "Session refresh failed — click Reload if saving stops working."
-                scheduleWopiRetry(for: documentId, delaySeconds: 60)
+                let retries = (wopiRefreshRetriesByDocId[documentId] ?? 0) + 1
+                wopiRefreshRetriesByDocId[documentId] = retries
+                if retries <= 3 {
+                    scheduleWopiRetry(for: documentId, delaySeconds: 60)
+                }
             } else {
                 wopiErrorByDocId[documentId] = UserFacingError.message(for: error)
             }
         }
     }
 
-    public func closeWopiDocument(documentId: String) {
+    public func openWopiDiscussion(
+        documentId: String,
+        roomId: String,
+        title: String,
+        highlightMessageId: String? = nil,
+        canSend: Bool = true
+    ) async {
+        let nextEpoch = (wopiDiscussionEpochsByDocId[documentId] ?? 0) &+ 1
+        wopiDiscussionEpochsByDocId[documentId] = nextEpoch
+        let capturedSession = sessionEpoch
+        let leaseKey = "wopi:\(documentId):\(roomId)"
+
+        var initialItems: [FfiTimelineItem] = []
+        if let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) {
+            initialItems = cached
+        }
+        wopiDiscussionVisibleByDocId[documentId] = true
+        wopiDiscussionsByDocId[documentId] = SpaceDiscussionContext(
+            roomId: roomId,
+            roomKind: .comments,
+            title: title,
+            leaseId: roomInterestTracker.existingLease(for: leaseKey),
+            items: initialItems,
+            highlightedMessageId: highlightMessageId,
+            draftText: wopiDiscussionsByDocId[documentId]?.roomId == roomId
+                ? (wopiDiscussionsByDocId[documentId]?.draftText ?? "")
+                : "",
+            canSend: canSend,
+            isLoading: true
+        )
+
+        guard let client else {
+            wopiDiscussionsByDocId[documentId]?.isLoading = false
+            return
+        }
+
+        do {
+            let leaseId: UInt64
+            if let existing = roomInterestTracker.existingLease(for: leaseKey) {
+                leaseId = existing
+            } else {
+                let acquired = try await client.acquireRoomInterest(roomUuid: roomId, kind: .comments)
+                guard wopiDiscussionEpochsByDocId[documentId] == nextEpoch && sessionEpoch == capturedSession else {
+                    try? await client.releaseRoomInterest(leaseId: acquired)
+                    return
+                }
+                if let replaced = roomInterestTracker.recordAcquire(roomId: leaseKey, leaseId: acquired) {
+                    try? await client.releaseRoomInterest(leaseId: replaced)
+                }
+                leaseId = acquired
+            }
+            if let highlightMessageId, !highlightMessageId.isEmpty {
+                let page = try await client.fetchRoomMessageContext(
+                    roomUuid: roomId,
+                    eventUuid: highlightMessageId,
+                    limit: 20
+                )
+                guard wopiDiscussionEpochsByDocId[documentId] == nextEpoch && sessionEpoch == capturedSession else { return }
+                wopiDiscussionsByDocId[documentId]?.leaseId = leaseId
+                wopiDiscussionsByDocId[documentId]?.items = page.items
+                wopiDiscussionsByDocId[documentId]?.highlightedMessageId = page.targetEventFound ? highlightMessageId : nil
+                wopiDiscussionsByDocId[documentId]?.isLoading = false
+            } else {
+                _ = try? await client.fetchRoomHistory(roomUuid: roomId, fromToken: nil, limit: 50)
+                guard wopiDiscussionEpochsByDocId[documentId] == nextEpoch && sessionEpoch == capturedSession else { return }
+                wopiDiscussionsByDocId[documentId]?.leaseId = leaseId
+                refreshSpaceDiscussionTimeline(for: roomId)
+                wopiDiscussionsByDocId[documentId]?.isLoading = false
+            }
+        } catch {
+            guard wopiDiscussionEpochsByDocId[documentId] == nextEpoch && sessionEpoch == capturedSession else { return }
+            wopiDiscussionsByDocId[documentId]?.isLoading = false
+            wopiDiscussionsByDocId[documentId]?.errorMessage = UserFacingError.message(for: error)
+        }
+    }
+
+    public func closeWopiDiscussion(documentId: String) async {
+        wopiDiscussionEpochsByDocId[documentId] = (wopiDiscussionEpochsByDocId[documentId] ?? 0) &+ 1
+        wopiDiscussionVisibleByDocId[documentId] = false
+        guard let current = wopiDiscussionsByDocId.removeValue(forKey: documentId) else { return }
+        let leaseKey = "wopi:\(documentId):\(current.roomId)"
+        await releaseRoomInterestIfHeld(for: leaseKey)
+    }
+
+    public func sendWopiDiscussionMessage(documentId: String) async {
+        guard let client, let discussion = wopiDiscussionsByDocId[documentId] else { return }
+        let raw = discussion.draftText
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        wopiDiscussionsByDocId[documentId]?.draftText = ""
+        do {
+            _ = try await client.sendTextMessage(
+                roomUuid: discussion.roomId,
+                plain: trimmed,
+                html: nil,
+                replyToUuid: nil,
+                threadRootUuid: nil,
+                mentionUserIds: [],
+                mentionSpans: [],
+                mentionRoom: false
+            )
+            refreshSpaceDiscussionTimeline(for: discussion.roomId)
+        } catch {
+            if wopiDiscussionsByDocId[documentId]?.draftText.isEmpty == true {
+                wopiDiscussionsByDocId[documentId]?.draftText = raw
+            }
+            errorBanner = "Couldn't send comment: \(UserFacingError.message(for: error))"
+        }
+    }
+
+    public func closeWopiDocument(documentId: String, instanceToken: UUID? = nil) {
+        if let instanceToken,
+           let currentToken = wopiInstanceTokensByDocId[documentId],
+           currentToken != instanceToken
+        {
+            // Stale `.onDisappear` from an older window instance — never wipe a newly reopened window!
+            return
+        }
+        wopiInstanceTokensByDocId.removeValue(forKey: documentId)
+        openWopiWindowIds.remove(documentId)
         wopiRefreshTasksByDocId[documentId]?.cancel()
         wopiRefreshTasksByDocId.removeValue(forKey: documentId)
+        wopiRefreshRetriesByDocId.removeValue(forKey: documentId)
         wopiSessionsByDocId.removeValue(forKey: documentId)
         wopiErrorByDocId.removeValue(forKey: documentId)
         wopiRefreshWarningByDocId.removeValue(forKey: documentId)
         wopiWebUrlByDocId.removeValue(forKey: documentId)
         wopiLoadingDocIds.remove(documentId)
         wopiDiscussionVisibleByDocId.removeValue(forKey: documentId)
-        if let meta = wopiDiscussionMetaByDocId.removeValue(forKey: documentId),
-           spaceDiscussion?.roomId == meta.roomId
-        {
+        wopiDiscussionMetaByDocId.removeValue(forKey: documentId)
+        if wopiDiscussionsByDocId[documentId] != nil {
             Task { @MainActor [weak self] in
-                await self?.closeSpaceDiscussion()
+                await self?.closeWopiDiscussion(documentId: documentId)
             }
         }
         if presentedIOSWopiDocId == documentId {
@@ -718,8 +880,7 @@ extension MessengerStore {
         guard let delaySec = WopiOriginPolicy.refreshDelaySeconds(
             expiresAtMs: expiresAtMs,
             nowMs: nowMs,
-            leadSeconds: 1200,
-            minimumBackoffSeconds: 60
+            leadSeconds: 1200
         ) else {
             return
         }
@@ -743,6 +904,7 @@ extension MessengerStore {
 
     public func resetSpacesAndWopiState() {
         spaceLoadEpoch &+= 1
+        spacePostsEpoch &+= 1
         spaceDiscussionEpoch &+= 1
         spaces = []
         continueWorkingItems = []
@@ -778,11 +940,14 @@ extension MessengerStore {
         for task in wopiRefreshTasksByDocId.values {
             task.cancel()
         }
-        let openWopiIds = Array(wopiSessionsByDocId.keys)
-        for docId in openWopiIds {
+        let allOpenWopiIds = Array(openWopiWindowIds.union(wopiSessionsByDocId.keys))
+        for docId in allOpenWopiIds {
             onCloseWopiWindow?(docId)
         }
+        openWopiWindowIds.removeAll()
+        wopiInstanceTokensByDocId.removeAll()
         wopiRefreshTasksByDocId.removeAll()
+        wopiRefreshRetriesByDocId.removeAll()
         wopiSessionsByDocId.removeAll()
         wopiErrorByDocId.removeAll()
         wopiRefreshWarningByDocId.removeAll()
@@ -790,6 +955,8 @@ extension MessengerStore {
         wopiLoadingDocIds.removeAll()
         wopiDiscussionVisibleByDocId.removeAll()
         wopiDiscussionMetaByDocId.removeAll()
+        wopiDiscussionsByDocId.removeAll()
+        wopiDiscussionEpochsByDocId.removeAll()
         presentedIOSWopiDocId = nil
     }
 }

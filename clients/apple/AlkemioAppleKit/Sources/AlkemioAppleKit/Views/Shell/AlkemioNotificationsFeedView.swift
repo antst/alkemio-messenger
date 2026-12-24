@@ -426,7 +426,8 @@ public struct AlkemioNotificationsFeedView: View {
                 .foregroundStyle(ClarityTokens.Colors.accent)
                 .padding(.top, 2)
 
-                if SpaceInvitationVerbs.isSpaceInvitation(item),
+                if !item.isRead,
+                   SpaceInvitationVerbs.isSpaceInvitation(item),
                    let requestId = item.targetRequestId,
                    !store.respondedRequestIds.contains(requestId)
                 {
