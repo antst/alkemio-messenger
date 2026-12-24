@@ -1422,6 +1422,7 @@ object DemoFixtureFactory {
         scene: String? = null,
         appearanceOverride: FfiAppearancePreference? = null,
         demoImagePath: String? = null,
+        demoPdfPath: String? = null,
     ): AlkemioUiState {
         val prefs = defaultPreferences().let {
             if (appearanceOverride != null) it.copy(appearance = appearanceOverride) else it
@@ -1455,6 +1456,7 @@ object DemoFixtureFactory {
             -> MobileRootTab.Spaces
             "phone-activity",
             "phone-activity-detail-space",
+            "phone-activity-detail-office",
             "phone-activity-briefing",
             "phone-activity-docs",
             -> MobileRootTab.Activity
@@ -1464,7 +1466,8 @@ object DemoFixtureFactory {
         val showTabletActivity = scene == "tablet-activity-empty" ||
             scene == "tablet-activity-detail-memo" ||
             scene == "tablet-activity-briefing" ||
-            scene == "tablet-activity-docs"
+            scene == "tablet-activity-docs" ||
+            scene == "tablet-activity-docs-office"
         val showTabletSpaces = scene == "tablet-spaces-switcher" ||
             scene == "tablet-space-lens" ||
             scene == "tablet-space-poll-selected" ||
@@ -1474,6 +1477,9 @@ object DemoFixtureFactory {
             "tablet-activity-detail-memo" -> "notif-1"
             "tablet-activity-briefing" -> "notif-poll-1"
             "tablet-activity-docs" -> "notif-doc-pdf-1"
+            "tablet-activity-docs-office",
+            "phone-activity-detail-office",
+            -> "notif-doc-office-1"
             "phone-activity-detail-space" -> "notif-3"
             else -> null
         }
@@ -1619,6 +1625,7 @@ object DemoFixtureFactory {
                 cached = cachedPdfDocument(
                     documentId = "doc-pdf-charter",
                     title = "Climate Lab Charter 2026.pdf",
+                    localPath = demoPdfPath ?: "/tmp/demo-charter-2026.pdf",
                 ),
                 isLoading = false,
                 discussionRoomId = "room-doc-discussion",
@@ -1716,7 +1723,9 @@ object DemoFixtureFactory {
             "tablet-activity-briefing",
             -> briefingNotifications()
             "phone-activity-docs",
+            "phone-activity-detail-office",
             "tablet-activity-docs",
+            "tablet-activity-docs-office",
             -> activityDocsNotifications()
             else -> notifications()
         }
@@ -2440,10 +2449,11 @@ object DemoFixtureFactory {
     fun cachedPdfDocument(
         documentId: String = "doc-pdf-charter",
         title: String = "Climate Lab Charter 2026.pdf",
+        localPath: String = "/tmp/demo-charter-2026.pdf",
     ): FfiCachedPdfDocument = FfiCachedPdfDocument(
         documentId = documentId,
         title = title,
-        localPath = "/tmp/demo-charter-2026.pdf",
+        localPath = localPath,
         filename = title,
         sizeBytes = 428_512uL,
         url = "https://example.org/spaces/climate-lab/posts/charter-pdf",

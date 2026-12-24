@@ -4911,7 +4911,8 @@ class AlkemioStoreTest {
     @Test
     fun wopiSessionRefreshesBeforeExpiryAndDiscussionClearsNamedSlotOnClose() = runTest(testDispatcher) {
         val gateway = FakeGateway(restoreResult = true).apply {
-            wopiExpiresOffsetMs = 90_000L
+            // 4 minutes remaining -> Rust computeWopiRefreshDelayMs schedules at remaining / 2 (120s)
+            wopiExpiresOffsetMs = 240_000L
         }
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
@@ -4937,8 +4938,8 @@ class AlkemioStoreTest {
         assertEquals(1, gateway.wopiOpenCalls.size)
         assertEquals("tok-1", store.uiState.value.activeWopiDocument?.session?.token)
 
-        // Advance virtual time past Rust's computeWopiRefreshDelayMs (60s min) -> automatic refresh fires once
-        advanceTimeBy(61_000L)
+        // Advance virtual time past Rust's computeWopiRefreshDelayMs (remaining / 2 = 120s) -> refresh fires once
+        advanceTimeBy(121_000L)
         runCurrent()
         assertEquals(2, gateway.wopiOpenCalls.size)
         assertEquals("tok-2", store.uiState.value.activeWopiDocument?.session?.token)
@@ -5167,16 +5168,210 @@ class AlkemioStoreTest {
     }
 
     @Test
-    fun autolinkExtractorDetectsClickableUrlsInsideCommentsAndStripsTrailingPunctuation() {
-        val comment = "Please review https://example.org/spaces/climate-lab/pdf/charter.pdf, and also (https://alkem.io/posts/123)!"
+    fun autolinkExtractorDetectsClickableUrlsWithBalancedParensAndStripsTrailingPunctuation() {
+        val comment = "Please review https://example.org/spaces/climate-lab/pdf/charter.pdf, " +
+            "https://alkem.io/docs_(v2) and (https://alkem.io/posts/123_(draft))!"
         val urls = extractAutolinkUrls(comment)
         assertEquals(
             listOf(
                 "https://example.org/spaces/climate-lab/pdf/charter.pdf",
-                "https://alkem.io/posts/123",
+                "https://alkem.io/docs_(v2)",
+                "https://alkem.io/posts/123_(draft)",
             ),
             urls,
         )
         assertTrue(extractAutolinkUrls("Plain comment without links.").isEmpty())
+    }
+
+    @Test
+    fun concurrentSameSlotRoomInterestOpenSerializesWithoutStaleClear() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        val firstGate = CompletableDeferred<Unit>()
+        gateway.acquireRoomInterestGate = firstGate
+        store.openDiscussionRoom(
+            roomId = "room-first",
+            kind = FfiRoomKind.COMMENTS,
+            title = "First",
+            ownerTag = "post",
+            slot = ROOM_INTEREST_SLOT_MAIN,
+        )
+        runCurrent()
+
+        // While first open is suspended inside setRoomInterestSlot, replace the same slot with room-second
+        store.openDiscussionRoom(
+            roomId = "room-second",
+            kind = FfiRoomKind.COMMENTS,
+            title = "Second",
+            ownerTag = "post",
+            slot = ROOM_INTEREST_SLOT_MAIN,
+        )
+        runCurrent()
+        firstGate.complete(Unit)
+        advanceUntilIdle()
+
+        // Must NEVER emit a null clear on "main" while room-second owns it, and final owner must be room-second!
+        val mainCalls = gateway.roomInterestSlotCalls.filter { it.first == ROOM_INTEREST_SLOT_MAIN }
+        assertFalse(
+            "Same-slot replacement must not emit stale null clear: $mainCalls",
+            mainCalls.any { it.second == null },
+        )
+        assertEquals(
+            "room-second" to FfiRoomKind.COMMENTS,
+            gateway.activeRoomInterestSlots[ROOM_INTEREST_SLOT_MAIN],
+        )
+        assertEquals("room-second", store.uiState.value.activeDiscussion?.roomId)
+    }
+
+    @Test
+    fun switchingFromWopiToPdfTearsDownWopiRefreshAndClearsWopiSlot() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true).apply {
+            wopiExpiresOffsetMs = 240_000L
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.openWopiDocument(
+            documentId = "doc-office-budget",
+            title = "Budget.xlsx",
+            docType = DocumentKind.OFFICE_SHEET,
+            discussionRoomId = "room-doc-discussion",
+        )
+        runCurrent()
+        store.toggleWopiDiscussion(isCompact = false)
+        runCurrent()
+        assertEquals(1, gateway.wopiOpenCalls.size)
+        assertNotNull(gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")])
+
+        // Switch directly from WOPI to Native PDF
+        store.openPdfDocument(
+            documentId = "doc-pdf-charter",
+            title = "Charter.pdf",
+            discussionRoomId = "room-doc-discussion",
+        )
+        runCurrent()
+
+        assertNull(store.uiState.value.activeWopiDocument)
+        assertEquals("doc-pdf-charter", store.uiState.value.activePdfDocument?.documentId)
+        assertNull(gateway.activeRoomInterestSlots[wopiRoomInterestSlot("doc-office-budget")])
+
+        // Advance past the old WOPI refresh deadline -> cancelled WOPI refresh must NOT fire!
+        advanceTimeBy(300_000L)
+        runCurrent()
+        assertEquals("Cancelled WOPI refresh must not fire after switch to PDF", 1, gateway.wopiOpenCalls.size)
+    }
+
+    @Test
+    fun openLinkInsidePdfOrWopiDiscussionDismissesFullScreenViewerBeforeNavigating() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Open PDF + Discussion, then tap a Chat link -> closes PDF viewer & clears slot before opening Chat
+        store.openPdfDocument(
+            documentId = "doc-pdf-charter",
+            title = "Charter.pdf",
+            discussionRoomId = "room-doc-discussion",
+        )
+        advanceUntilIdle()
+        store.togglePdfDiscussion(isCompact = false)
+        advanceUntilIdle()
+        assertNotNull(store.uiState.value.activePdfDocument)
+
+        gateway.resolveAlkemioLinkOverride = { FfiAlkemioLinkTarget.Chat(roomId = "room-design") }
+        store.openLink("https://example.org/chat/room-design", isTablet = true)
+        advanceUntilIdle()
+        assertNull("PDF overlay must close when navigating to Chat", store.uiState.value.activePdfDocument)
+        assertNull(gateway.activeRoomInterestSlots[pdfRoomInterestSlot("doc-pdf-charter")])
+        assertEquals("room-design", store.uiState.value.selectedRoomId)
+
+        // 2. Open WOPI viewer, then tap a Space link -> closes WOPI viewer before navigating to Space
+        store.openWopiDocument(
+            documentId = "doc-office-budget",
+            title = "Budget.xlsx",
+            docType = DocumentKind.OFFICE_SHEET,
+        )
+        runCurrent()
+        assertNotNull(store.uiState.value.activeWopiDocument)
+
+        gateway.resolveAlkemioLinkOverride = {
+            FfiAlkemioLinkTarget.Space(
+                spaceId = "space-open-energy",
+                title = "Open Energy Transition",
+                url = "https://example.org/spaces/open-energy",
+            )
+        }
+        store.openLink("https://example.org/spaces/open-energy", isTablet = true)
+        advanceUntilIdle()
+        assertNull("WOPI overlay must close when navigating to Space", store.uiState.value.activeWopiDocument)
+        assertEquals("space-open-energy", store.uiState.value.activeSpaceLensId)
+    }
+
+    @Test
+    fun rustFallbackContractHelpersMatchRustRulesExactly() {
+        val now = 1_000_000L
+        // computeWopiRefreshDelayMs parity
+        assertNull(RustSpacesContractHelpers.computeWopiRefreshDelayMs(now + 120_000L, now))
+        assertEquals(300_000uL, RustSpacesContractHelpers.computeWopiRefreshDelayMs(now + 600_000L, now))
+        assertEquals(2_400_000uL, RustSpacesContractHelpers.computeWopiRefreshDelayMs(now + 3_600_000L, now))
+
+        // safeWopiBrowserUrl & PDF safeOpenInBrowserUrl parity
+        assertNull(RustSpacesContractHelpers.safeWopiBrowserUrl("https://user:pass@example.org/doc", ""))
+        assertNull(RustSpacesContractHelpers.safeWopiBrowserUrl("http://example.org/doc", ""))
+        assertEquals(
+            "http://127.0.0.1:8080/doc",
+            RustSpacesContractHelpers.safeWopiBrowserUrl("http://127.0.0.1:8080/doc", ""),
+        )
+        assertNull(RustSpacesContractHelpers.safeWopiBrowserUrl("https://example.org/doc?access_token=abc", ""))
+        assertEquals(
+            "https://example.org/doc?custom_access_token=ok",
+            RustSpacesContractHelpers.safeWopiBrowserUrl("https://example.org/doc?custom_access_token=ok", ""),
+        )
+        val unsafePdf = ActivePdfDocumentState(
+            documentId = "doc-1",
+            title = "Bad.pdf",
+            browserUrl = "http://example.org/plain.pdf",
+        )
+        assertNull("PDF Open in browser must reject non-loopback HTTP via Rust policy", unsafePdf.safeOpenInBrowserUrl)
+
+        // evaluatePollSelection single-choice clamp parity
+        val singleClamped = RustSpacesContractHelpers.evaluatePollSelection(
+            minChoices = 3u,
+            maxChoices = 5u,
+            allowsMultiple = false,
+            selectedCount = 1u,
+        )
+        assertEquals(1u, singleClamped.effectiveMin)
+        assertEquals(1u, singleClamped.effectiveMax)
+        assertTrue(singleClamped.canSubmit)
     }
 }

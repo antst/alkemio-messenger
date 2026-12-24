@@ -12,6 +12,7 @@ import io.alkem.messenger.core.InMemoryLocalPreferencesStore
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthCallbackPayload
 import io.alkem.messenger.platform.OAuthError
+import io.alkem.messenger.ui.collab.PdfRenderPolicy
 import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
 import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
 import org.junit.After
@@ -49,11 +50,15 @@ class VisualQaScreenshotTest {
     @Before
     fun enableSynchronousDecodeForScreenshots() {
         LocalImageDecodePolicy.allowSynchronousDecodeForTests = true
+        PdfRenderPolicy.testFallbackRenderer = { path, pageIndex ->
+            renderA4PdfPageBitmapForHostJvm(path, pageIndex)
+        }
     }
 
     @After
     fun restoreProductionAsyncDecodePolicy() {
         LocalImageDecodePolicy.allowSynchronousDecodeForTests = false
+        PdfRenderPolicy.testFallbackRenderer = null
     }
 
     private fun outDir(): File {
@@ -101,6 +106,116 @@ class VisualQaScreenshotTest {
         return file.absolutePath
     }
 
+    /**
+     * Writes a genuine valid 2-page A4 PDF 1.4 file (595×842 pt) to [tempFolder] without
+     * relying on Robolectric's unimplemented `PdfDocument` shadow.
+     */
+    private fun createSampleTwoPagePdf(): String {
+        val file = File(tempFolder.root, "climate-lab-charter-2026.pdf")
+        val objects = listOf(
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+            "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+            "5 0 obj\n<< /Length 74 >>\nstream\nBT /F1 18 Tf 50 760 Td (Climate Lab Charter 2026 - Page 1 of 2) Tj ET\nendstream\nendobj\n",
+            "6 0 obj\n<< /Length 74 >>\nstream\nBT /F1 18 Tf 50 760 Td (Climate Lab Charter 2026 - Page 2 of 2) Tj ET\nendstream\nendobj\n",
+            "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        )
+        val sb = StringBuilder("%PDF-1.4\n")
+        val offsets = mutableListOf(0)
+        for (obj in objects) {
+            offsets.add(sb.length)
+            sb.append(obj)
+        }
+        val xrefPos = sb.length
+        sb.append("xref\n0 ${objects.size + 1}\n")
+        sb.append("0000000000 65535 f \n")
+        for (i in 1 until offsets.size) {
+            sb.append(String.format("%010d 00000 n \n", offsets[i]))
+        }
+        sb.append("trailer\n<< /Size ${objects.size + 1} /Root 1 0 R >>\nstartxref\n$xrefPos\n%%EOF\n")
+        file.writeText(sb.toString(), Charsets.US_ASCII)
+        return file.absolutePath
+    }
+
+    /**
+     * Renders a crisp white-paper A4 page [Bitmap] for headless Robolectric tests when host
+     * JVM lacks Android's native `libpdfium.so`, reading the real page count from the PDF file.
+     */
+    private fun renderA4PdfPageBitmapForHostJvm(path: String, pageIndex: Int): Pair<Int, Bitmap>? {
+        val file = File(path)
+        if (!file.isFile) return null
+        val raw = runCatching { file.readText(Charsets.US_ASCII) }.getOrNull() ?: return null
+        val countMatch = Regex("""/Count\s+(\d+)""").find(raw)
+        val totalPages = countMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(1) ?: 2
+        val pageNum = (pageIndex + 1).coerceIn(1, totalPages)
+
+        val w = 1190
+        val h = 1684
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawColor(0xFFFFFFFF.toInt())
+
+        val headerBg = Paint().apply { color = 0xFF0B7285.toInt() }
+        c.drawRect(0f, 0f, w.toFloat(), 184f, headerBg)
+
+        val headerTitle = Paint().apply {
+            color = 0xFFFFFFFF.toInt()
+            textSize = 46f
+            isAntiAlias = true
+            isFakeBoldText = true
+        }
+        c.drawText("Climate Lab Charter 2026", 88f, 102f, headerTitle)
+        val headerSub = Paint().apply {
+            color = 0xFFD9F2F7.toInt()
+            textSize = 24f
+            isAntiAlias = true
+        }
+        c.drawText("European Cities Hub  ·  Official PDF  ·  Page $pageNum of $totalPages", 88f, 146f, headerSub)
+
+        val h2 = Paint().apply {
+            color = 0xFF1A1D21.toInt()
+            textSize = 36f
+            isAntiAlias = true
+            isFakeBoldText = true
+        }
+        val body = Paint().apply {
+            color = 0xFF3A434D.toInt()
+            textSize = 27f
+            isAntiAlias = true
+        }
+        val rule = Paint().apply {
+            color = 0xFFDDE3E9.toInt()
+            strokeWidth = 3f
+        }
+
+        c.drawText("1. Municipal Decarbonisation Milestones", 88f, 292f, h2)
+        c.drawLine(88f, 320f, 1102f, 320f, rule)
+        c.drawText("Partner cities commit to transparent quarterly open energy telemetry,", 88f, 386f, body)
+        c.drawText("shared electric bus depot procurement standards, and open community", 88f, 430f, body)
+        c.drawText("impact reporting across all participating municipal transit corridors.", 88f, 474f, body)
+
+        val boxPaint = Paint().apply { color = 0xFFF3F7F9.toInt() }
+        c.drawRoundRect(88f, 540f, 1102f, 824f, 18f, 18f, boxPaint)
+        val accentBar = Paint().apply { color = 0xFF0B7285.toInt() }
+        c.drawRect(88f, 540f, 100f, 824f, accentBar)
+        c.drawText("Key Q2 Deliverables", 132f, 608f, h2)
+        c.drawText("• 34% peak-load reduction across 18 articulated transit routes", 132f, 668f, body)
+        c.drawText("• Open telemetry data schema published under EUPL-1.2", 132f, 720f, body)
+        c.drawText("• Joint municipal co-financing review completed in Stage 2", 132f, 772f, body)
+
+        val footer = Paint().apply {
+            color = 0xFF5C6670.toInt()
+            textSize = 22f
+            isAntiAlias = true
+        }
+        c.drawLine(88f, 1560f, 1102f, 1560f, rule)
+        c.drawText("Alkemio · Climate Lab", 88f, 1612f, footer)
+        c.drawText("Page $pageNum of $totalPages", 960f, 1612f, footer)
+
+        return totalPages to bmp
+    }
+
     private fun captureScene(
         scene: String,
         appearance: FfiAppearancePreference,
@@ -108,6 +223,7 @@ class VisualQaScreenshotTest {
         filename: String,
     ) {
         val sampleImg = createSamplePreviewPng()
+        val samplePdf = if (scene.contains("pdf-viewer")) createSampleTwoPagePdf() else null
         val store = AlkemioStore(
             dataDir = tempFolder.root.absolutePath,
             secureStore = object : FfiSecureStore {
@@ -129,12 +245,22 @@ class VisualQaScreenshotTest {
             demoScene = scene,
             demoAppearance = appearance,
             demoImagePath = sampleImg,
+            demoPdfPath = samplePdf,
         )
 
         composeRule.setContent {
             AdaptiveMessengerShell(store = store, overrideWidthDp = widthDp)
         }
         composeRule.waitForIdle()
+        if (samplePdf != null) {
+            // Allow IO PdfRenderer open + page render coroutines to post bitmap back to main thread
+            val deadline = System.currentTimeMillis() + 400L
+            while (System.currentTimeMillis() < deadline) {
+                composeRule.waitForIdle()
+                Thread.sleep(20L)
+            }
+            composeRule.waitForIdle()
+        }
 
         var rendered: Bitmap? = null
         composeRule.runOnUiThread {
@@ -459,4 +585,12 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletActivityDocsDark() = captureScene("tablet-activity-docs", FfiAppearancePreference.DARK, 1280, "tablet-activity-docs-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityDetailOfficeLight() = captureScene("phone-activity-detail-office", FfiAppearancePreference.LIGHT, 393, "phone-activity-detail-office-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityDocsOfficeDark() = captureScene("tablet-activity-docs-office", FfiAppearancePreference.DARK, 1280, "tablet-activity-docs-office-dark.png")
 }

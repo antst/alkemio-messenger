@@ -71,8 +71,6 @@ data class ActiveDiscussionState(
 const val ROOM_INTEREST_SLOT_MAIN: String = "main"
 fun wopiRoomInterestSlot(docId: String): String = "wopi:$docId"
 fun pdfRoomInterestSlot(docId: String): String = "pdf:$docId"
-fun memoRoomInterestSlot(docId: String): String = "memo:$docId"
-fun boardRoomInterestSlot(docId: String): String = "board:$docId"
 
 /**
  * Thin Kotlin bridge delegating shared business logic to Rust `alkemio-ffi` on device,
@@ -135,7 +133,7 @@ object RustSpacesContractHelpers {
                 nativeUnavailable = true
             }
         }
-        val effectiveMin = minChoices.coerceAtLeast(1u)
+        val effectiveMin = if (!allowsMultiple) 1u else minChoices.coerceAtLeast(1u)
         val effectiveMax = when {
             !allowsMultiple -> 1u
             maxChoices == 0u -> 0u // 0 == unlimited in Rust contract
@@ -143,7 +141,7 @@ object RustSpacesContractHelpers {
         }
         val canSubmit = selectedCount >= effectiveMin && (effectiveMax == 0u || selectedCount <= effectiveMax)
         val hintKind = when {
-            !allowsMultiple || (effectiveMin == 1u && effectiveMax == 1u) -> FfiPollChoiceHintKind.EXACT_ONE
+            effectiveMax == 1u && effectiveMin == 1u -> FfiPollChoiceHintKind.EXACT_ONE
             effectiveMax == 0u -> FfiPollChoiceHintKind.AT_LEAST
             effectiveMin == effectiveMax -> FfiPollChoiceHintKind.EXACT_COUNT
             else -> FfiPollChoiceHintKind.RANGE
@@ -174,15 +172,35 @@ object RustSpacesContractHelpers {
                 nativeUnavailable = true
             }
         }
-        val raw = targetUrl.trim()
-        if (raw.isEmpty()) return FfiWopiNavigationDecision.BLOCK
+        val editorUri = runCatching { URI(editorUrl.trim()) }.getOrNull() ?: return FfiWopiNavigationDecision.BLOCK
+        if (editorUri.userInfo != null) return FfiWopiNavigationDecision.BLOCK
         val editorOrigin = parseOrigin(editorUrl) ?: return FfiWopiNavigationDecision.BLOCK
-        val targetUri = runCatching { URI(raw) }.getOrNull() ?: return FfiWopiNavigationDecision.BLOCK
-        val scheme = targetUri.scheme?.lowercase() ?: return FfiWopiNavigationDecision.BLOCK
-        if (scheme != "https" && scheme != "http") return FfiWopiNavigationDecision.BLOCK
-        val targetOrigin = parseOrigin(raw) ?: return FfiWopiNavigationDecision.BLOCK
+        val editorIsLoopbackHttp = editorOrigin.scheme == "http" && isLoopbackHost(editorOrigin.host)
+        if (editorOrigin.scheme != "https" && !editorIsLoopbackHttp) return FfiWopiNavigationDecision.BLOCK
+
+        val trimmedTarget = targetUrl.trim()
+        if (trimmedTarget.isEmpty()) return FfiWopiNavigationDecision.BLOCK
+        if (trimmedTarget.equals("about:blank", ignoreCase = true)) {
+            return FfiWopiNavigationDecision.ALLOW_IN_FRAME
+        }
+        val targetUri = runCatching { URI(trimmedTarget) }.getOrNull() ?: return FfiWopiNavigationDecision.BLOCK
+        if (targetUri.userInfo != null) return FfiWopiNavigationDecision.BLOCK
+        val targetScheme = targetUri.scheme?.lowercase() ?: return FfiWopiNavigationDecision.BLOCK
+        if (targetScheme == "blob") {
+            val innerRaw = trimmedTarget.substring(5)
+            val innerOrigin = parseOrigin(innerRaw) ?: return FfiWopiNavigationDecision.BLOCK
+            return if (innerOrigin == editorOrigin) {
+                FfiWopiNavigationDecision.ALLOW_IN_FRAME
+            } else {
+                FfiWopiNavigationDecision.BLOCK
+            }
+        }
+        if (targetScheme != "https" && targetScheme != "http") return FfiWopiNavigationDecision.BLOCK
+        val targetOrigin = parseOrigin(trimmedTarget) ?: return FfiWopiNavigationDecision.BLOCK
         if (targetOrigin == editorOrigin) return FfiWopiNavigationDecision.ALLOW_IN_FRAME
-        if (scheme == "https" && isMainFrame && isUserInitiated) {
+        if (!isMainFrame || !isUserInitiated) return FfiWopiNavigationDecision.BLOCK
+        if (targetScheme == "https") return FfiWopiNavigationDecision.OPEN_EXTERNAL_BROWSER
+        if (editorIsLoopbackHttp && isLoopbackHost(targetOrigin.host)) {
             return FfiWopiNavigationDecision.OPEN_EXTERNAL_BROWSER
         }
         return FfiWopiNavigationDecision.BLOCK
@@ -196,10 +214,13 @@ object RustSpacesContractHelpers {
                 nativeUnavailable = true
             }
         }
+        val leadMs = 20L * 60_000L
+        val minSafeRemainingMs = 2L * 60_000L
         if (expiresAtMs <= nowMs) return null
         val remaining = expiresAtMs - nowMs
-        val lead = 20L * 60_000L
-        return (remaining - lead).coerceAtLeast(60_000L).toULong()
+        if (remaining <= minSafeRemainingMs) return null
+        if (remaining <= leadMs) return (remaining / 2L).toULong()
+        return (remaining - leadMs).toULong()
     }
 
     fun computeWopiRetryDelayMs(expiresAtMs: Long, nowMs: Long): ULong? {
@@ -210,8 +231,7 @@ object RustSpacesContractHelpers {
                 nativeUnavailable = true
             }
         }
-        if (expiresAtMs <= nowMs) return null
-        return 60_000uL
+        return if (expiresAtMs > nowMs) 60_000uL else null
     }
 
     fun safeWopiBrowserUrl(canonicalWebUrl: String?, editorUrl: String): String? {
@@ -222,12 +242,28 @@ object RustSpacesContractHelpers {
                 nativeUnavailable = true
             }
         }
-        val candidate = canonicalWebUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val lower = candidate.lowercase()
-        if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
-        if (editorUrl.isNotBlank() && candidate.equals(editorUrl.trim(), ignoreCase = true)) return null
-        if (lower.contains("access_token=") || lower.contains("wopisrc=")) return null
-        return candidate
+        val raw = canonicalWebUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (editorUrl.isNotBlank() && raw == editorUrl.trim()) return null
+        val parsed = runCatching { URI(raw) }.getOrNull() ?: return null
+        if (parsed.userInfo != null) return null
+        val scheme = parsed.scheme?.lowercase() ?: return null
+        val host = parsed.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val isLoopbackHttp = scheme == "http" && isLoopbackHost(host)
+        if (scheme != "https" && !isLoopbackHttp) return null
+        val query = parsed.rawQuery
+        if (!query.isNullOrEmpty()) {
+            val forbidden = query.split('&').any { pair ->
+                val key = pair.substringBefore('=').lowercase()
+                key == "access_token" || key == "wopisrc"
+            }
+            if (forbidden) return null
+        }
+        return parsed.toASCIIString()
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.trim().lowercase()
+        return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]"
     }
 
     private data class Origin(val scheme: String, val host: String, val port: Int)
@@ -281,13 +317,13 @@ data class ActivePdfDocumentState(
     val discussionTitle: String? = null,
     val showDiscussion: Boolean = false,
     val returnTitle: String? = null,
-    val reloadNonce: Long = 0L,
 ) {
+    /** Canonical Alkemio web URL validated through Rust `safeWopiBrowserUrl` (rejects tokens/credentials/non-loopback HTTP). */
     val safeOpenInBrowserUrl: String?
-        get() = (cached?.url ?: browserUrl)?.trim()?.takeIf {
-            val l = it.lowercase()
-            l.startsWith("https://") || l.startsWith("http://")
-        }
+        get() = RustSpacesContractHelpers.safeWopiBrowserUrl(
+            canonicalWebUrl = cached?.url ?: browserUrl,
+            editorUrl = "",
+        )
 }
 
 data class ActivityBriefingSections(

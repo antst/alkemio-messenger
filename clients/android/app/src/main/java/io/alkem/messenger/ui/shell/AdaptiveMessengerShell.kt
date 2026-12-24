@@ -46,6 +46,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1428,27 +1429,29 @@ private fun SignedInAdaptiveWorkspace(
             BackHandler(enabled = true) {
                 store.closePdfDocument()
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(colors.surfaceCanvas)
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-            ) {
-                PdfDocumentScreen(
-                    pdf = activePdf,
-                    activeDiscussion = uiState.activeDiscussion?.takeIf { it.ownerTag == "pdf" },
-                    mediaPathCache = uiState.mediaPathCache,
-                    isCompact = breakpoint.isCompact,
-                    isDemoMode = uiState.isDemoMode,
-                    onClose = { store.closePdfDocument() },
-                    onReload = { store.reloadPdfDocument() },
-                    onToggleDiscussion = { store.togglePdfDiscussion(isCompact = breakpoint.isCompact) },
-                    onOpenLink = handleOpenLink,
-                    onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
-                    onSendDiscussionMessage = { store.sendDiscussionMessage() },
-                    onToggleDiscussionReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
-                )
+            key(activePdf.documentId) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.surfaceCanvas)
+                        .statusBarsPadding()
+                        .navigationBarsPadding(),
+                ) {
+                    PdfDocumentScreen(
+                        pdf = activePdf,
+                        activeDiscussion = uiState.activeDiscussion?.takeIf { it.ownerTag == "pdf" },
+                        mediaPathCache = uiState.mediaPathCache,
+                        isCompact = breakpoint.isCompact,
+                        isDemoMode = uiState.isDemoMode,
+                        onClose = { store.closePdfDocument() },
+                        onReload = { store.reloadPdfDocument() },
+                        onToggleDiscussion = { store.togglePdfDiscussion(isCompact = breakpoint.isCompact) },
+                        onOpenLink = handleOpenLink,
+                        onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
+                        onSendDiscussionMessage = { store.sendDiscussionMessage() },
+                        onToggleDiscussionReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
+                    )
+                }
             }
         }
 

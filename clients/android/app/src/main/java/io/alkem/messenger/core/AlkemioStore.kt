@@ -848,6 +848,7 @@ class AlkemioStore(
     demoScene: String? = null,
     demoAppearance: FfiAppearancePreference? = null,
     demoImagePath: String? = null,
+    demoPdfPath: String? = null,
 ) : ViewModel() {
 
     private val initialConfig = localPrefs.loadConnectionConfig()
@@ -856,7 +857,7 @@ class AlkemioStore(
 
     private val _uiState = MutableStateFlow(
         if (demoScene != null) {
-            DemoFixtureFactory.buildDemoState(demoScene, demoAppearance, demoImagePath).copy(
+            DemoFixtureFactory.buildDemoState(demoScene, demoAppearance, demoImagePath, demoPdfPath).copy(
                 highContrastEnabled = initialHighContrast,
             )
         } else {
@@ -929,8 +930,18 @@ class AlkemioStore(
     private val demoThreads = mutableMapOf<String, MutableList<FfiTimelineItem>>()
 
     // Spaces Lens, Named RoomInterest Slots, PDF & Collabora WOPI lifecycle guards (WP-M7-1c)
+    private data class DesiredRoomInterestSlot(
+        val gateway: AlkemioClientGateway,
+        val roomId: String,
+        val kind: FfiRoomKind,
+        val epoch: Long,
+        val seq: Long,
+    )
+
     private val roomInterestLock = Any()
-    private val activeRoomInterestSlots = mutableMapOf<String, Pair<AlkemioClientGateway, FfiRoomKind>>()
+    private val roomInterestMutex = Mutex()
+    private val desiredRoomInterestSlots = mutableMapOf<String, DesiredRoomInterestSlot>()
+    private val appliedRoomInterestSlots = mutableMapOf<String, DesiredRoomInterestSlot>()
     private val roomInterestSeq = AtomicLong(0L)
     private var roomInterestJob: Job? = null
     private var spaceLoadJob: Job? = null
@@ -1146,7 +1157,11 @@ class AlkemioStore(
             callRoomMembersByRoomId.clear()
             callMemberFetchInFlight.clear()
             withContext(ioDispatcher) {
-                runCatching { activeClient?.clearAllRoomInterestSlots() }
+                roomInterestMutex.withLock {
+                    synchronized(roomInterestLock) { desiredRoomInterestSlots.clear() }
+                    appliedRoomInterestSlots.clear()
+                    runCatching { activeClient?.clearAllRoomInterestSlots() }
+                }
                 if (activeCallSnapshot?.joinToken != null) {
                     runCatching {
                         activeClient?.leaveCallAttempt(activeCallSnapshot.roomId, activeCallSnapshot.joinToken)
@@ -1248,7 +1263,11 @@ class AlkemioStore(
         boardInFlightAssets.clear()
         appShutdownScope.launch(ioDispatcher) {
             runCatching { callTransport.disconnect() }
-            runCatching { activeClient?.clearAllRoomInterestSlots() }
+            roomInterestMutex.withLock {
+                synchronized(roomInterestLock) { desiredRoomInterestSlots.clear() }
+                appliedRoomInterestSlots.clear()
+                runCatching { activeClient?.clearAllRoomInterestSlots() }
+            }
             activeMemos.forEach { memo ->
                 runCatching { memo.persist() }
                 runCatching { memo.closeWindow() }
@@ -6929,36 +6948,98 @@ class AlkemioStore(
         pdfLoadJob = null
     }
 
-    private fun clearTrackedRoomInterestSlots(): List<Triple<String, AlkemioClientGateway, FfiRoomKind>> =
+    private fun clearTrackedRoomInterestSlots() {
         synchronized(roomInterestLock) {
-            val entries = activeRoomInterestSlots.entries.map { (slot, pair) ->
-                Triple(slot, pair.first, pair.second)
-            }
-            activeRoomInterestSlots.clear()
-            entries
+            desiredRoomInterestSlots.clear()
         }
+    }
+
+    /**
+     * Single serialized reconciler (`roomInterestMutex`) converging Rust's named RoomInterest
+     * slots to the latest [desiredRoomInterestSlots]. Guarantees:
+     * - Strictly serialized calls to `setRoomInterestSlot` / `clearAllRoomInterestSlots`.
+     * - Same-slot replacements call `setRoomInterestSlot(slot, newRoomId, kind)` atomically
+     *   in one step (NEVER firing an unordered `null` before the new room).
+     * - Stale/cancelled requests NEVER clear a slot that a newer request already owns.
+     * - Mid-flight cancellations with no replacement immediately clear the slot before returning.
+     */
+    private suspend fun reconcileRoomInterestSlotsLocked(
+        expectedSlot: String? = null,
+        expectedSeq: Long? = null,
+    ): Throwable? {
+        var expectedFailure: Throwable? = null
+        while (true) {
+            val desiredSnapshot = synchronized(roomInterestLock) {
+                desiredRoomInterestSlots.toMap()
+            }
+
+            // 1. Clear any applied slots that are no longer desired
+            val toRemove = appliedRoomInterestSlots.keys.filter { it !in desiredSnapshot }
+            for (slot in toRemove) {
+                val applied = appliedRoomInterestSlots.remove(slot) ?: continue
+                runCatching { applied.gateway.setRoomInterestSlot(slot, null, applied.kind) }
+            }
+
+            // 2. Apply any desired slot whose (gateway, roomId, kind) differs from applied
+            var mutated = false
+            for ((slot, target) in desiredSnapshot) {
+                val applied = appliedRoomInterestSlots[slot]
+                if (applied != null &&
+                    applied.gateway === target.gateway &&
+                    applied.roomId == target.roomId &&
+                    applied.kind == target.kind
+                ) {
+                    appliedRoomInterestSlots[slot] = target
+                    continue
+                }
+                val res = runCatching { target.gateway.setRoomInterestSlot(slot, target.roomId, target.kind) }
+                if (res.isFailure) {
+                    if (slot == expectedSlot && target.seq == expectedSeq) {
+                        expectedFailure = res.exceptionOrNull()
+                    }
+                    synchronized(roomInterestLock) {
+                        if (desiredRoomInterestSlots[slot]?.seq == target.seq) {
+                            desiredRoomInterestSlots.remove(slot)
+                        }
+                    }
+                    mutated = true
+                    break
+                }
+                // Record applied state; if `desiredRoomInterestSlots` shifted while suspended,
+                // the next loop iteration under this same Mutex immediately clears or replaces it!
+                appliedRoomInterestSlots[slot] = target
+                mutated = true
+                break
+            }
+
+            if (!mutated) {
+                val postCheck = synchronized(roomInterestLock) { desiredRoomInterestSlots.toMap() }
+                val converged = postCheck.keys == appliedRoomInterestSlots.keys &&
+                    postCheck.all { (s, d) ->
+                        val a = appliedRoomInterestSlots[s]
+                        a != null && a.gateway === d.gateway && a.roomId == d.roomId && a.kind == d.kind
+                    }
+                if (converged) break
+            }
+        }
+        return expectedFailure
+    }
 
     private fun releaseActiveRoomInterestAsync(slotToClear: String? = null) {
         roomInterestSeq.incrementAndGet()
         roomInterestJob?.cancel()
         roomInterestJob = null
-        val toClear = synchronized(roomInterestLock) {
+        synchronized(roomInterestLock) {
             if (slotToClear != null) {
-                val removed = activeRoomInterestSlots.remove(slotToClear)
-                if (removed != null) listOf(Triple(slotToClear, removed.first, removed.second)) else emptyList()
+                desiredRoomInterestSlots.remove(slotToClear)
             } else {
-                val entries = activeRoomInterestSlots.entries.map { (slot, pair) ->
-                    Triple(slot, pair.first, pair.second)
-                }
-                activeRoomInterestSlots.clear()
-                entries
+                desiredRoomInterestSlots.clear()
             }
         }
-        if (toClear.isEmpty()) return
         appShutdownScope.launch(ioDispatcher) {
             withContext(NonCancellable) {
-                for ((slot, gw, kind) in toClear) {
-                    runCatching { gw.setRoomInterestSlot(slot, null, kind) }
+                roomInterestMutex.withLock {
+                    reconcileRoomInterestSlotsLocked()
                 }
             }
         }
@@ -7586,8 +7667,9 @@ class AlkemioStore(
         ownerTag: String = "post",
         slot: String = ROOM_INTEREST_SLOT_MAIN,
     ) {
-        releaseActiveRoomInterestAsync()
         val seq = roomInterestSeq.incrementAndGet()
+        roomInterestJob?.cancel()
+        roomInterestJob = null
         val existingDraft = _uiState.value.activeDiscussion
             ?.takeIf { it.roomId == roomId }
             ?.composerText
@@ -7628,47 +7710,39 @@ class AlkemioStore(
 
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
-        roomInterestJob = viewModelScope.launch {
-            var failureMessage: String? = null
-            val acquiredOk = withContext(NonCancellable + ioDispatcher) {
-                val res = runCatching { gw.setRoomInterestSlot(slot, roomId, kind) }
-                if (res.isFailure) {
-                    failureMessage = res.exceptionOrNull()?.let { UserFacingError.message(it) }
-                    return@withContext false
-                }
-                val stillValid = !storeCleared.get() &&
-                    sessionEpoch.get() == epoch &&
-                    roomInterestSeq.get() == seq
-                if (!stillValid) {
-                    runCatching { gw.setRoomInterestSlot(slot, null, kind) }
-                    return@withContext false
-                }
-                val validCommit = synchronized(roomInterestLock) {
-                    if (storeCleared.get() || sessionEpoch.get() != epoch || roomInterestSeq.get() != seq) {
-                        false
-                    } else {
-                        activeRoomInterestSlots[slot] = gw to kind
-                        true
-                    }
-                }
-                if (!validCommit) {
-                    runCatching { gw.setRoomInterestSlot(slot, null, kind) }
-                    return@withContext false
-                }
-                true
+        // Synchronously record the desired slot (atomically replacing any prior room on the same slot
+        // and marking any other active slot for cleanup inside the single serialized Mutex!)
+        synchronized(roomInterestLock) {
+            desiredRoomInterestSlots.clear()
+            if (!storeCleared.get() && sessionEpoch.get() == epoch) {
+                desiredRoomInterestSlots[slot] = DesiredRoomInterestSlot(
+                    gateway = gw,
+                    roomId = roomId,
+                    kind = kind,
+                    epoch = epoch,
+                    seq = seq,
+                )
             }
-            if (!acquiredOk) {
-                val errMsg = failureMessage
-                if (errMsg != null && sessionEpoch.get() == epoch && roomInterestSeq.get() == seq) {
-                    _uiState.update { st ->
-                        val cur = st.activeDiscussion ?: return@update st
-                        st.copy(
-                            activeDiscussion = cur.copy(
-                                isConnecting = false,
-                                errorMessage = errMsg,
-                            ),
-                        )
-                    }
+        }
+        roomInterestJob = viewModelScope.launch {
+            val failure: Throwable? = withContext(NonCancellable + ioDispatcher) {
+                roomInterestMutex.withLock {
+                    reconcileRoomInterestSlotsLocked(expectedSlot = slot, expectedSeq = seq)
+                }
+            }
+            val stillCurrent = !storeCleared.get() &&
+                sessionEpoch.get() == epoch &&
+                roomInterestSeq.get() == seq
+            if (!stillCurrent) return@launch
+            if (failure != null) {
+                _uiState.update { st ->
+                    val cur = st.activeDiscussion ?: return@update st
+                    st.copy(
+                        activeDiscussion = cur.copy(
+                            isConnecting = false,
+                            errorMessage = UserFacingError.message(failure),
+                        ),
+                    )
                 }
                 return@launch
             }
@@ -8122,6 +8196,17 @@ class AlkemioStore(
 
     // MARK: - Unified Link & Document Router, Native PDF Viewer & Collabora WOPI (WP-M7-1c)
 
+    private fun dismissActiveDocumentViewers() {
+        if (_uiState.value.activeWopiDocument != null) {
+            closeWopiDocumentInternal(reopenUpdates = false)
+        }
+        if (_uiState.value.activePdfDocument != null) {
+            closePdfDocumentInternal(reopenUpdates = false)
+        }
+        _uiState.value.activePhoneMemoId?.let { closeMemoDocument(it) }
+        _uiState.value.activePhoneBoardId?.let { closeWhiteboardDocument(it) }
+    }
+
     /**
      * Single unified Document opener handling Memo, Whiteboard, Collabora Office, and Native PDF
      * identically from Activity, Spaces, Continue Working, Chats, Threads, Comments, Links, and Push.
@@ -8131,19 +8216,27 @@ class AlkemioStore(
         isTablet: Boolean = false,
     ) {
         when (target.kind) {
-            DocumentKind.MEMO -> openMemoDocument(
-                documentId = target.id,
-                title = target.title,
-                browserUrl = target.url,
-                openInlineInPhoneShell = true,
-            )
-            DocumentKind.WHITEBOARD -> openWhiteboardDocument(
-                documentId = target.id,
-                title = target.title,
-                browserUrl = target.url,
-                openInlineInPhoneShell = true,
-                intent = if (isTablet) DocumentIntent.EDIT else DocumentIntent.VIEW,
-            )
+            DocumentKind.MEMO -> {
+                if (_uiState.value.activeWopiDocument != null) closeWopiDocumentInternal(reopenUpdates = false)
+                if (_uiState.value.activePdfDocument != null) closePdfDocumentInternal(reopenUpdates = false)
+                openMemoDocument(
+                    documentId = target.id,
+                    title = target.title,
+                    browserUrl = target.url,
+                    openInlineInPhoneShell = true,
+                )
+            }
+            DocumentKind.WHITEBOARD -> {
+                if (_uiState.value.activeWopiDocument != null) closeWopiDocumentInternal(reopenUpdates = false)
+                if (_uiState.value.activePdfDocument != null) closePdfDocumentInternal(reopenUpdates = false)
+                openWhiteboardDocument(
+                    documentId = target.id,
+                    title = target.title,
+                    browserUrl = target.url,
+                    openInlineInPhoneShell = true,
+                    intent = if (isTablet) DocumentIntent.EDIT else DocumentIntent.VIEW,
+                )
+            }
             DocumentKind.OFFICE_TEXT,
             DocumentKind.OFFICE_SHEET,
             DocumentKind.OFFICE_SLIDES,
@@ -8200,8 +8293,14 @@ class AlkemioStore(
                     ),
                     isTablet = isTablet,
                 )
-                trimmed.contains("/spaces/climate-lab") -> selectSpaceLens("space-climate-lab")
-                trimmed.contains("/spaces/open-energy") -> selectSpaceLens("space-open-energy")
+                trimmed.contains("/spaces/climate-lab") -> {
+                    dismissActiveDocumentViewers()
+                    selectSpaceLens("space-climate-lab")
+                }
+                trimmed.contains("/spaces/open-energy") -> {
+                    dismissActiveDocumentViewers()
+                    selectSpaceLens("space-open-energy")
+                }
                 else -> _uiState.update { it.copy(pendingExternalBrowserUrl = trimmed) }
             }
             return
@@ -8219,7 +8318,10 @@ class AlkemioStore(
             }
             if (sessionEpoch.get() != epoch) return@launch
             when (resolved) {
-                is FfiAlkemioLinkTarget.Chat -> selectRoom(resolved.roomId)
+                is FfiAlkemioLinkTarget.Chat -> {
+                    dismissActiveDocumentViewers()
+                    selectRoom(resolved.roomId)
+                }
                 is FfiAlkemioLinkTarget.Document -> openDocument(
                     UnifiedDocumentTarget(
                         id = resolved.target.id,
@@ -8232,6 +8334,7 @@ class AlkemioStore(
                     isTablet = isTablet,
                 )
                 is FfiAlkemioLinkTarget.Post -> {
+                    dismissActiveDocumentViewers()
                     val targetSpaceId = resolved.spaceId
                     if (!targetSpaceId.isNullOrBlank()) {
                         openNotificationSpaceTarget(
@@ -8254,10 +8357,13 @@ class AlkemioStore(
                         }
                     }
                 }
-                is FfiAlkemioLinkTarget.Space -> selectSpaceLens(
-                    spaceId = resolved.spaceId,
-                    returnTitle = _uiState.value.activeSpaceSummary?.displayName,
-                )
+                is FfiAlkemioLinkTarget.Space -> {
+                    dismissActiveDocumentViewers()
+                    selectSpaceLens(
+                        spaceId = resolved.spaceId,
+                        returnTitle = _uiState.value.activeSpaceSummary?.displayName,
+                    )
+                }
                 is FfiAlkemioLinkTarget.ExternalUrl -> {
                     _uiState.update { it.copy(pendingExternalBrowserUrl = resolved.url) }
                 }
@@ -8350,6 +8456,10 @@ class AlkemioStore(
         discussionTitle: String? = null,
         returnTitle: String? = null,
     ) {
+        // Properly tear down any open PDF viewer (cancels in-flight PDF job & clears its slot)
+        if (_uiState.value.activePdfDocument != null) {
+            closePdfDocumentInternal(reopenUpdates = false)
+        }
         val seq = wopiSeq.incrementAndGet()
         wopiRefreshJob?.cancel()
         wopiRefreshJob = null
@@ -8527,6 +8637,10 @@ class AlkemioStore(
     }
 
     fun closeWopiDocument() {
+        closeWopiDocumentInternal(reopenUpdates = true)
+    }
+
+    private fun closeWopiDocumentInternal(reopenUpdates: Boolean) {
         val docId = _uiState.value.activeWopiDocument?.documentId
         wopiSeq.incrementAndGet()
         wopiRefreshJob?.cancel()
@@ -8542,7 +8656,9 @@ class AlkemioStore(
                 showPhoneDiscussionSheet = if (it.activeDiscussion?.ownerTag == "wopi") false else it.showPhoneDiscussionSheet,
             )
         }
-        maybeReopenSpaceUpdatesScope()
+        if (reopenUpdates) {
+            maybeReopenSpaceUpdatesScope()
+        }
     }
 
     // MARK: - Native In-App PDF Viewer (WP-M7-1c)
@@ -8555,6 +8671,10 @@ class AlkemioStore(
         discussionTitle: String? = null,
         returnTitle: String? = null,
     ) {
+        // Properly tear down any open WOPI session (bumps wopiSeq, cancels refresh, clears slot & cookies/WebStorage!)
+        if (_uiState.value.activeWopiDocument != null) {
+            closeWopiDocumentInternal(reopenUpdates = false)
+        }
         val seq = pdfSeq.incrementAndGet()
         pdfLoadJob?.cancel()
         pdfLoadJob = null
@@ -8684,6 +8804,10 @@ class AlkemioStore(
     }
 
     fun closePdfDocument() {
+        closePdfDocumentInternal(reopenUpdates = true)
+    }
+
+    private fun closePdfDocumentInternal(reopenUpdates: Boolean) {
         val docId = _uiState.value.activePdfDocument?.documentId
         pdfSeq.incrementAndGet()
         pdfLoadJob?.cancel()
@@ -8698,7 +8822,9 @@ class AlkemioStore(
                 showPhoneDiscussionSheet = if (it.activeDiscussion?.ownerTag == "pdf") false else it.showPhoneDiscussionSheet,
             )
         }
-        maybeReopenSpaceUpdatesScope()
+        if (reopenUpdates) {
+            maybeReopenSpaceUpdatesScope()
+        }
     }
 
     private fun maybeReopenSpaceUpdatesScope() {

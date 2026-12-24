@@ -73,6 +73,7 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatDatePill
 import io.alkem.messenger.ui.timeline.LinkifiedText
+import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiPollContentView
 import uniffi.alkemio_ffi.FfiPollStatus
@@ -592,7 +593,7 @@ fun SpaceLensWorkspace(
                         onTogglePin = { onTogglePinSpace(detail.summary.id) },
                         onJoinSpace = onJoinSpace,
                         onOpenVideoMeeting = { url -> openExternalVideoMeeting(context, url) },
-                        onOpenInBrowser = { url -> onOpenLink(url) },
+                        onOpenInBrowser = { url -> openSafeBrowserUrl(context, url) },
                         showCloseButton = false,
                     )
                 }
@@ -619,7 +620,7 @@ fun SpaceLensWorkspace(
                         onTogglePin = { onTogglePinSpace(detail.summary.id) },
                         onJoinSpace = onJoinSpace,
                         onOpenVideoMeeting = { url -> openExternalVideoMeeting(context, url) },
-                        onOpenInBrowser = { url -> onOpenLink(url) },
+                        onOpenInBrowser = { url -> openSafeBrowserUrl(context, url) },
                         showCloseButton = true,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)

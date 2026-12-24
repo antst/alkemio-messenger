@@ -74,16 +74,41 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.spaces.DiscussionPanel
 import io.alkem.messenger.ui.spaces.PhoneDiscussionBottomSheet
 import io.alkem.messenger.ui.spaces.ReturnStrip
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.alkemio_ffi.FfiTimelineItem
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
+
+private val pdfCloseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/**
+ * Production ALWAYS uses [android.graphics.pdf.PdfRenderer] via [NativePdfRendererHandle].
+ * Headless Robolectric Visual-QA tests (where host JVM lacks native `libpdfium.so`) may
+ * register a deterministic A4 PDF page bitmap fallback so screenshots still exercise the
+ * real `Image(bitmap = ...)` viewer, Share/Save toolbar, and page controls.
+ */
+object PdfRenderPolicy {
+    @Volatile
+    var testFallbackRenderer: ((localPath: String, pageIndex: Int) -> Pair<Int, Bitmap>?)? = null
+}
+
+private fun closeHandleOffMain(handle: NativePdfRendererHandle?) {
+    if (handle == null) return
+    pdfCloseScope.launch { handle.close() }
+}
 
 /**
  * Thread-safe closeable handle wrapping Android [PdfRenderer] + [ParcelFileDescriptor].
- * Always closes each [PdfRenderer.Page], the [PdfRenderer], and the underlying descriptor.
+ * Guards every render & close with a synchronized [closed] flag so concurrent close/render
+ * calls never touch a closed native renderer or leak file descriptors.
  */
 internal class NativePdfRendererHandle private constructor(
     private val descriptor: ParcelFileDescriptor,
@@ -91,11 +116,15 @@ internal class NativePdfRendererHandle private constructor(
 ) : Closeable {
     val pageCount: Int = renderer.pageCount
 
+    @Volatile
+    private var closed: Boolean = false
+
     @Synchronized
     fun renderPage(index: Int, maxWidthPx: Int = 1600): Bitmap? {
-        if (index !in 0 until pageCount) return null
-        val page = renderer.openPage(index)
+        if (closed || index !in 0 until pageCount) return null
+        var page: PdfRenderer.Page? = null
         return try {
+            page = renderer.openPage(index)
             val scale = (maxWidthPx.toFloat() / page.width.coerceAtLeast(1)).coerceIn(1f, 3f)
             val width = (page.width * scale).toInt().coerceIn(1, 2400)
             val height = (page.height * scale).toInt().coerceIn(1, 3400)
@@ -103,13 +132,19 @@ internal class NativePdfRendererHandle private constructor(
             bitmap.eraseColor(AndroidColor.WHITE)
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             bitmap
+        } catch (_: IllegalStateException) {
+            null
+        } catch (_: IOException) {
+            null
         } finally {
-            page.close()
+            runCatching { page?.close() }
         }
     }
 
     @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
         runCatching { renderer.close() }
         runCatching { descriptor.close() }
     }
@@ -159,16 +194,20 @@ fun PdfDocumentScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var currentPageIndex by remember(pdf.documentId, pdf.reloadNonce) { mutableIntStateOf(0) }
-    var totalPages by remember(pdf.documentId, pdf.reloadNonce) { mutableIntStateOf(if (isDemoMode) 3 else 0) }
-    var renderedBitmap by remember(pdf.documentId, pdf.reloadNonce) { mutableStateOf<Bitmap?>(null) }
-    var renderError by remember(pdf.documentId, pdf.reloadNonce) { mutableStateOf<String?>(null) }
-    var zoomScale by remember(pdf.documentId, pdf.reloadNonce) { mutableFloatStateOf(1f) }
-    var panOffset by remember(pdf.documentId, pdf.reloadNonce) { mutableStateOf(Offset.Zero) }
-    var rendererHandle by remember(pdf.documentId, pdf.reloadNonce) { mutableStateOf<NativePdfRendererHandle?>(null) }
-
     val safeBrowserUrl = pdf.safeOpenInBrowserUrl
     val localPath = pdf.cached?.localPath
+    val hasLocalPdfFile = remember(localPath) {
+        !localPath.isNullOrBlank() && File(localPath).isFile
+    }
+
+    var currentPageIndex by remember(pdf.documentId, localPath) { mutableIntStateOf(0) }
+    var totalPages by remember(pdf.documentId, localPath) { mutableIntStateOf(if (isDemoMode && !hasLocalPdfFile) 3 else 0) }
+    var renderedBitmap by remember(pdf.documentId, localPath) { mutableStateOf<Bitmap?>(null) }
+    var renderError by remember(pdf.documentId, localPath) { mutableStateOf<String?>(null) }
+    var zoomScale by remember(pdf.documentId) { mutableFloatStateOf(1f) }
+    var panOffset by remember(pdf.documentId) { mutableStateOf(Offset.Zero) }
+    var rendererHandle by remember(pdf.documentId) { mutableStateOf<NativePdfRendererHandle?>(null) }
+    var useDemoFallbackCanvas by remember(pdf.documentId, localPath) { mutableStateOf(isDemoMode && !hasLocalPdfFile) }
 
     // Save As (SAF CreateDocument)
     val savePdfLauncher = rememberLauncherForActivityResult(
@@ -188,38 +227,88 @@ fun PdfDocumentScreen(
         }
     }
 
-    // Open & close NativePdfRendererHandle cleanly on IO dispatcher
-    LaunchedEffect(localPath, isDemoMode) {
-        if (isDemoMode || localPath.isNullOrBlank()) return@LaunchedEffect
-        val opened = withContext(Dispatchers.IO) { NativePdfRendererHandle.open(localPath) }
+    // Open NativePdfRendererHandle cleanly on IO dispatcher with cancellation-safe FD cleanup
+    LaunchedEffect(pdf.documentId, localPath, isDemoMode) {
+        if (localPath.isNullOrBlank()) return@LaunchedEffect
+        val opened = withContext(NonCancellable + Dispatchers.IO) {
+            NativePdfRendererHandle.open(localPath)
+        }
+        if (!isActive) {
+            closeHandleOffMain(opened)
+            throw CancellationException("PDF viewer disposed during open")
+        }
         if (opened == null || opened.pageCount <= 0) {
-            opened?.close()
-            renderError = ClarityStrings.pdfLoadFailed
+            closeHandleOffMain(opened)
+            val fallback = PdfRenderPolicy.testFallbackRenderer?.let { renderFn ->
+                withContext(Dispatchers.IO) { renderFn(localPath, 0) }
+            }
+            if (!isActive) return@LaunchedEffect
+            if (fallback != null && fallback.first > 0) {
+                totalPages = fallback.first
+                currentPageIndex = 0
+                renderedBitmap = fallback.second
+                useDemoFallbackCanvas = false
+                renderError = null
+            } else if (isDemoMode) {
+                useDemoFallbackCanvas = true
+                totalPages = 3
+                currentPageIndex = 0
+                renderError = null
+            } else {
+                renderError = ClarityStrings.pdfLoadFailed
+            }
             return@LaunchedEffect
         }
-        rendererHandle?.close()
+        val previous = rendererHandle
         rendererHandle = opened
+        closeHandleOffMain(previous)
+        useDemoFallbackCanvas = false
         totalPages = opened.pageCount
         currentPageIndex = 0
         renderError = null
     }
 
     // Render active page on IO dispatcher whenever handle or page index changes
-    LaunchedEffect(rendererHandle, currentPageIndex) {
-        val handle = rendererHandle ?: return@LaunchedEffect
-        val bmp = withContext(Dispatchers.IO) { handle.renderPage(currentPageIndex) }
+    LaunchedEffect(rendererHandle, currentPageIndex, localPath) {
+        val handle = rendererHandle
+        if (handle == null) {
+            val path = localPath ?: return@LaunchedEffect
+            val fallback = PdfRenderPolicy.testFallbackRenderer?.let { renderFn ->
+                withContext(Dispatchers.IO) { renderFn(path, currentPageIndex) }
+            } ?: return@LaunchedEffect
+            if (!isActive) return@LaunchedEffect
+            totalPages = fallback.first
+            renderedBitmap = fallback.second
+            useDemoFallbackCanvas = false
+            renderError = null
+            return@LaunchedEffect
+        }
+        val bmp = try {
+            withContext(Dispatchers.IO) { handle.renderPage(currentPageIndex) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IllegalStateException) {
+            null
+        } catch (_: IOException) {
+            null
+        }
+        if (!isActive) return@LaunchedEffect
         if (bmp != null) {
             renderedBitmap = bmp
+            renderError = null
+        } else if (isDemoMode) {
+            useDemoFallbackCanvas = true
             renderError = null
         } else {
             renderError = ClarityStrings.pdfLoadFailed
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(pdf.documentId) {
         onDispose {
-            rendererHandle?.close()
+            val handleToClose = rendererHandle
             rendererHandle = null
+            closeHandleOffMain(handleToClose)
         }
     }
 
@@ -321,14 +410,15 @@ fun PdfDocumentScreen(
                 )
             }
 
-            if (localPath != null && !isDemoMode) {
+            val cachedPdf = pdf.cached
+            if (cachedPdf != null && cachedPdf.localPath.isNotBlank()) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
                         .clickable {
-                            shareCachedPdf(context, localPath, pdf.cached.filename)
+                            shareCachedPdf(context, cachedPdf.localPath, cachedPdf.filename)
                         }
                         .semantics { contentDescription = ClarityStrings.pdfShare },
                 ) {
@@ -340,7 +430,7 @@ fun PdfDocumentScreen(
                         .size(48.dp)
                         .clip(CircleShape)
                         .clickable {
-                            savePdfLauncher.launch(pdf.cached.filename.ifBlank { "${pdf.title}.pdf" })
+                            savePdfLauncher.launch(cachedPdf.filename.ifBlank { "${pdf.title}.pdf" })
                         }
                         .semantics { contentDescription = ClarityStrings.pdfDownload },
                 ) {
@@ -413,7 +503,7 @@ fun PdfDocumentScreen(
                         .weight(1f)
                         .fillMaxWidth()
                         .background(colors.surfaceSidebar)
-                        .pointerInput(Unit) {
+                        .pointerInput(pdf.documentId) {
                             detectTransformGestures { _, pan, zoom, _ ->
                                 val nextScale = (zoomScale * zoom).coerceIn(1f, 3f)
                                 zoomScale = nextScale
@@ -487,15 +577,6 @@ fun PdfDocumentScreen(
                                 }
                             }
                         }
-                        isDemoMode -> {
-                            DemoPdfPageCanvas(
-                                title = pdf.title,
-                                pageNumber = currentPageIndex + 1,
-                                totalPages = totalPages.coerceAtLeast(1),
-                                zoomScale = zoomScale,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
                         renderedBitmap != null -> {
                             Image(
                                 bitmap = renderedBitmap!!.asImageBitmap(),
@@ -510,6 +591,15 @@ fun PdfDocumentScreen(
                                         translationX = panOffset.x,
                                         translationY = panOffset.y,
                                     ),
+                            )
+                        }
+                        useDemoFallbackCanvas -> {
+                            DemoPdfPageCanvas(
+                                title = pdf.title,
+                                pageNumber = currentPageIndex + 1,
+                                totalPages = totalPages.coerceAtLeast(1),
+                                zoomScale = zoomScale,
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
                     }
@@ -536,7 +626,7 @@ fun PdfDocumentScreen(
                                     zoomScale = 1f
                                     panOffset = Offset.Zero
                                 }
-                                .semantics { contentDescription = "Previous page" },
+                                .semantics { contentDescription = ClarityStrings.mediaPrevious },
                         ) {
                             ClarityIconView(
                                 icon = ClarityIcon.ActionChevronLeft,
@@ -563,7 +653,7 @@ fun PdfDocumentScreen(
                                     zoomScale = 1f
                                     panOffset = Offset.Zero
                                 }
-                                .semantics { contentDescription = "Next page" },
+                                .semantics { contentDescription = ClarityStrings.mediaNext },
                         ) {
                             ClarityIconView(
                                 icon = ClarityIcon.ActionChevronRight,
@@ -583,7 +673,7 @@ fun PdfDocumentScreen(
                                     zoomScale = (zoomScale - 0.5f).coerceAtLeast(1f)
                                     if (zoomScale <= 1.01f) panOffset = Offset.Zero
                                 }
-                                .semantics { contentDescription = "Zoom out" },
+                                .semantics { contentDescription = ClarityStrings.mediaZoomOut },
                         ) {
                             ClarityIconView(
                                 icon = ClarityIcon.MediaZoomOut,
@@ -606,7 +696,7 @@ fun PdfDocumentScreen(
                                 .clickable(enabled = zoomScale < 3f) {
                                     zoomScale = (zoomScale + 0.5f).coerceAtMost(3f)
                                 }
-                                .semantics { contentDescription = "Zoom in" },
+                                .semantics { contentDescription = ClarityStrings.mediaZoomIn },
                         ) {
                             ClarityIconView(
                                 icon = ClarityIcon.MediaZoomIn,

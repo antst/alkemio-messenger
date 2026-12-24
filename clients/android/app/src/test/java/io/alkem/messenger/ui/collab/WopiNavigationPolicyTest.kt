@@ -81,6 +81,35 @@ class WopiNavigationPolicyTest {
     }
 
     @Test
+    fun allowsAboutBlankSameOriginBlobAndLoopbackHttpParity() {
+        assertEquals(
+            WopiNavDecision.AllowInWebView,
+            WopiNavigationPolicy.evaluate(sessionEditorUrl, "about:blank"),
+        )
+        assertEquals(
+            WopiNavDecision.AllowInWebView,
+            WopiNavigationPolicy.evaluate(
+                sessionEditorUrl,
+                "blob:https://office.example.org/550e8400-e29b-41d4-a716-446655440000",
+            ),
+        )
+        assertTrue(
+            WopiNavigationPolicy.evaluate(
+                sessionEditorUrl,
+                "blob:https://evil.example.net/550e8400-e29b-41d4-a716-446655440000",
+            ) is WopiNavDecision.Block,
+        )
+        val loopbackEditor = "http://127.0.0.1:9980/browser/dist/cool.html"
+        assertEquals(
+            WopiNavDecision.OpenInExternalBrowser("http://localhost:3000/spaces/test"),
+            WopiNavigationPolicy.evaluate(loopbackEditor, "http://localhost:3000/spaces/test"),
+        )
+        assertTrue(
+            WopiNavigationPolicy.evaluate(loopbackEditor, "http://example.org/plain-http") is WopiNavDecision.Block,
+        )
+    }
+
+    @Test
     fun blocksDangerousSchemesAndUserinfoSpoofing() {
         val blockedUrls = listOf(
             "",
@@ -90,7 +119,6 @@ class WopiNavigationPolicyTest {
             "content://com.android.providers.downloads.documents/document/1",
             "data:text/html,<script>alert(1)</script>",
             "intent://scan/#Intent;scheme=zxing;end",
-            "about:blank",
             "http://office.example.org/browser/dist/cool.html",
             "https://office.example.org@evil.example.net/cool.html",
         )

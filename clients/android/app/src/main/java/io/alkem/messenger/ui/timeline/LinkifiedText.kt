@@ -40,15 +40,38 @@ import io.alkem.messenger.design.ClarityTheme
 import uniffi.alkemio_ffi.FfiInlineSpan
 import uniffi.alkemio_ffi.FfiRichBlock
 
-private val AUTOLINK_REGEX = Regex("""https?://[^\s<>()]+""", RegexOption.IGNORE_CASE)
+private val AUTOLINK_REGEX = Regex("""https?://[^\s<>]+""", RegexOption.IGNORE_CASE)
 
 /**
- * Extracts clickable HTTP(S) URLs from plain text (stripping trailing sentence punctuation).
+ * Cleans trailing sentence punctuation from a matched URL while preserving balanced
+ * parentheses inside URLs like `https://alkem.io/docs_(v2)`.
+ */
+internal fun cleanAutolinkUrl(raw: String): String {
+    var end = raw.length
+    while (end > 0) {
+        val ch = raw[end - 1]
+        val shouldTrim = when (ch) {
+            '.', ',', ';', ':', '!', '?', ']', '"', '\'' -> true
+            ')' -> {
+                val slice = raw.substring(0, end)
+                val opens = slice.count { it == '(' }
+                val closes = slice.count { it == ')' }
+                closes > opens
+            }
+            else -> false
+        }
+        if (!shouldTrim) break
+        end -= 1
+    }
+    return raw.substring(0, end)
+}
+
+/**
+ * Extracts clickable HTTP(S) URLs from plain text (preserving balanced parentheses).
  */
 fun extractAutolinkUrls(text: String): List<String> =
     AUTOLINK_REGEX.findAll(text).mapNotNull { match ->
-        match.value.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '"', '\'')
-            .takeIf { it.length > 8 }
+        cleanAutolinkUrl(match.value).takeIf { it.length > 8 }
     }.toList()
 
 /**
@@ -63,7 +86,7 @@ fun buildAutolinkAnnotatedString(
     var cursor = 0
     for (match in AUTOLINK_REGEX.findAll(text)) {
         val raw = match.value
-        val cleaned = raw.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '"', '\'')
+        val cleaned = cleanAutolinkUrl(raw)
         val start = match.range.first
         val end = start + cleaned.length
         if (start > cursor) {
@@ -101,13 +124,14 @@ fun LinkifiedText(
     style: TextStyle,
     color: Color,
     onOpenLink: (String) -> Unit,
+    linkColor: Color? = null,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
     modifier: Modifier = Modifier,
 ) {
-    val accent = ClarityTheme.colors.accent
-    val annotated = remember(text, accent, onOpenLink) {
-        buildAutolinkAnnotatedString(text, accent, onOpenLink)
+    val resolvedLinkColor = linkColor ?: ClarityTheme.colors.accent
+    val annotated = remember(text, resolvedLinkColor, onOpenLink) {
+        buildAutolinkAnnotatedString(text, resolvedLinkColor, onOpenLink)
     }
     Text(
         text = annotated,
@@ -128,11 +152,13 @@ fun ClarityRichBlockView(
     block: FfiRichBlock,
     isInsideOwnPanel: Boolean,
     textStyle: TextStyle? = null,
+    linkColor: Color? = null,
     onOpenLink: (String) -> Unit,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val effectiveStyle = textStyle ?: type.body
+    val effectiveLinkColor = linkColor ?: colors.accent
 
     when (block) {
         is FfiRichBlock.Paragraph -> {
@@ -141,6 +167,7 @@ fun ClarityRichBlockView(
                     spans = block.spans,
                     colors = colors,
                     isInsideOwnPanel = isInsideOwnPanel,
+                    linkColor = effectiveLinkColor,
                     onOpenLink = onOpenLink,
                 ),
                 style = effectiveStyle,
@@ -167,6 +194,7 @@ fun ClarityRichBlockView(
                         spans = block.spans,
                         colors = colors,
                         isInsideOwnPanel = isInsideOwnPanel,
+                        linkColor = effectiveLinkColor,
                         onOpenLink = onOpenLink,
                     ),
                     style = effectiveStyle,
@@ -201,6 +229,7 @@ fun ClarityRichBlockView(
                                 spans = spans,
                                 colors = colors,
                                 isInsideOwnPanel = isInsideOwnPanel,
+                                linkColor = effectiveLinkColor,
                                 onOpenLink = onOpenLink,
                             ),
                             style = effectiveStyle,
@@ -224,6 +253,7 @@ fun ClarityRichBlockView(
                                 spans = spans,
                                 colors = colors,
                                 isInsideOwnPanel = isInsideOwnPanel,
+                                linkColor = effectiveLinkColor,
                                 onOpenLink = onOpenLink,
                             ),
                             style = effectiveStyle,
@@ -240,13 +270,14 @@ fun buildSharedInlineAnnotatedString(
     spans: List<FfiInlineSpan>,
     colors: ClarityPalette,
     isInsideOwnPanel: Boolean,
+    linkColor: Color = colors.accent,
     onOpenLink: (String) -> Unit,
 ): AnnotatedString = buildAnnotatedString {
     val inlineCodeBg = if (isInsideOwnPanel) colors.surfaceCanvas else colors.surfaceRaised
     for (span in spans) {
         when (span) {
             is FfiInlineSpan.Text -> append(
-                buildAutolinkAnnotatedString(span.text, colors.accent, onOpenLink),
+                buildAutolinkAnnotatedString(span.text, linkColor, onOpenLink),
             )
             is FfiInlineSpan.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(span.text) }
             is FfiInlineSpan.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(span.text) }
@@ -265,7 +296,7 @@ fun buildSharedInlineAnnotatedString(
                         tag = "url",
                         styles = TextLinkStyles(
                             style = SpanStyle(
-                                color = colors.accent,
+                                color = linkColor,
                                 textDecoration = TextDecoration.Underline,
                             ),
                         ),
@@ -281,7 +312,7 @@ fun buildSharedInlineAnnotatedString(
                         tag = "url",
                         styles = TextLinkStyles(
                             style = SpanStyle(
-                                color = colors.accent,
+                                color = linkColor,
                                 fontWeight = if (span.bold) FontWeight.SemiBold else FontWeight.Normal,
                                 fontStyle = if (span.italic) FontStyle.Italic else FontStyle.Normal,
                                 textDecoration = if (span.strikethrough) TextDecoration.LineThrough else TextDecoration.Underline,

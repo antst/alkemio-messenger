@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.ActiveDiscussionState
 import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.design.ClarityColors
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
@@ -375,7 +377,7 @@ fun DiscussionPanel(
                         Text(
                             text = ClarityStrings.spacesComments,
                             style = type.bodySmall,
-                            color = colors.textTertiary,
+                            color = colors.textSecondary,
                         )
                     },
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
@@ -433,13 +435,24 @@ private fun DiscussionMessageCard(
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
+    // Maintain >= 4.5:1 WCAG AA contrast for links & timestamps on highlighted comment cards in both Light & Dark
+    val cardBackground = when {
+        !isHighlighted -> colors.surfaceRaised
+        !colors.isDark -> Color(0xFFEBF4F6)
+        else -> colors.surfaceSelected
+    }
+    val highlightLinkColor = if (isHighlighted && !colors.isDark) {
+        Color(ClarityColors.HighContrastLight.accent)
+    } else {
+        colors.accent
+    }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .fillMaxWidth()
             .clip(cardShape)
-            .background(if (isHighlighted) colors.surfaceSelected else colors.surfaceRaised)
+            .background(cardBackground)
             .border(
                 width = if (isHighlighted) 1.5.dp else 1.dp,
                 color = if (isHighlighted) colors.accent else colors.separator,
@@ -457,7 +470,7 @@ private fun DiscussionMessageCard(
                 colorIndex = item.senderAvatarColorIndex,
                 size = 28.dp,
                 localImagePath = avatarPath,
-                presenceBorderColor = if (isHighlighted) colors.surfaceSelected else colors.surfaceRaised,
+                presenceBorderColor = cardBackground,
             )
             Text(
                 text = item.senderName ?: ClarityStrings.headerUnknownPerson,
@@ -470,7 +483,7 @@ private fun DiscussionMessageCard(
             Text(
                 text = formatMessageTime(item.timestampMs),
                 style = type.badge,
-                color = if (isHighlighted) colors.textSecondary else colors.textTertiary,
+                color = if (isHighlighted) colors.textSecondary else colors.textSecondary,
             )
         }
 
@@ -482,6 +495,7 @@ private fun DiscussionMessageCard(
                         block = block,
                         isInsideOwnPanel = false,
                         textStyle = type.bodySmall,
+                        linkColor = highlightLinkColor,
                         onOpenLink = onOpenLink,
                     )
                 }
@@ -511,6 +525,7 @@ private fun DiscussionMessageCard(
                         text = quoteLines.joinToString("\n") { it.trimStart().removePrefix(">").trim() },
                         style = type.caption.copy(fontStyle = FontStyle.Italic),
                         color = colors.textSecondary,
+                        linkColor = highlightLinkColor,
                         onOpenLink = onOpenLink,
                     )
                 }
@@ -521,6 +536,7 @@ private fun DiscussionMessageCard(
                     text = restBody.ifEmpty { item.bodyPlain },
                     style = type.bodySmall,
                     color = colors.textPrimary,
+                    linkColor = highlightLinkColor,
                     onOpenLink = onOpenLink,
                 )
             }
