@@ -113,6 +113,7 @@ fun classifyActivityBriefing(
     respondedRequestIds: Set<String> = emptySet(),
     completedQueueIds: Set<String> = emptySet(),
     votedPollPostIds: Set<String> = emptySet(),
+    settledRequestIds: Set<String> = emptySet(),
 ): ActivityBriefingSections {
     val needsYou = mutableListOf<FfiAlkemioNotificationItem>()
     val moved = mutableListOf<FfiAlkemioNotificationItem>()
@@ -120,7 +121,7 @@ fun classifyActivityBriefing(
     val earlier = mutableListOf<FfiAlkemioNotificationItem>()
 
     for (item in items) {
-        val actionable = isNotificationActionable(item, respondedRequestIds, votedPollPostIds)
+        val actionable = isNotificationActionable(item, respondedRequestIds, votedPollPostIds, settledRequestIds)
         val completed = item.id in completedQueueIds
         when {
             !item.isRead && actionable && !completed -> needsYou.add(item)
@@ -173,9 +174,10 @@ fun isNotificationActionable(
     item: FfiAlkemioNotificationItem,
     respondedRequestIds: Set<String> = emptySet(),
     votedPollPostIds: Set<String> = emptySet(),
+    settledRequestIds: Set<String> = emptySet(),
 ): Boolean {
     val reqId = item.targetRequestId?.takeIf { it.isNotBlank() }
-    if (reqId != null && reqId in respondedRequestIds) {
+    if (reqId != null && (reqId in respondedRequestIds || reqId in settledRequestIds)) {
         return false
     }
     val postId = item.targetPostId?.takeIf { it.isNotBlank() }

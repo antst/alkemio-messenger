@@ -669,6 +669,11 @@ data class AlkemioUiState(
     val filteredSpacePosts: List<FfiPostItem>
         get() = filterSpacePosts(spacePosts, activeSpaceScope, activeSpaceStageId)
 
+    val settledMembershipRequestIds: Set<String>
+        get() = membershipRequestAvailableEventsByRequestId
+            .filterValues { !hasAcceptAndRejectVerbs(it) }
+            .keys
+
     val activityBriefing: ActivityBriefingSections
         get() = classifyActivityBriefing(
             items = filteredAlkemioNotifications,
@@ -677,6 +682,7 @@ data class AlkemioUiState(
             votedPollPostIds = activityPollsByPostId
                 .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
                 .keys,
+            settledRequestIds = settledMembershipRequestIds,
         )
 
     fun invitationVerbsFor(requestId: String): Pair<String, String> =
@@ -7960,15 +7966,33 @@ class AlkemioStore(
             }
             for (spaceId in inviteSpaceIds) {
                 val detail = withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(spaceId) }.getOrNull() }
+                    ?: continue
                 if (sessionEpoch.get() != epoch) return@launch
-                val reqId = detail?.membership?.requestId?.takeIf { it.isNotBlank() }
-                if (reqId != null) {
-                    val verbs = resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents)
+                val activeReqId = detail.membership.requestId?.takeIf { it.isNotBlank() }
+                // Mark `invitation_received` notifications for this Space whose requestId is no longer
+                // the viewer's active requestId (including when activeReqId == null) as settled.
+                // Leave `vc_invited` untouched since the viewer's own membership cannot confirm it.
+                val settledReqIds = items
+                    .filter {
+                        it.targetSpaceId == spaceId &&
+                            it.kind.trim().equals("invitation_received", ignoreCase = true)
+                    }
+                    .mapNotNull { it.targetRequestId?.takeIf { id -> id.isNotBlank() && id != activeReqId } }
+                    .distinct()
+                if (activeReqId != null || settledReqIds.isNotEmpty()) {
                     _uiState.update { st ->
+                        var nextVerbs = st.membershipRequestVerbsByRequestId
+                        var nextEvents = st.membershipRequestAvailableEventsByRequestId
+                        if (activeReqId != null) {
+                            nextVerbs = nextVerbs + (activeReqId to resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents))
+                            nextEvents = nextEvents + (activeReqId to detail.membership.requestAvailableEvents)
+                        }
+                        for (settledId in settledReqIds) {
+                            nextEvents = nextEvents + (settledId to emptyList())
+                        }
                         st.copy(
-                            membershipRequestVerbsByRequestId = st.membershipRequestVerbsByRequestId + (reqId to verbs),
-                            membershipRequestAvailableEventsByRequestId =
-                                st.membershipRequestAvailableEventsByRequestId + (reqId to detail.membership.requestAvailableEvents),
+                            membershipRequestVerbsByRequestId = nextVerbs,
+                            membershipRequestAvailableEventsByRequestId = nextEvents,
                         )
                     }
                 }
@@ -8120,6 +8144,10 @@ class AlkemioStore(
                 items = st.filteredAlkemioNotifications,
                 respondedRequestIds = st.respondedRequestIds,
                 completedQueueIds = nextCompleted,
+                votedPollPostIds = st.activityPollsByPostId
+                    .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
+                    .keys,
+                settledRequestIds = st.settledMembershipRequestIds,
             ).needsYouQueue
             if (remaining.isEmpty()) {
                 st.copy(

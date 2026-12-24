@@ -203,6 +203,7 @@ class AlkemioStoreTest {
         val contextFetchCalls: MutableList<Triple<String, String, UInt>> = mutableListOf()
         val wopiOpenCalls: MutableList<String> = mutableListOf()
         var wopiExpiresOffsetMs: Long = 3_600_000L
+        var spaceDetailOverride: ((String) -> FfiSpaceDetail?)? = null
 
         override suspend fun subscribeEvents(listener: FfiEventListener): EventSubscriptionHandle {
             this.listener = listener
@@ -477,8 +478,20 @@ class AlkemioStoreTest {
 
         override fun cachedSpaces(): List<FfiSpaceSummary> = spacesList.toList()
         override suspend fun listMySpaces(): List<FfiSpaceSummary> = spacesList.toList()
-        override suspend fun getSpaceDetail(spaceUuid: String): FfiSpaceDetail? =
-            DemoFixtureFactory.spaceDetail(spaceUuid)
+        override suspend fun getSpaceDetail(spaceUuid: String): FfiSpaceDetail? {
+            spaceDetailOverride?.let { return it(spaceUuid) }
+            val base = DemoFixtureFactory.spaceDetail(spaceUuid)
+            return if (spaceUuid == "space-open-energy") {
+                base.copy(
+                    membership = base.membership.copy(
+                        requestId = "req-open-energy-1",
+                        requestAvailableEvents = listOf("ACCEPT", "CANCEL", "REJECT"),
+                    ),
+                )
+            } else {
+                base
+            }
+        }
         override suspend fun listSpacePosts(
             spaceUuid: String,
             stageUuid: String?,
@@ -4718,6 +4731,50 @@ class AlkemioStoreTest {
         val after = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = setOf("req-open-energy-1"))
         assertTrue(after.stillOpen.isEmpty())
         assertEquals(listOf("notif-4"), after.earlier.map { it.id })
+    }
+
+    @Test
+    fun settledInvitationReceivedDetectedWhenSpaceDetailHasNullRequestId() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true).apply {
+            // Viewer's SpaceDetail succeeds with membership.requestId == null (settled elsewhere)
+            spaceDetailOverride = { spaceId ->
+                val base = DemoFixtureFactory.spaceDetail(spaceId)
+                base.copy(
+                    membership = base.membership.copy(
+                        requestId = null,
+                        requestAvailableEvents = emptyList(),
+                    ),
+                )
+            }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+
+        val inviteItem = store.uiState.value.alkemioNotifications.first { it.id == "notif-4" }
+        assertFalse(
+            "Settled invitation_received must not show Accept/Decline",
+            store.uiState.value.canRespondToSpaceInvitation(inviteItem),
+        )
+        val briefing = store.uiState.value.activityBriefing
+        assertFalse(
+            "Settled invitation_received must not appear in Needs you",
+            briefing.needsYou.any { it.id == "notif-4" },
+        )
+        assertFalse(
+            "Settled invitation_received must not appear in Still open",
+            briefing.stillOpen.any { it.id == "notif-4" },
+        )
     }
 
     @Test
