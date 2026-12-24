@@ -25,10 +25,23 @@ public struct NavigationRailView: View {
             ForEach(store.featureFlags.visibleSections) { section in
                 railSectionButton(
                     section: section,
-                    isSelected: !store.isActivitySectionActive && store.selectedNavSection == section,
+                    isSelected: !store.isActivitySectionActive && !store.isSpacesSectionActive && store.selectedNavSection == section,
                     badgeCount: section == .chats ? railUnreadCount : 0
                 ) {
                     store.selectNavSection(section)
+                }
+            }
+
+            // Alkemio Spaces section trigger (`WP-M7-1b`, zero rail badge per SPACES-UX-CONCEPT.md)
+            railIconButton(
+                icon: .navSpaces,
+                title: ClarityStrings.navSpaces,
+                isSelected: store.isSpacesSectionActive && store.activeSpaceLensId == nil,
+                badgeCount: 0
+            ) {
+                store.selectNavSection(.spaces)
+                if store.activeSpaceLensId != nil {
+                    Task { await store.selectSpaceLens(nil) }
                 }
             }
 
@@ -40,6 +53,45 @@ public struct NavigationRailView: View {
                 badgeCount: store.alkemioNotificationsUnreadCount
             ) {
                 store.selectNavSection(.activity)
+            }
+
+            // Pinned Space lens chips (strictly local bookmarks — zero badges, zero background sync)
+            if !store.pinnedSpaces.isEmpty {
+                Rectangle()
+                    .fill(ClarityTokens.Colors.separator)
+                    .frame(width: 24, height: 1)
+                    .padding(.vertical, 2)
+
+                ForEach(store.pinnedSpaces.prefix(6), id: \.id) { space in
+                    let isSelected = store.isSpacesSectionActive && store.activeSpaceLensId == space.id
+                    Button {
+                        Task { await store.selectSpaceLens(space.id) }
+                    } label: {
+                        AvatarView(
+                            monogram: space.avatarMonogram,
+                            colorIndex: space.avatarColorIndex,
+                            avatarMxc: nil,
+                            size: 30,
+                            store: store
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.separator,
+                                    lineWidth: isSelected ? 2 : 1
+                                )
+                        )
+                        .frame(width: 38, height: 36)
+                        .background(
+                            isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(space.displayName)
+                    .accessibilityLabel(space.displayName)
+                }
             }
 
             Spacer()

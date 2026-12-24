@@ -480,6 +480,50 @@ public final class MessengerStore {
     public var isActivitySectionActive: Bool {
         showAlkemioNotificationsFeed || selectedNavSection == .activity
     }
+
+    /// True whenever the `Spaces` lens workbench owns Column 2 & Column 3 (`ADR-0018`).
+    public var isSpacesSectionActive: Bool {
+        !showAlkemioNotificationsFeed && selectedNavSection == .spaces
+    }
+
+    // MARK: - WP-M7-1b Spaces Lens, On-Demand RoomInterest & Collabora WOPI State
+
+    public var spaces: [FfiSpaceSummary] = []
+    public var continueWorkingItems: [FfiContinueWorkingItem] = []
+    public var activeSpaceLensId: String?
+    public var activeSpaceDetail: FfiSpaceDetail?
+    public var activeSpaceScope: SpaceWorkingScope = .all
+    public var activeSpaceStageId: String?
+    public var activeSpacePosts: [FfiPostItem] = []
+    public var activeSpaceMembers: [FfiSpaceMemberItem] = []
+    public var selectedSpacePostId: String?
+    public var reviewModePostId: String?
+    public var reviewResponses: [FfiPostItem] = []
+    public var selectedReviewResponseId: String?
+    public var showSpaceOutlineSheet: Bool = false
+    public var showSpaceWelcomeSheet: Bool = false
+    public var spaceDiscussion: SpaceDiscussionContext?
+    public var spaceReturnTarget: SpaceReturnTarget?
+    public var isLoadingSpaces: Bool = false
+    public var isLoadingSpaceDetail: Bool = false
+    public var isLoadingSpacePosts: Bool = false
+    public var spacesError: String?
+
+    /// Collabora Office (`WOPI`) document sessions keyed by document UUID.
+    public var wopiSessionsByDocId: [String: FfiWopiDocumentSession] = [:]
+    public var wopiErrorByDocId: [String: String] = [:]
+    public var wopiLoadingDocIds: Set<String> = []
+    public var wopiDiscussionVisibleByDocId: [String: Bool] = [:]
+    public var wopiDiscussionMetaByDocId: [String: (roomId: String, title: String)] = [:]
+    public var presentedIOSWopiDocId: String?
+    @ObservationIgnored public var onOpenWopiWindow: ((String) -> Void)?
+    @ObservationIgnored public var onCloseWopiWindow: ((String) -> Void)?
+
+    /// Ref-counted `RoomInterest` lease tracker (`WP-M7-1b`: zero leaked/duplicate leases).
+    var roomInterestTracker = RoomInterestLeaseTracker()
+    var spaceLoadEpoch: UInt64 = 0
+    var spaceDiscussionEpoch: UInt64 = 0
+    @ObservationIgnored var wopiRefreshTasksByDocId: [String: Task<Void, Never>] = [:]
     public var alkemioNotificationsError: String?
     private var alkemioNotificationsRequestEpoch: UInt64 = 0
     var alkemioNotificationsLoaderOverride: ((UInt32, String?) async throws -> FfiAlkemioNotificationsPage)?
@@ -565,8 +609,12 @@ public final class MessengerStore {
     private var screenShareAttemptEpoch: UInt64 = 0
     private var incomingCallExpiryTask: Task<Void, Never>?
 
-    private var client: AlkemioClientProtocol?
+    internal var client: AlkemioClientProtocol?
     private var eventSubscription: FfiSubscriptionProtocol?
+
+    internal func injectClientForTesting(_ testClient: AlkemioClientProtocol) {
+        self.client = testClient
+    }
     private var documentEventSubscription: FfiSubscriptionProtocol?
 
     /// Active native Memo document sessions keyed by `documentId` (`WP-COLLAB-1b`).
@@ -1293,6 +1341,9 @@ public final class MessengerStore {
             }
         }
 
+        await releaseAllRoomInterestLeases()
+        resetSpacesAndWopiState()
+
         var remoteRevocationWarning: String?
         if let logoutTask = startLogoutTask() {
             signOutTaskEpoch &+= 1
@@ -1741,6 +1792,9 @@ public final class MessengerStore {
             if activeCall?.roomId == roomId {
                 refreshCallRoomTimeline(for: roomId, countUnreadDelta: !isCallChatActuallyOnScreen)
             }
+            if spaceDiscussion?.roomId == roomId {
+                refreshSpaceDiscussionTimeline(for: roomId)
+            }
             refreshCachedRooms()
         case .outboxUpdated(let roomId):
             if roomId == selectedRoomId {
@@ -1758,6 +1812,9 @@ public final class MessengerStore {
             }
             if activeCall?.roomId == roomId {
                 refreshCallRoomTimeline(for: roomId, countUnreadDelta: false)
+            }
+            if spaceDiscussion?.roomId == roomId {
+                refreshSpaceDiscussionTimeline(for: roomId)
             }
         case .callStateChanged(let roomId, let active):
             if active {
@@ -2720,7 +2777,7 @@ public final class MessengerStore {
     }
 
     public func selectRoom(_ roomId: String, switchToChats: Bool = true) {
-        if switchToChats && isActivitySectionActive {
+        if switchToChats && (isActivitySectionActive || isSpacesSectionActive) {
             selectNavSection(.chats)
         }
         // Clicking a different chat in Column 1 while a call is docked minimizes the call stage
@@ -7641,7 +7698,9 @@ public final class MessengerStore {
         selectedNavSection = section
         showAlkemioNotificationsFeed = (section == .activity)
         if section == .spaces {
-            loadHierarchyScope(scopeId: nil)
+            if spaces.isEmpty && !isLoadingSpaces {
+                Task { await loadSpaces(refreshRemote: true) }
+            }
         } else if section == .activity {
             if alkemioNotifications.isEmpty && !isLoadingAlkemioNotifications {
                 Task { await loadAlkemioNotifications(reset: true) }

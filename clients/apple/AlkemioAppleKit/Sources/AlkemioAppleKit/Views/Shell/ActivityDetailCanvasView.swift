@@ -163,6 +163,39 @@ public struct ActivityDetailCanvasView: View {
             kindBadge(for: item)
             readStatusPill(isRead: item.isRead)
 
+            let briefing = ActivityBriefingSectioning(items: store.alkemioNotifications)
+            if let pos = briefing.queuePosition(for: item.id), !isCompactPhone {
+                HStack(spacing: 6) {
+                    Text("\(pos.index) of \(pos.total)")
+                        .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    let nextId = briefing.nextNeedsYouId(after: item.id)
+                    Button {
+                        Task {
+                            await store.markAlkemioNotificationRead(id: item.id)
+                            if let nextId {
+                                store.selectNotification(nextId, startDwellTimer: true)
+                            }
+                        }
+                    } label: {
+                        Text(
+                            nextId != nil
+                                ? ClarityStrings.activityQueueNext
+                                : ClarityStrings.activityQueueDone
+                        )
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            ClarityTokens.Colors.accent.opacity(0.12),
+                            in: Capsule(style: .circular)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
             Spacer(minLength: 6)
 
             if isCompactPhone {
@@ -323,7 +356,26 @@ public struct ActivityDetailCanvasView: View {
     @ViewBuilder
     private func actionRow(for item: FfiAlkemioNotificationItem) -> some View {
         HStack(spacing: ClarityTokens.Space.s12) {
-            if let target = item.documentTarget, target.kind == .memo {
+            if let requestId = item.targetRequestId, !requestId.isEmpty {
+                primaryActionButton(title: ClarityStrings.activityAcceptInvite, icon: .actionCheck) {
+                    Task {
+                        await store.respondToActivityInvitation(
+                            notificationId: item.id,
+                            requestId: requestId,
+                            eventVerb: "accept"
+                        )
+                    }
+                }
+                secondaryActionButton(title: ClarityStrings.activityDeclineInvite, icon: .actionClose) {
+                    Task {
+                        await store.respondToActivityInvitation(
+                            notificationId: item.id,
+                            requestId: requestId,
+                            eventVerb: "decline"
+                        )
+                    }
+                }
+            } else if let target = item.documentTarget, target.kind == .memo {
                 primaryActionButton(title: ClarityStrings.feedOpenMemo, icon: .docMemo) {
                     store.openNotificationTarget(
                         item,
@@ -344,6 +396,32 @@ public struct ActivityDetailCanvasView: View {
                         openInBrowser: { openURL($0) },
                         forceBrowser: false
                     )
+                }
+                if let url = resolvedUrl(for: item) {
+                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
+                        Task { await store.markAlkemioNotificationRead(id: item.id) }
+                        openURL(url)
+                    }
+                }
+            } else if let roomId = item.targetRoomId, !roomId.isEmpty,
+                      let messageId = item.targetMessageId, !messageId.isEmpty
+            {
+                primaryActionButton(title: ClarityStrings.spacesDiscussion, icon: .navChats) {
+                    Task { await store.openNotificationCommentDeepLink(item) }
+                }
+                if let url = resolvedUrl(for: item) {
+                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
+                        Task { await store.markAlkemioNotificationRead(id: item.id) }
+                        openURL(url)
+                    }
+                }
+            } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                primaryActionButton(title: ClarityStrings.spacesTitle, icon: .navSpaces) {
+                    Task {
+                        await store.markAlkemioNotificationRead(id: item.id)
+                        store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                        await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                    }
                 }
                 if let url = resolvedUrl(for: item) {
                     secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {

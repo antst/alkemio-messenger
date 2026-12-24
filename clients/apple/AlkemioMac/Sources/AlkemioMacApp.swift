@@ -190,6 +190,9 @@ struct AlkemioMacApp: App {
                     store.onOpenWhiteboardWindow = { docId in
                         openWindow(id: "whiteboard", value: docId)
                     }
+                    store.onOpenWopiWindow = { docId in
+                        openWindow(id: "wopi-document", value: docId)
+                    }
                     store.onOpenCallWindow = {
                         openWindow(id: "call")
                     }
@@ -277,6 +280,18 @@ struct AlkemioMacApp: App {
             }
         }
         .defaultSize(width: 1080, height: 760)
+
+        WindowGroup(id: "wopi-document", for: String.self) { $documentId in
+            if let documentId, !documentId.isEmpty {
+                WopiDocumentWindowView(
+                    store: store,
+                    documentId: documentId
+                )
+                .frame(minWidth: 720, minHeight: 540)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+            }
+        }
+        .defaultSize(width: 1120, height: 780)
 
         Window("Call", id: "call") {
             UndockedCallWindowView(store: store)

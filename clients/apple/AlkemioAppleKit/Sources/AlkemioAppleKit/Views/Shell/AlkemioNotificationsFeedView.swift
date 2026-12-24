@@ -236,10 +236,39 @@ public struct AlkemioNotificationsFeedView: View {
             .padding(ClarityTokens.Space.s24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let briefing = ActivityBriefingSectioning(items: displayedItems)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(displayedItems, id: \.id) { item in
-                        notificationRow(item)
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if !briefing.needsYou.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityNeedsYou)
+                        ForEach(briefing.needsYou, id: \.id) { item in
+                            notificationRow(item)
+                        }
+                    }
+
+                    if !briefing.moved.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityMoved)
+                        ForEach(briefing.moved, id: \.id) { item in
+                            notificationRow(item)
+                        }
+                    }
+
+                    if !briefing.stillOpen.isEmpty || !briefing.earlier.isEmpty {
+                        caughtUpDivider
+                    }
+
+                    if !briefing.stillOpen.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityStillOpen)
+                        ForEach(briefing.stillOpen, id: \.id) { item in
+                            notificationRow(item)
+                        }
+                    }
+
+                    if !briefing.earlier.isEmpty {
+                        briefingSectionHeader(ClarityStrings.activityEarlier)
+                        ForEach(briefing.earlier, id: \.id) { item in
+                            notificationRow(item)
+                        }
                     }
 
                     if store.alkemioNotificationsHasMore {
@@ -381,6 +410,57 @@ public struct AlkemioNotificationsFeedView: View {
                 }
                 .foregroundStyle(ClarityTokens.Colors.accent)
                 .padding(.top, 2)
+
+                if let requestId = item.targetRequestId, !requestId.isEmpty, !item.isRead {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task {
+                                await store.respondToActivityInvitation(
+                                    notificationId: item.id,
+                                    requestId: requestId,
+                                    eventVerb: "accept"
+                                )
+                            }
+                        } label: {
+                            Text(ClarityStrings.activityAcceptInvite)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    ClarityTokens.Colors.accent,
+                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Task {
+                                await store.respondToActivityInvitation(
+                                    notificationId: item.id,
+                                    requestId: requestId,
+                                    eventVerb: "decline"
+                                )
+                            }
+                        } label: {
+                            Text(ClarityStrings.activityDeclineInvite)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    ClarityTokens.Colors.surfaceCanvas,
+                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 4)
+                }
             }
         }
         .padding(10)
@@ -453,5 +533,34 @@ public struct AlkemioNotificationsFeedView: View {
                 }
             }
         }
+    }
+
+    private func briefingSectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            .padding(.horizontal, 4)
+            .padding(.top, 4)
+    }
+
+    private var caughtUpDivider: some View {
+        HStack(spacing: 8) {
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
+            HStack(spacing: 4) {
+                ClarityIconView(.actionCheck, size: 11, lineWidth: 2.0)
+                    .foregroundStyle(ClarityTokens.Colors.success)
+                Text(ClarityStrings.activityAllCaughtUp)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    .lineLimit(1)
+            }
+            .fixedSize()
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
+        }
+        .padding(.vertical, 6)
     }
 }

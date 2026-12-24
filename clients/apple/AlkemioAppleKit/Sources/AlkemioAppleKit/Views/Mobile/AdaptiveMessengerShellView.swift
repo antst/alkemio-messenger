@@ -2,9 +2,10 @@ import AlkemioFFI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Compact phone bottom navigation tabs (`Chats`, `Activity`, `Settings`).
+/// Compact phone bottom navigation tabs (`Chats`, `Spaces`, `Activity`, `Settings`).
 public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
     case chats
+    case spaces
     case activity
     case settings
 
@@ -13,7 +14,8 @@ public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .chats: return ClarityStrings.navChats
-        case .activity: return "Activity"
+        case .spaces: return ClarityStrings.navSpaces
+        case .activity: return ClarityStrings.navActivity
         case .settings: return ClarityStrings.navSettings
         }
     }
@@ -21,6 +23,7 @@ public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
     public var icon: ClarityIcon {
         switch self {
         case .chats: return .navChats
+        case .spaces: return .navSpaces
         case .activity: return .navActivity
         case .settings: return .navSettings
         }
@@ -48,6 +51,7 @@ public struct AdaptiveMessengerShellView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedTab: MobileRootTab = .chats
     @State private var compactNavigationPath: [String] = []
+    @State private var compactSpacesPath: [String] = []
     @State private var compactActivityPath: [String] = []
     @State private var localSearchQuery: String = ""
     @State private var longPressedMessage: FfiTimelineItem?
@@ -213,6 +217,19 @@ public struct AdaptiveMessengerShellView: View {
                 onClose: { store.closeWhiteboardSession(documentId: target.id) }
             )
         }
+        .fullScreenCoverIfSupported(
+            item: Binding<IdentifiableDocumentID?>(
+                get: { store.presentedIOSWopiDocId.map(IdentifiableDocumentID.init) },
+                set: { if $0 == nil, let docId = store.presentedIOSWopiDocId { store.closeWopiDocument(documentId: docId) } }
+            )
+        ) { target in
+            WopiDocumentWindowView(
+                store: store,
+                documentId: target.id,
+                isCompactPhone: horizontalSizeClass == .compact,
+                onClose: { store.closeWopiDocument(documentId: target.id) }
+            )
+        }
         .alert(
             ClarityStrings.timelineDeleteMessage,
             isPresented: Binding(
@@ -285,6 +302,35 @@ public struct AdaptiveMessengerShellView: View {
                                     compactPushedTimelineView(roomId: roomId)
                                 }
                         }
+                    case .spaces:
+                        NavigationStack(path: $compactSpacesPath) {
+                            Group {
+                                if store.activeSpaceLensId == nil {
+                                    SpacesSwitcherView(store: store, isCompactPhone: true)
+                                } else {
+                                    SpaceWorkingListView(
+                                        store: store,
+                                        isCompactPhone: true,
+                                        onSelectPost: { post in
+                                            compactSpacesPath = [post.id]
+                                        }
+                                    )
+                                }
+                            }
+                            #if os(iOS)
+                            .toolbar(.hidden, for: .navigationBar)
+                            #endif
+                            .navigationDestination(for: String.self) { _ in
+                                SpaceDetailReaderView(
+                                    store: store,
+                                    isCompactPhone: true,
+                                    onBack: { compactSpacesPath.removeAll() }
+                                )
+                                #if os(iOS)
+                                .toolbar(.hidden, for: .navigationBar)
+                                #endif
+                            }
+                        }
                     case .activity:
                         NavigationStack(path: $compactActivityPath) {
                             AlkemioNotificationsFeedView(
@@ -315,6 +361,7 @@ public struct AdaptiveMessengerShellView: View {
                         compactSettingsTabView
                     }
                     if (selectedTab != .chats || compactNavigationPath.isEmpty)
+                        && (selectedTab != .spaces || compactSpacesPath.isEmpty)
                         && (selectedTab != .activity || compactActivityPath.isEmpty)
                     {
                         compactBottomTabBar
@@ -777,6 +824,20 @@ public struct AdaptiveMessengerShellView: View {
                     Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
 
                     ActivityDetailCanvasView(store: store)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(ClarityTokens.Colors.surfaceCanvas)
+                } else if store.isSpacesSectionActive {
+                    Group {
+                        if store.activeSpaceLensId == nil {
+                            SpacesSwitcherView(store: store, isCompactPhone: false)
+                        } else {
+                            SpaceWorkingListView(store: store, isCompactPhone: false)
+                        }
+                    }
+                    .frame(width: breakpoint.sidebarWidth)
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+
+                    SpaceDetailReaderView(store: store, isCompactPhone: false)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(ClarityTokens.Colors.surfaceCanvas)
                 } else {

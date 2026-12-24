@@ -169,6 +169,7 @@ public struct MessengerShellView: View {
                 }
                 await store.syncChatFoldersFromServer()
                 await store.loadAlkemioNotifications(reset: true)
+                await store.loadSpaces(refreshRemote: true)
             }
         }
     }
@@ -253,6 +254,26 @@ public struct MessengerShellView: View {
                         )
 
                         ActivityDetailCanvasView(store: store)
+                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                            .background(ClarityTokens.Colors.surfaceCanvas)
+                    } else if store.isSpacesSectionActive {
+                        // WP-M7-1b: Spaces Switcher & Scoped Space Lens own Column 2 + Column 3.
+                        Group {
+                            if store.activeSpaceLensId == nil {
+                                SpacesSwitcherView(store: store, isCompactPhone: false)
+                            } else {
+                                SpaceWorkingListView(store: store, isCompactPhone: false)
+                            }
+                        }
+                        .frame(width: sidebarWidth)
+
+                        ClarityPaneResizeHandle(
+                            width: $sidebarWidth,
+                            range: 240...360,
+                            direction: 1
+                        )
+
+                        SpaceDetailReaderView(store: store, isCompactPhone: false)
                             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
                             .background(ClarityTokens.Colors.surfaceCanvas)
                     } else {

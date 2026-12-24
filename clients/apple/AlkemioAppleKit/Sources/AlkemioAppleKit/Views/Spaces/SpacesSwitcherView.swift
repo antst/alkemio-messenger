@@ -1,0 +1,367 @@
+import AlkemioFFI
+import SwiftUI
+
+/// Personal Spaces Switcher (Column 2 on Desktop/iPad, root tab on iPhone).
+///
+/// Strictly personal & action-oriented — zero Space homepages:
+/// 1. `Continue working` (`listContinueWorking(limit: 12)`) — recent posts, responses, memos,
+///    whiteboards, and Collabora Office docs across Spaces.
+/// 2. `Pinned` — local quick-access lens bookmarks (NEVER subscribes to Matrix rooms).
+/// 3. `All my Spaces` — instant paint from `cachedSpaces()`, refreshed from `listMySpaces()`.
+public struct SpacesSwitcherView: View {
+    @Bindable var store: MessengerStore
+    private let isCompactPhone: Bool
+
+    @State private var searchQuery: String = ""
+
+    public init(store: MessengerStore, isCompactPhone: Bool = false) {
+        self.store = store
+        self.isCompactPhone = isCompactPhone
+    }
+
+    private var filteredSpaces: [FfiSpaceSummary] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.spaces }
+        return store.spaces.filter { space in
+            space.displayName.lowercased().contains(q)
+                || (space.parentTitle?.lowercased().contains(q) ?? false)
+                || (space.tagline?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    private var filteredPinned: [FfiSpaceSummary] {
+        filteredSpaces.filter { $0.isPinnedLocal }
+    }
+
+    private var filteredContinueWorking: [FfiContinueWorkingItem] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.continueWorkingItems }
+        return store.continueWorkingItems.filter { item in
+            item.title.lowercased().contains(q)
+                || (item.spaceTitle?.lowercased().contains(q) ?? false)
+        }
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            switcherHeader
+            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+            searchField
+                .padding(.horizontal, ClarityTokens.Space.s12)
+                .padding(.vertical, 8)
+
+            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+            switcherBody
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ClarityTokens.Colors.surfaceSidebar)
+        .task(id: store.sessionEpoch) {
+            if store.spaces.isEmpty && !store.isLoadingSpaces {
+                await store.loadSpaces(refreshRemote: true)
+            }
+        }
+    }
+
+    private var switcherHeader: some View {
+        HStack(spacing: ClarityTokens.Space.s8) {
+            Text(ClarityStrings.spacesTitle)
+                .font(ClarityTokens.Typography.title.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+            Spacer()
+            ClarityIconButton(
+                icon: .statusRefresh,
+                size: 13.5,
+                buttonSize: 26,
+                helpText: "Refresh"
+            ) {
+                Task { await store.loadSpaces(refreshRemote: true) }
+            }
+        }
+        .padding(.horizontal, ClarityTokens.Space.s16)
+        .frame(height: ClarityTokens.Layout.headerHeight)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            ClarityIconView(.actionSearch, size: 13.5, lineWidth: 1.75)
+                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            TextField(ClarityStrings.spacesTitle, text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(ClarityTokens.Typography.secondary.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    ClarityIconView(.actionClose, size: 11, lineWidth: 2)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            ClarityTokens.Colors.surfaceRaised,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var switcherBody: some View {
+        if let err = store.spacesError, store.spaces.isEmpty {
+            VStack(spacing: ClarityTokens.Space.s8) {
+                ClarityIconView(.statusAlert, size: 24, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.warning)
+                Text(err)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                Button("Try Again") {
+                    Task { await store.loadSpaces(refreshRemote: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(ClarityTokens.Space.s24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if store.isLoadingSpaces && store.spaces.isEmpty {
+            VStack(spacing: ClarityTokens.Space.s8) {
+                ProgressView().controlSize(.small)
+                Text("Loading…")
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if store.spaces.isEmpty && store.continueWorkingItems.isEmpty {
+            VStack(spacing: ClarityTokens.Space.s8) {
+                ClarityIconView(.navSpaces, size: 28, lineWidth: 1.5)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                Text(ClarityStrings.spacesEmptyList)
+                    .font(ClarityTokens.Typography.rowTitle.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                Text(ClarityStrings.spacesEmptyNeedsYou)
+                    .font(ClarityTokens.Typography.secondary.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(ClarityTokens.Space.s24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if !filteredContinueWorking.isEmpty {
+                        sectionBlock(title: ClarityStrings.spacesContinueWorking) {
+                            ForEach(filteredContinueWorking, id: \.objectId) { item in
+                                continueWorkingRow(item)
+                            }
+                        }
+                    }
+
+                    if !filteredPinned.isEmpty {
+                        sectionBlock(title: ClarityStrings.spacesPinned) {
+                            ForEach(filteredPinned, id: \.id) { space in
+                                spaceRow(space)
+                            }
+                        }
+                    }
+
+                    if !filteredSpaces.isEmpty {
+                        sectionBlock(title: ClarityStrings.spacesAllMySpaces) {
+                            ForEach(filteredSpaces, id: \.id) { space in
+                                spaceRow(space)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, ClarityTokens.Space.s12)
+                .padding(.vertical, ClarityTokens.Space.s12)
+            }
+        }
+    }
+
+    private func sectionBlock<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title.uppercased())
+                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                .padding(.horizontal, 4)
+            content()
+        }
+    }
+
+    private func continueWorkingRow(_ item: FfiContinueWorkingItem) -> some View {
+        Button {
+            openContinueWorkingItem(item)
+        } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        .fill(ClarityTokens.Colors.surfaceRaised)
+                        .frame(width: 32, height: 32)
+                    ClarityIconView(icon(for: item.kind), size: 15, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(item.title)
+                            .font(ClarityTokens.Typography.rowTitle.font.weight(.medium))
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(1)
+                        if item.isLocalDraft {
+                            Text("Draft")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(ClarityTokens.Colors.warning)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    ClarityTokens.Colors.warning.opacity(0.14),
+                                    in: Capsule(style: .circular)
+                                )
+                        }
+                    }
+                    if let spaceTitle = item.spaceTitle, !spaceTitle.isEmpty {
+                        Text(spaceTitle)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                ClarityIconView(.actionChevronRight, size: 12, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, isCompactPhone ? 10 : 8)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func spaceRow(_ space: FfiSpaceSummary) -> some View {
+        let isSelected = (store.activeSpaceLensId == space.id)
+        return HStack(spacing: 10) {
+            Button {
+                Task { await store.selectSpaceLens(space.id) }
+            } label: {
+                HStack(spacing: 10) {
+                    AvatarView(
+                        monogram: space.avatarMonogram,
+                        colorIndex: space.avatarColorIndex,
+                        avatarMxc: nil,
+                        size: isCompactPhone ? 40 : 34,
+                        store: store
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let parent = space.parentTitle, !parent.isEmpty {
+                            Text(parent)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                .lineLimit(1)
+                        }
+                        Text(space.displayName)
+                            .font(ClarityTokens.Typography.rowTitle.font.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if let stage = space.currentStageName, !stage.isEmpty {
+                                Text(stage)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(ClarityTokens.Colors.accent)
+                                    .lineLimit(1)
+                            }
+                            if let count = space.memberCount, count > 0 {
+                                Text("\(count) \(count == 1 ? "member" : "members")")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                store.togglePinSpace(space.id)
+            } label: {
+                ClarityIconView(.actionPin, size: 13.5, lineWidth: 1.75)
+                    .foregroundStyle(
+                        space.isPinnedLocal
+                            ? ClarityTokens.Colors.accent
+                            : ClarityTokens.Colors.textTertiary
+                    )
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(space.isPinnedLocal ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin)
+            .accessibilityLabel(space.isPinnedLocal ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, isCompactPhone ? 10 : 8)
+        .background(
+            isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                .strokeBorder(
+                    isSelected ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator,
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private func icon(for kind: FfiWorkObjectKind) -> ClarityIcon {
+        switch kind {
+        case .post, .response: return .navSpaces
+        case .memo: return .docMemo
+        case .whiteboard: return .docWhiteboard
+        case .officeDoc: return .docOfficeText
+        case .space: return .navSpaces
+        }
+    }
+
+    private func openContinueWorkingItem(_ item: FfiContinueWorkingItem) {
+        switch item.kind {
+        case .memo:
+            store.openDocument(id: item.objectId, kind: .memo, title: item.title)
+        case .whiteboard:
+            store.openDocument(id: item.objectId, kind: .whiteboard, title: item.title)
+        case .officeDoc:
+            Task {
+                await store.openWopiDocument(documentId: item.objectId)
+            }
+        case .space:
+            Task { await store.selectSpaceLens(item.objectId) }
+        case .post, .response:
+            if let spaceId = item.spaceId {
+                Task { await store.selectSpaceLens(spaceId, initialPostId: item.objectId) }
+            }
+        }
+    }
+}
