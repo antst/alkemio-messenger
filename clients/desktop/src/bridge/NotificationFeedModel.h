@@ -76,6 +76,7 @@ public:
     void setUnreadCount(int count);
     void markIdsReadLocally(const QStringList &ids);
     void markIdsUnreadLocally(const QStringList &ids);
+    void markRequestRespondedLocally(const QString &requestId);
     void clear();
     QStringList allUnreadIds() const;
 
@@ -104,6 +105,7 @@ private:
     QVector<AlkemioNotificationItemDto> m_visibleItems;
     QVariantList m_briefingEntries;
     QStringList m_needsYouIds;
+    QSet<QString> m_respondedRequestIds;
     int m_unreadCount = 0;
     QString m_endCursor;
     bool m_hasNextPage = false;

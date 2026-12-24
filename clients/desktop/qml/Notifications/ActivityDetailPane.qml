@@ -29,20 +29,22 @@ Rectangle {
     readonly property string targetSpaceId: (hasSelection && item.targetSpaceId) ? String(item.targetSpaceId) : ""
     readonly property string targetPostId: (hasSelection && item.targetPostId) ? String(item.targetPostId) : ""
     readonly property string targetRequestId: (hasSelection && item.targetRequestId) ? String(item.targetRequestId) : ""
+    readonly property bool isSpaceInvitation:
+        Boolean(hasSelection && targetRequestId.length > 0 && targetSpaceId.length > 0 && item.isInvitation)
     readonly property var requestEvents: (hasSelection && item.requestAvailableEvents) ? item.requestAvailableEvents : []
     readonly property string acceptEventVerb: {
         for (let i = 0; i < requestEvents.length; ++i) {
             const ev = String(requestEvents[i])
             if (ev.toLowerCase().indexOf("accept") >= 0) return ev
         }
-        return "accept"
+        return "ACCEPT"
     }
     readonly property string declineEventVerb: {
         for (let i = 0; i < requestEvents.length; ++i) {
             const ev = String(requestEvents[i])
-            if (ev.toLowerCase().indexOf("decline") >= 0 || ev.toLowerCase().indexOf("reject") >= 0) return ev
+            if (ev.toLowerCase().indexOf("reject") >= 0 || ev.toLowerCase().indexOf("cancel") >= 0) return ev
         }
-        return "decline"
+        return "REJECT"
     }
     readonly property bool hasCommentDeepLink: targetRoomId.length > 0 && targetMessageId.length > 0
     readonly property int queueIndex: (appController && appController.activityQueueIndex !== undefined) ? appController.activityQueueIndex : -1
@@ -179,6 +181,7 @@ Rectangle {
                         objectName: "activityQueueNextBtn"
                         variant: "secondary"
                         implicitHeight: 28
+                        enabled: root.queueIndex < 0 || (root.queueIndex + 1 < root.queueTotal)
                         text: ClarityStrings.activityQueueNext
                         onClicked: if (root.appController && typeof root.appController.activityQueueNext === "function") {
                             root.appController.activityQueueNext()
@@ -506,10 +509,10 @@ Rectangle {
                                 Layout.topMargin: ClarityTokens.space_s4
                                 spacing: ClarityTokens.space_s8
 
-                                // Inline Accept / Decline for Space Invitations (exact `request_available_events` verb)
+                                // Inline Accept / Decline for Space Invitations (exact ACCEPT / REJECT verb)
                                 ClarityButton {
                                     objectName: "activityDetailAcceptInviteBtn"
-                                    visible: root.targetRequestId.length > 0
+                                    visible: root.isSpaceInvitation
                                     variant: "primary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.actionCheck
@@ -522,7 +525,7 @@ Rectangle {
 
                                 ClarityButton {
                                     objectName: "activityDetailDeclineInviteBtn"
-                                    visible: root.targetRequestId.length > 0
+                                    visible: root.isSpaceInvitation
                                     variant: "secondary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.actionClose
@@ -552,7 +555,7 @@ Rectangle {
                                 ClarityButton {
                                     objectName: "activityDetailPrimaryBtn"
                                     visible: root.targetType !== "none"
-                                    variant: root.targetRequestId.length > 0 ? "secondary" : "primary"
+                                    variant: root.isSpaceInvitation ? "secondary" : "primary"
                                     implicitHeight: 38
                                     iconSource: root.primaryActionIcon
                                     text: root.primaryActionLabel

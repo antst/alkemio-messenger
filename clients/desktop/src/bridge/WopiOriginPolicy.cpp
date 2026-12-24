@@ -28,10 +28,15 @@ bool isLoopbackHost(const QString &host) {
            lower == QLatin1String("::1");
 }
 
+bool isLoopbackHttpUrl(const QUrl &url) {
+    return url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0 &&
+           isLoopbackHost(url.host());
+}
+
 } // namespace
 
 bool WopiOriginPolicy::isValidEditorUrl(const QUrl &url) {
-    if (!url.isValid() || url.isRelative() || url.host().isEmpty()) {
+    if (!url.isValid() || url.isRelative() || url.host().isEmpty() || !url.userInfo().isEmpty()) {
         return false;
     }
     const QString scheme = url.scheme().toLower();
@@ -49,11 +54,11 @@ WopiNavigationAction WopiOriginPolicy::classifyNavigation(const QUrl &editorUrl,
     if (!isValidEditorUrl(editorUrl) || !targetUrl.isValid() || targetUrl.isRelative()) {
         return WopiNavigationAction::Block;
     }
-    const QString targetScheme = targetUrl.scheme().toLower();
-    if (targetScheme != QLatin1String("https") && targetScheme != QLatin1String("http")) {
+    if (!targetUrl.userInfo().isEmpty() || targetUrl.host().isEmpty()) {
         return WopiNavigationAction::Block;
     }
-    if (targetUrl.host().isEmpty()) {
+    const QString targetScheme = targetUrl.scheme().toLower();
+    if (targetScheme != QLatin1String("https") && targetScheme != QLatin1String("http")) {
         return WopiNavigationAction::Block;
     }
 
@@ -65,8 +70,11 @@ WopiNavigationAction WopiOriginPolicy::classifyNavigation(const QUrl &editorUrl,
         return WopiNavigationAction::AllowInWebView;
     }
     // External web links must open in the OS browser — never navigate the isolated WOPI WebView away.
-    // Disallow plain http external links except loopback dev hosts.
-    if (targetScheme == QLatin1String("https") || isLoopbackHost(targetUrl.host())) {
+    // Loopback http:// external links are permitted ONLY when the editor itself is a loopback http:// dev URL.
+    if (targetScheme == QLatin1String("https")) {
+        return WopiNavigationAction::OpenExternalBrowser;
+    }
+    if (isLoopbackHttpUrl(targetUrl) && isLoopbackHttpUrl(editorUrl)) {
         return WopiNavigationAction::OpenExternalBrowser;
     }
     return WopiNavigationAction::Block;
@@ -84,16 +92,24 @@ QString WopiOriginPolicy::originDisplayHost(const QUrl &editorUrl) {
     return editorUrl.host();
 }
 
+bool WopiOriginPolicy::shouldReloadNow(std::int64_t expiresAtMs, std::int64_t nowMs) {
+    if (expiresAtMs <= 0 || nowMs <= 0) {
+        return false;
+    }
+    constexpr std::int64_t kJitterGraceMs = 5'000;
+    return (expiresAtMs - nowMs) <= (kRefreshLeadMs + kJitterGraceMs);
+}
+
 std::int64_t WopiOriginPolicy::computeRefreshDelayMs(std::int64_t expiresAtMs,
                                                      std::int64_t nowMs) {
     if (expiresAtMs <= 0 || nowMs <= 0) {
         return 0;
     }
-    constexpr std::int64_t kLeadMs = 60'000;
-    constexpr std::int64_t kMinDelayMs = 5'000;
-    constexpr std::int64_t kMaxDelayMs = 3'600'000;
-    const std::int64_t remaining = expiresAtMs - nowMs - kLeadMs;
-    return qBound(kMinDelayMs, remaining, kMaxDelayMs);
+    const std::int64_t remainingUntilLead = expiresAtMs - nowMs - kRefreshLeadMs;
+    if (remainingUntilLead > kMaxTimerChunkMs) {
+        return kMaxTimerChunkMs;
+    }
+    return qMax(kMinRefreshBackoffMs, remainingUntilLead);
 }
 
 } // namespace alkemio::bridge

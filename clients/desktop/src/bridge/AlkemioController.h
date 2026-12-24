@@ -12,6 +12,7 @@
 #include "bridge/TimelineModel.h"
 #include "bridge/WhiteboardDocumentController.h"
 #include "bridge/WopiDocumentController.h"
+#include "bridge/DocumentDiscussionController.h"
 #include "calls/CallVideoSurface.h"
 #include "calls/LocalCameraCapture.h"
 #include "platform/MediaDeviceManager.h"
@@ -164,7 +165,9 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QString activeSpaceStageId READ activeSpaceStageId NOTIFY spaceScopeChanged)
     Q_PROPERTY(QVariantList spaceVisibleStages READ spaceVisibleStages NOTIFY activeSpaceChanged)
     Q_PROPERTY(QVariantList spacePosts READ spacePosts NOTIFY spacePostsChanged)
+    Q_PROPERTY(bool spacePostsHasNextPage READ spacePostsHasNextPage NOTIFY spacePostsChanged)
     Q_PROPERTY(QVariantList spaceMembers READ spaceMembers NOTIFY spaceMembersChanged)
+    Q_PROPERTY(bool spaceMembersHasNextPage READ spaceMembersHasNextPage NOTIFY spaceMembersChanged)
     Q_PROPERTY(QVariantList spaceActivity READ spaceActivity NOTIFY spaceActivityChanged)
     Q_PROPERTY(QString activePostId READ activePostId NOTIFY activePostChanged)
     Q_PROPERTY(QVariantMap activePostDetail READ activePostDetail NOTIFY activePostChanged)
@@ -172,6 +175,8 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool spaceWelcomeVisible READ spaceWelcomeVisible NOTIFY spaceWelcomeChanged)
     Q_PROPERTY(bool spaceReviewMode READ spaceReviewMode NOTIFY spaceReviewChanged)
     Q_PROPERTY(QVariantList activePostResponses READ activePostResponses NOTIFY spaceReviewChanged)
+    Q_PROPERTY(bool postResponsesHasNextPage READ postResponsesHasNextPage NOTIFY spaceReviewChanged)
+    Q_PROPERTY(QVariantList activityOpenPolls READ activityOpenPolls NOTIFY activityOpenPollsChanged)
     Q_PROPERTY(QString activeResponseId READ activeResponseId NOTIFY spaceReviewChanged)
     Q_PROPERTY(QVariantMap activeResponseDetail READ activeResponseDetail NOTIFY spaceReviewChanged)
     Q_PROPERTY(int activeResponseIndex READ activeResponseIndex NOTIFY spaceReviewChanged)
@@ -503,6 +508,7 @@ public:
     Q_INVOKABLE QObject *documentController(const QString &documentId) const;
     Q_INVOKABLE QString documentKind(const QString &documentId) const;
     Q_INVOKABLE QString documentDiscussionRoomId(const QString &documentId) const;
+    Q_INVOKABLE QObject *documentDiscussionController(const QString &documentId) const;
     Q_INVOKABLE QStringList openDocumentIds() const;
     Q_INVOKABLE bool hasUnsavedOpenDocuments() const;
     Q_INVOKABLE void closeDocumentWindow(const QString &documentId);
@@ -533,7 +539,9 @@ public:
     QString activeSpaceStageId() const { return m_activeSpaceStageId; }
     QVariantList spaceVisibleStages() const { return m_spaceVisibleStages; }
     QVariantList spacePosts() const { return m_spacePosts; }
+    bool spacePostsHasNextPage() const { return m_spacePostsHasNextPage; }
     QVariantList spaceMembers() const { return m_spaceMembers; }
+    bool spaceMembersHasNextPage() const { return m_spaceMembersHasNextPage; }
     QVariantList spaceActivity() const { return m_spaceActivity; }
     QString activePostId() const { return m_activePostId; }
     QVariantMap activePostDetail() const { return m_activePostDetail; }
@@ -542,6 +550,8 @@ public:
     bool spaceWelcomeVisible() const { return m_spaceWelcomeVisible; }
     bool spaceReviewMode() const { return m_spaceReviewMode; }
     QVariantList activePostResponses() const { return m_activePostResponses; }
+    bool postResponsesHasNextPage() const { return m_postResponsesHasNextPage; }
+    QVariantList activityOpenPolls() const { return m_activityOpenPolls; }
     QString activeResponseId() const { return m_activeResponseId; }
     QVariantMap activeResponseDetail() const { return m_activeResponseDetail; }
     int activeResponseIndex() const;
@@ -613,6 +623,10 @@ public:
     Q_INVOKABLE void returnToPreviousContext();
     Q_INVOKABLE void clearReturnTarget();
     Q_INVOKABLE void searchSpaceMembers(const QString &terms);
+    Q_INVOKABLE void loadMoreSpacePosts();
+    Q_INVOKABLE void loadMorePostResponses();
+    Q_INVOKABLE void loadMoreSpaceMembers();
+    Q_INVOKABLE void seedActivityStillOpenForDemo();
 
 signals:
     void authStateChanged();
@@ -670,6 +684,7 @@ signals:
     void spaceUpdatesSendFinished(bool ok);
     void returnTargetChanged();
     void pollVoteFinished(const QString &postId, bool ok);
+    void activityOpenPollsChanged();
 
 private:
     void setAuthState(const QString &state);
@@ -704,8 +719,10 @@ private:
     void rebuildPinnedSpaces();
     void refreshContinueWorking();
     void fetchActiveSpaceDetail(const QString &spaceId);
-    void fetchActiveSpacePosts();
-    void fetchActiveSpaceMembers(const QString &terms = QString());
+    void fetchActiveSpacePosts(bool loadMore = false);
+    void fetchActiveSpaceMembers(const QString &terms = QString(), bool loadMore = false);
+    void fetchPostResponses(const QString &postId, bool loadMore = false);
+    void refreshActivityOpenPolls();
     void fetchActiveSpaceActivity();
     void loadSpaceLensState(const QString &spaceId);
     void persistSpaceLensState(std::optional<qint64> welcomedAtMs = std::nullopt);
@@ -849,6 +866,7 @@ private:
     QHash<QString, WhiteboardDocumentController *> m_whiteboardControllers;
     QHash<QString, WopiDocumentController *> m_wopiControllers;
     QHash<QString, QString> m_documentDiscussionRoomIds;
+    QHash<QString, DocumentDiscussionController *> m_documentDiscussionControllers;
 
     // WP-M7 state
     QVariantList m_mySpaces;
@@ -857,11 +875,19 @@ private:
     QString m_activeSpaceLensId;
     QVariantMap m_activeSpaceDetail;
     QVariantMap m_activeSpaceLensState;
+    bool m_lensStateLoaded = false;
+    std::uint64_t m_lensStateGen = 0;
+    bool m_pendingCommentDeepLink = false;
     QString m_spaceScope = QStringLiteral("all");
     QString m_activeSpaceStageId;
     QVariantList m_spaceVisibleStages;
     QVariantList m_spacePosts;
+    QString m_spacePostsEndCursor;
+    bool m_spacePostsHasNextPage = false;
     QVariantList m_spaceMembers;
+    QString m_spaceMembersTerms;
+    QString m_spaceMembersEndCursor;
+    bool m_spaceMembersHasNextPage = false;
     QVariantList m_spaceActivity;
     QString m_activePostId;
     QVariantMap m_activePostDetail;
@@ -869,6 +895,9 @@ private:
     bool m_spaceWelcomeVisible = false;
     bool m_spaceReviewMode = false;
     QVariantList m_activePostResponses;
+    QString m_postResponsesEndCursor;
+    bool m_postResponsesHasNextPage = false;
+    QVariantList m_activityOpenPolls;
     QString m_activeResponseId;
     QVariantMap m_activeResponseDetail;
     bool m_spacesLoading = false;

@@ -513,66 +513,51 @@ Rectangle {
             Layout.fillHeight: true
             spacing: 0
 
-            // Scope Chips Strip: All | Needs you | Posts | Docs | Updates
-            Item {
+            // Scope Chips Strip: wrapping Flow so ALL 5 chips fit cleanly with ZERO mid-word clipping!
+            Rectangle {
                 visible: !root.inReviewMode
                 Layout.fillWidth: true
-                Layout.preferredHeight: 42
+                Layout.preferredHeight: scopeChipsFlow.implicitHeight + ClarityTokens.space_s16
+                color: "transparent"
 
-                Flickable {
-                    id: scopeChipsFlick
-                    anchors.fill: parent
+                Flow {
+                    id: scopeChipsFlow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
                     anchors.leftMargin: ClarityTokens.space_s12
                     anchors.rightMargin: ClarityTokens.space_s12
-                    clip: true
-                    contentWidth: scopeChipsRow.implicitWidth
-                    contentHeight: height
-                    flickableDirection: Flickable.HorizontalFlick
-                    boundsBehavior: Flickable.StopAtBounds
+                    spacing: ClarityTokens.space_s4
 
-                    WheelHandler {
-                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                        onWheel: (wheel) => {
-                            root.scrollFlickHorizontal(scopeChipsFlick, wheel.angleDelta.x, wheel.angleDelta.y)
-                            wheel.accepted = true
-                        }
+                    ClarityPill {
+                        objectName: "spaceScopeAll"
+                        text: ClarityStrings.spacesScopeAll
+                        selected: root.currentScope === "all"
+                        onClicked: if (root.appController) root.appController.setSpaceScope("all")
                     }
-
-                    Row {
-                        id: scopeChipsRow
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: ClarityTokens.space_s4
-
-                        ClarityPill {
-                            objectName: "spaceScopeAll"
-                            text: ClarityStrings.spacesScopeAll
-                            selected: root.currentScope === "all"
-                            onClicked: if (root.appController) root.appController.setSpaceScope("all")
-                        }
-                        ClarityPill {
-                            objectName: "spaceScopeNeedsYou"
-                            text: ClarityStrings.spacesScopeNeedsYou
-                            selected: root.currentScope === "needs_you"
-                            onClicked: if (root.appController) root.appController.setSpaceScope("needs_you")
-                        }
-                        ClarityPill {
-                            objectName: "spaceScopePosts"
-                            text: ClarityStrings.spacesScopePosts
-                            selected: root.currentScope === "posts"
-                            onClicked: if (root.appController) root.appController.setSpaceScope("posts")
-                        }
-                        ClarityPill {
-                            objectName: "spaceScopeDocs"
-                            text: ClarityStrings.spacesScopeDocs
-                            selected: root.currentScope === "docs"
-                            onClicked: if (root.appController) root.appController.setSpaceScope("docs")
-                        }
-                        ClarityPill {
-                            objectName: "spaceScopeUpdates"
-                            text: ClarityStrings.spacesScopeUpdates
-                            selected: root.currentScope === "updates"
-                            onClicked: if (root.appController) root.appController.setSpaceScope("updates")
-                        }
+                    ClarityPill {
+                        objectName: "spaceScopeNeedsYou"
+                        text: ClarityStrings.spacesScopeNeedsYou
+                        selected: root.currentScope === "needs_you"
+                        onClicked: if (root.appController) root.appController.setSpaceScope("needs_you")
+                    }
+                    ClarityPill {
+                        objectName: "spaceScopePosts"
+                        text: ClarityStrings.spacesScopePosts
+                        selected: root.currentScope === "posts"
+                        onClicked: if (root.appController) root.appController.setSpaceScope("posts")
+                    }
+                    ClarityPill {
+                        objectName: "spaceScopeDocs"
+                        text: ClarityStrings.spacesScopeDocs
+                        selected: root.currentScope === "docs"
+                        onClicked: if (root.appController) root.appController.setSpaceScope("docs")
+                    }
+                    ClarityPill {
+                        objectName: "spaceScopeUpdates"
+                        text: ClarityStrings.spacesScopeUpdates
+                        selected: root.currentScope === "updates"
+                        onClicked: if (root.appController) root.appController.setSpaceScope("updates")
                     }
                 }
 
@@ -585,54 +570,96 @@ Rectangle {
                 }
             }
 
-            // Stage selector strip (skips `is_hidden` stages)
+            // Full-width Stage Selector Dropdown (skips `is_hidden` stages, ZERO mid-word clipping!)
             Item {
                 visible: !root.inReviewMode && root.currentScope !== "updates" && root.visibleStages.length > 0
                 Layout.fillWidth: true
-                Layout.preferredHeight: 38
+                Layout.preferredHeight: 42
 
-                Flickable {
-                    id: stageChipsFlick
-                    anchors.fill: parent
+                readonly property string activeStageDisplayText: {
+                    if (!root.activeStageId || root.activeStageId.length === 0) {
+                        return ClarityStrings.spacesAllStages
+                    }
+                    for (let i = 0; i < root.visibleStages.length; ++i) {
+                        const st = root.visibleStages[i]
+                        if (st && String(st.id) === root.activeStageId) {
+                            const base = st.name ? String(st.name) : ClarityStrings.spacesAllStages
+                            return st.is_current ? (base + " · " + ClarityStrings.spacesCurrentStage) : base
+                        }
+                    }
+                    return ClarityStrings.spacesAllStages
+                }
+
+                Rectangle {
+                    id: stageDropdownBtn
+                    objectName: "spaceStageDropdownBtn"
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
                     anchors.leftMargin: ClarityTokens.space_s12
                     anchors.rightMargin: ClarityTokens.space_s12
-                    clip: true
-                    contentWidth: stageChipsRow.implicitWidth
-                    contentHeight: height
-                    flickableDirection: Flickable.HorizontalFlick
-                    boundsBehavior: Flickable.StopAtBounds
+                    height: 30
+                    radius: ClarityTokens.radius_r6
+                    color: stageDropHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
+                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    border.color: root.activeStageId.length > 0 ? ClarityTokens.accent : ClarityTokens.separator
 
-                    WheelHandler {
-                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                        onWheel: (wheel) => {
-                            root.scrollFlickHorizontal(stageChipsFlick, wheel.angleDelta.x, wheel.angleDelta.y)
-                            wheel.accepted = true
+                    HoverHandler { id: stageDropHover }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: ClarityTokens.space_s8
+                        anchors.rightMargin: ClarityTokens.space_s8
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityIcon {
+                            iconUrl: ClarityIcons.spacesStage
+                            size: 13
+                            color: root.activeStageId.length > 0 ? ClarityTokens.accent : ClarityTokens.textSecondary
+                        }
+
+                        Text {
+                            objectName: "spaceStageDropdownLabel"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: parent.parent.parent.activeStageDisplayText
+                            color: root.activeStageId.length > 0 ? ClarityTokens.accent : ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            font.weight: Font.Medium
+                            elide: Text.ElideRight
+                        }
+
+                        ClarityIcon {
+                            iconUrl: ClarityIcons.actionChevronDown
+                            size: 13
+                            color: ClarityTokens.textSecondary
                         }
                     }
 
-                    Row {
-                        id: stageChipsRow
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: ClarityTokens.space_s4
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: stageSelectorMenu.popup(0, stageDropdownBtn.height + 2)
+                    }
 
-                        ClarityPill {
-                            objectName: "spaceStageAll"
+                    Menu {
+                        id: stageSelectorMenu
+                        width: stageDropdownBtn.width
+
+                        MenuItem {
                             text: ClarityStrings.spacesAllStages
-                            selected: root.activeStageId.length === 0
-                            onClicked: if (root.appController) root.appController.setSpaceStageId("")
+                            onTriggered: if (root.appController) root.appController.setSpaceStageId("")
                         }
 
                         Repeater {
                             model: root.visibleStages
 
-                            ClarityPill {
+                            MenuItem {
                                 required property var modelData
                                 readonly property string sid: modelData.id ? String(modelData.id) : ""
-                                objectName: "spaceStage_" + sid
                                 text: (modelData.name ? String(modelData.name) : "") +
                                       (modelData.is_current ? (" · " + ClarityStrings.spacesCurrentStage) : "")
-                                selected: root.activeStageId === sid
-                                onClicked: if (root.appController) root.appController.setSpaceStageId(sid)
+                                onTriggered: if (root.appController) root.appController.setSpaceStageId(sid)
                             }
                         }
                     }
@@ -700,6 +727,21 @@ Rectangle {
                 boundsBehavior: Flickable.StopAtBounds
 
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                footer: Item {
+                    visible: Boolean(root.appController && root.appController.postResponsesHasNextPage)
+                    width: ListView.view ? ListView.view.width : 0
+                    height: visible ? 44 : 0
+
+                    ClarityButton {
+                        objectName: "spacesLoadMoreResponsesBtn"
+                        anchors.centerIn: parent
+                        variant: "secondary"
+                        implicitHeight: 30
+                        text: qsTr("Load more")
+                        onClicked: if (root.appController) root.appController.loadMorePostResponses()
+                    }
+                }
 
                 delegate: Item {
                     required property var modelData
@@ -773,6 +815,21 @@ Rectangle {
                 boundsBehavior: Flickable.StopAtBounds
 
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                footer: Item {
+                    visible: Boolean(root.appController && root.appController.spacePostsHasNextPage)
+                    width: ListView.view ? ListView.view.width : 0
+                    height: visible ? 44 : 0
+
+                    ClarityButton {
+                        objectName: "spacesLoadMorePostsBtn"
+                        anchors.centerIn: parent
+                        variant: "secondary"
+                        implicitHeight: 30
+                        text: qsTr("Load more")
+                        onClicked: if (root.appController) root.appController.loadMoreSpacePosts()
+                    }
+                }
 
                 delegate: Item {
                     required property var modelData

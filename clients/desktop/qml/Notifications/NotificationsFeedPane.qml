@@ -85,7 +85,8 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    text: ClarityStrings.feedTitle
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.navActivity
                     color: ClarityTokens.textPrimary
                     font.pixelSize: ClarityTokens.fontSize_title
                     font.weight: ClarityTokens.fontWeight_title
@@ -219,6 +220,209 @@ Rectangle {
 
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+                // Inline Open Poll card in Activity Needs You (inline select + explicit Submit!)
+                header: Item {
+                    id: inlinePollHeader
+                    readonly property var openPolls: (root.appController && root.appController.activityOpenPolls)
+                                                     ? root.appController.activityOpenPolls : []
+                    readonly property var firstPollPost: openPolls.length > 0 ? openPolls[0] : null
+                    readonly property var pollObj: (firstPollPost && firstPollPost.poll) ? firstPollPost.poll : null
+                    readonly property string pollPostId: (firstPollPost && firstPollPost.id) ? String(firstPollPost.id) : ""
+                    readonly property bool showInlinePoll:
+                        Boolean(pollObj && pollObj.status === "open" &&
+                                (!root.feedModel || root.feedModel.filter === "all" || root.feedModel.filter === "unread"))
+                    property var selectedIds: []
+                    property bool submitting: false
+
+                    function toggleOption(oid) {
+                        if (!pollObj || pollObj.status === "closed") return
+                        const idStr = String(oid)
+                        const allowsMulti = Boolean(pollObj.allows_multiple)
+                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
+                                     ? Number(pollObj.max_choices) : (allowsMulti ? 999 : 1)
+                        const next = selectedIds.slice()
+                        const idx = next.indexOf(idStr)
+                        if (idx >= 0) {
+                            next.splice(idx, 1)
+                            selectedIds = next
+                            return
+                        }
+                        if (!allowsMulti || maxC === 1) {
+                            selectedIds = [idStr]
+                            return
+                        }
+                        if (next.length >= maxC) return
+                        next.push(idStr)
+                        selectedIds = next
+                    }
+
+                    readonly property bool canSubmit: {
+                        if (!pollObj || pollObj.status === "closed" || submitting) return false
+                        const minC = (pollObj.min_choices !== undefined && Number(pollObj.min_choices) > 0) ? Number(pollObj.min_choices) : 1
+                        const allowsMulti = Boolean(pollObj.allows_multiple)
+                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
+                                     ? Number(pollObj.max_choices) : (allowsMulti ? 999 : 1)
+                        const effMax = allowsMulti ? maxC : 1
+                        return selectedIds.length >= minC && selectedIds.length <= effMax
+                    }
+
+                    Connections {
+                        target: root.appController
+                        ignoreUnknownSignals: true
+                        function onPollVoteFinished(pid, ok) {
+                            if (pid === inlinePollHeader.pollPostId) {
+                                inlinePollHeader.submitting = false
+                            }
+                        }
+                    }
+
+                    width: ListView.view ? ListView.view.width : 300
+                    height: showInlinePoll ? (inlinePollBox.implicitHeight + ClarityTokens.space_s12) : 0
+                    visible: showInlinePoll
+
+                    Rectangle {
+                        id: inlinePollBox
+                        objectName: "activityInlinePollCard"
+                        x: ClarityTokens.space_s8
+                        width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                        implicitHeight: inlinePollCol.implicitHeight + ClarityTokens.space_s20
+                        radius: ClarityTokens.radius_r10
+                        color: ClarityTokens.surfaceRaised
+                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                        border.color: ClarityTokens.separator
+
+                        ColumnLayout {
+                            id: inlinePollCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+
+                                ClarityIcon {
+                                    iconUrl: ClarityIcons.spacesPoll
+                                    size: 13
+                                    color: ClarityTokens.accent
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: (inlinePollHeader.firstPollPost && inlinePollHeader.firstPollPost.space_title)
+                                          ? (ClarityStrings.activityNeedsYou + " · " + String(inlinePollHeader.firstPollPost.space_title))
+                                          : ClarityStrings.activityNeedsYou
+                                    color: ClarityTokens.accent
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: (inlinePollHeader.firstPollPost && inlinePollHeader.firstPollPost.title)
+                                      ? String(inlinePollHeader.firstPollPost.title) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.DemiBold
+                                wrapMode: Text.Wrap
+                            }
+
+                            Repeater {
+                                model: (inlinePollHeader.pollObj && inlinePollHeader.pollObj.options)
+                                       ? inlinePollHeader.pollObj.options : []
+
+                                Rectangle {
+                                    required property var modelData
+                                    readonly property string oid: modelData.id ? String(modelData.id) : ""
+                                    readonly property bool chosen: inlinePollHeader.selectedIds.indexOf(oid) >= 0
+
+                                    objectName: "activityInlinePollOpt_" + oid
+                                    Layout.fillWidth: true
+                                    implicitHeight: 30
+                                    radius: ClarityTokens.radius_r6
+                                    color: chosen ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceCanvas
+                                    border.width: chosen ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
+                                    border.color: chosen ? ClarityTokens.accent : ClarityTokens.separator
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: ClarityTokens.space_s8
+                                        anchors.rightMargin: ClarityTokens.space_s8
+                                        spacing: ClarityTokens.space_s8
+
+                                        Rectangle {
+                                            width: 14
+                                            height: 14
+                                            radius: (inlinePollHeader.pollObj && inlinePollHeader.pollObj.allows_multiple) ? 3 : 7
+                                            color: chosen ? ClarityTokens.accent : "transparent"
+                                            border.width: 1.5
+                                            border.color: chosen ? ClarityTokens.accent : ClarityTokens.textTertiary
+
+                                            ClarityIcon {
+                                                visible: chosen
+                                                anchors.centerIn: parent
+                                                iconUrl: ClarityIcons.actionCheck
+                                                size: 9
+                                                color: ClarityTokens.textOnAccent
+                                            }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: modelData.value ? String(modelData.value) : ""
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: inlinePollHeader.toggleOption(oid)
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: (inlinePollHeader.pollObj && inlinePollHeader.pollObj.my_votes && inlinePollHeader.pollObj.my_votes.length > 0)
+                                          ? ClarityStrings.spacesPollVoted
+                                          : qsTr("Choose %1–%2")
+                                                .arg(inlinePollHeader.pollObj ? (inlinePollHeader.pollObj.min_choices || 1) : 1)
+                                                .arg(inlinePollHeader.pollObj ? (inlinePollHeader.pollObj.max_choices || 1) : 1)
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                }
+
+                                ClarityButton {
+                                    objectName: "activityInlinePollSubmitBtn"
+                                    variant: "primary"
+                                    implicitHeight: 28
+                                    enabled: inlinePollHeader.canSubmit
+                                    text: ClarityStrings.spacesPollSubmit
+                                    onClicked: if (root.appController && inlinePollHeader.canSubmit) {
+                                        inlinePollHeader.submitting = true
+                                        root.appController.submitPollVote(inlinePollHeader.pollPostId, inlinePollHeader.selectedIds)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 delegate: Item {
                     id: briefDelegate
                     required property var modelData
@@ -227,20 +431,27 @@ Rectangle {
                     readonly property bool isSelected: entryType === "item" && root.selectedNotificationId === nid
                     readonly property bool isRead: Boolean(modelData && modelData.isRead)
                     readonly property string reqId: modelData && modelData.targetRequestId ? String(modelData.targetRequestId) : ""
+                    readonly property string targetSpaceId: modelData && modelData.targetSpaceId ? String(modelData.targetSpaceId) : ""
+                    readonly property bool isSpaceInvitation: {
+                        if (reqId.length === 0 || targetSpaceId.length === 0 || !modelData) return false
+                        const kindLower = modelData.kind ? String(modelData.kind).toLowerCase() : ""
+                        const catLower = modelData.category ? String(modelData.category).toLowerCase() : ""
+                        return kindLower.indexOf("invit") >= 0 || catLower.indexOf("invit") >= 0
+                    }
                     readonly property var reqEvents: (modelData && modelData.requestAvailableEvents) ? modelData.requestAvailableEvents : []
                     readonly property string acceptVerb: {
                         for (let i = 0; i < reqEvents.length; ++i) {
                             const ev = String(reqEvents[i])
                             if (ev.toLowerCase().indexOf("accept") >= 0) return ev
                         }
-                        return "accept"
+                        return "ACCEPT"
                     }
                     readonly property string declineVerb: {
                         for (let i = 0; i < reqEvents.length; ++i) {
                             const ev = String(reqEvents[i])
-                            if (ev.toLowerCase().indexOf("decline") >= 0 || ev.toLowerCase().indexOf("reject") >= 0) return ev
+                            if (ev.toLowerCase().indexOf("reject") >= 0 || ev.toLowerCase().indexOf("cancel") >= 0) return ev
                         }
-                        return "decline"
+                        return "REJECT"
                     }
                     readonly property string trailingIcon: entryType === "item"
                         ? root.targetGlyphIcon(nid, Boolean(modelData.hasDocumentTarget),
@@ -447,9 +658,9 @@ Rectangle {
                                 }
                             }
 
-                            // Inline Accept / Decline actions directly on invitation cards
+                            // Inline Accept / Decline actions directly on Space invitation cards (exact ACCEPT/REJECT verb)
                             RowLayout {
-                                visible: briefDelegate.reqId.length > 0
+                                visible: briefDelegate.isSpaceInvitation
                                 Layout.fillWidth: true
                                 Layout.leftMargin: ClarityTokens.avatar_message + ClarityTokens.space_s8
                                 spacing: ClarityTokens.space_s8
@@ -682,6 +893,7 @@ Rectangle {
 
                                     Text {
                                         Layout.fillWidth: true
+                                        textFormat: Text.PlainText
                                         text: notifDelegate.category.length > 0
                                               ? notifDelegate.category
                                               : notifDelegate.actorName
@@ -692,6 +904,7 @@ Rectangle {
                                     }
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: notifDelegate.timestampText
                                         color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
@@ -723,6 +936,7 @@ Rectangle {
                                 Text {
                                     visible: notifDelegate.body.length > 0
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: notifDelegate.body
                                     color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption

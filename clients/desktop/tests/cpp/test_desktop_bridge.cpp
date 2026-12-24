@@ -8,6 +8,7 @@
 #include "bridge/UserFacingError.h"
 #include "bridge/WopiOriginPolicy.h"
 #include "bridge/WopiDocumentController.h"
+#include "bridge/DocumentDiscussionController.h"
 #include "bridge/WhiteboardDocumentController.h"
 #include "calls/CallVideoSurface.h"
 #include "platform/DesktopCliOptions.h"
@@ -4976,13 +4977,28 @@ private slots:
         QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-3"));
         QCOMPARE(ctrl.activityQueueIndex(), 1);
 
-        // 3. Inline Invitation Accept calls respondToMembershipRequest with exact verb
+        // 3. Inline Invitation Accept calls respondToMembershipRequest with exact server verb ("ACCEPT")
         ctrl.respondToSpaceInvitation(QStringLiteral("req-energy-invite"),
-                                      QStringLiteral("accept"),
+                                      QStringLiteral("ACCEPT"),
                                       QStringLiteral("notif-3"));
         QCOMPARE(mock->lastMembershipRequestResponse().first, QStringLiteral("req-energy-invite"));
-        QCOMPARE(mock->lastMembershipRequestResponse().second, QStringLiteral("accept"));
+        QCOMPARE(mock->lastMembershipRequestResponse().second, QStringLiteral("ACCEPT"));
         QCOMPARE(ctrl.activityQueueTotal(), 1);
+
+        // Answered still-open invitation using "REJECT" clears targetRequestId and leaves Still Open
+        ctrl.seedActivityStillOpenForDemo();
+        const auto stillOpenBefore = ctrl.notifications()->notificationById(QStringLiteral("notif-still-open"));
+        QVERIFY(stillOpenBefore.has_value());
+        QCOMPARE(NotificationFeedModel::classifyBucket(*stillOpenBefore), QStringLiteral("still_open"));
+        ctrl.respondToSpaceInvitation(QStringLiteral("req-harbor-still-open"),
+                                      QStringLiteral("REJECT"),
+                                      QStringLiteral("notif-still-open"));
+        QCOMPARE(mock->lastMembershipRequestResponse().first, QStringLiteral("req-harbor-still-open"));
+        QCOMPARE(mock->lastMembershipRequestResponse().second, QStringLiteral("REJECT"));
+        const auto stillOpenAfter = ctrl.notifications()->notificationById(QStringLiteral("notif-still-open"));
+        QVERIFY(stillOpenAfter.has_value());
+        QCOMPARE(stillOpenAfter->targetRequestId, QString());
+        QCOMPARE(NotificationFeedModel::classifyBucket(*stillOpenAfter), QStringLiteral("earlier"));
 
         // 4. Exact Comment Deep-Link calls `/context`, preserves start/end tokens, highlights target message, and sets Return strip
         ctrl.setActiveNavSection(QStringLiteral("notifications"));
@@ -5041,16 +5057,36 @@ private slots:
         QCOMPARE(WopiOriginPolicy::classifyNavigation(
                      editorUrl, QUrl(QStringLiteral("http://insecure.example.com/x"))),
                  WopiNavigationAction::Block);
+        // Opus R2 #7: Reject non-empty userInfo() AND block loopback http:// from https:// editors!
+        QVERIFY(!WopiOriginPolicy::isValidEditorUrl(QUrl(QStringLiteral("https://user:pass@office.alkem.io/cool.html"))));
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("https://user:pass@office.alkem.io/cool.html"))),
+                 WopiNavigationAction::Block);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("https://user@docs.example.org/page"))),
+                 WopiNavigationAction::Block);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("http://127.0.0.1:8080/internal"))),
+                 WopiNavigationAction::Block);
+        // Loopback http:// external links allowed ONLY when editor itself is loopback http://
+        const QUrl devEditor(QStringLiteral("http://localhost:9980/browser/dist/cool.html"));
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     devEditor, QUrl(QStringLiteral("http://127.0.0.1:8080/dev-help"))),
+                 WopiNavigationAction::OpenExternalBrowser);
 
-        // Refresh delay calculation
+        // Refresh delay & 20-minute lead + 1h non-reloading chunk calculation
         QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(0, 1000), 0);
-        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(100'000, 90'000), 5'000);
-        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(500'000, 100'000), 340'000);
+        QCOMPARE(WopiOriginPolicy::shouldReloadNow(500'000, 100'000), true); // 400s <= 20min
+        QCOMPARE(WopiOriginPolicy::shouldReloadNow(8LL * 3'600'000, 100'000), false); // > 20min
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(100'000, 90'000), 60'000); // >= 60s backoff
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(8LL * 3'600'000, 100'000), 3'600'000); // 1h chunk
 
-        // 2. Pop-out WOPI window lifecycle, expiry reconnect timer, and attached Discussion RoomInterest
+        // 2. Pop-out WOPI window lifecycle, non-reloading chunk re-arm, token protection & attached Discussion
         auto backend = std::make_unique<MockAlkemioBackend>(true);
         auto *mock = backend.get();
+        mock->setNextWopiExpiryOffsetMsForTest(8LL * 3'600'000); // 8-hour token
         auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
@@ -5066,15 +5102,31 @@ private slots:
         auto *wopi = qobject_cast<WopiDocumentController *>(ctrl.documentController(QStringLiteral("doc-office-budget")));
         QVERIFY(wopi != nullptr);
         QCOMPARE(wopi->canEdit(), true);
+        QCOMPARE(wopi->hasWebUrl(), true);
         QCOMPARE(wopi->verifiedHost(), QStringLiteral("office.alkem.io"));
         QCOMPARE(wopi->refreshCount(), 1);
         QCOMPARE(wopi->isRefreshTimerActive(), true);
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0); // Discussion starts closed -> 0 leases!
 
-        // Expiry timer automatically refreshes session via openWopiDocument
-        wopi->armRefreshTimerForTest(25);
+        // Multi-hour token tick (> 20 min before expiry) re-arms WITHOUT reloading live editor!
+        wopi->armRefreshTimerForTest(25, /*forceReloadOnTick=*/false);
+        QTest::qWait(80);
+        QCOMPARE(wopi->refreshCount(), 1);
+        QCOMPARE(mock->wopiOpenCallCount(), 1);
+        QCOMPARE(wopi->isRefreshTimerActive(), true);
+
+        // Within lead window (forced tick) automatically refreshes session via openWopiDocument
+        wopi->armRefreshTimerForTest(25, /*forceReloadOnTick=*/true);
         QTRY_COMPARE_WITH_TIMEOUT(wopi->refreshCount(), 2, 500);
         QCOMPARE(mock->wopiOpenCallCount(), 2);
+
+        // Background refresh error keeps live editor intact and re-arms >= 60s backoff
+        const QString liveEditorBefore = wopi->editorUrl();
+        mock->setNextError(BackendError{ErrorKind::Network, QStringLiteral("transient"), 0});
+        wopi->armRefreshTimerForTest(25, /*forceReloadOnTick=*/true);
+        QTRY_VERIFY_WITH_TIMEOUT(!wopi->errorText().isEmpty(), 500);
+        QCOMPARE(wopi->editorUrl(), liveEditorBefore);
+        QCOMPARE(wopi->isRefreshTimerActive(), true);
 
         // Opening attached Discussion acquires 1 lease, allows sending, and closing window releases lease!
         wopi->toggleDiscussion();
@@ -5089,13 +5141,165 @@ private slots:
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
         QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
 
-        // 3. View-only Collabora doc exposes `canEdit == false` and `editDeniedReason`
+        // 3. View-only Collabora doc without webUrl MUST NOT leak editorUrl on openInBrowser()!
+        platformPtr->lastOpenedUrl = QUrl();
         ctrl.openWopiDocument(QStringLiteral("doc-office-readonly"), QStringLiteral("office_sheet"));
         auto *ro = qobject_cast<WopiDocumentController *>(ctrl.documentController(QStringLiteral("doc-office-readonly")));
         QVERIFY(ro != nullptr);
         QCOMPARE(ro->canEdit(), false);
+        QCOMPARE(ro->hasWebUrl(), false);
         QVERIFY(!ro->editDeniedReason().isEmpty());
+        ro->openInBrowser();
+        QVERIFY(platformPtr->lastOpenedUrl.isEmpty()); // NEVER leaked editorUrl token!
         ctrl.closeAllDocumentWindows();
+    }
+
+    void wpM7R2AsyncDeepLinkLensStateRacePerWindowDiscussionAndPagination() {
+        // Deferred backend for testing async callback ordering races (Opus #3 & #4)
+        class DeferredSpacesBackend final : public MockAlkemioBackend {
+        public:
+            explicit DeferredSpacesBackend() : MockAlkemioBackend(true) {}
+            bool deferPosts = false;
+            bool deferLensState = false;
+            int setLensStateCalls = 0;
+            QString lastSavedLensStateJson;
+            std::function<void()> flushPosts;
+            std::function<void()> flushLensState;
+
+            void listSpacePostsJson(const QString &spaceId,
+                                    const QString &stageId,
+                                    const QStringList &kinds,
+                                    const QString &order,
+                                    int first,
+                                    const QString &after,
+                                    std::function<void(BackendResult<QString>)> cb) override {
+                if (deferPosts) {
+                    deferPosts = false;
+                    flushPosts = [this, spaceId, stageId, kinds, order, first, after, cb = std::move(cb)]() mutable {
+                        MockAlkemioBackend::listSpacePostsJson(spaceId, stageId, kinds, order, first, after, std::move(cb));
+                    };
+                    return;
+                }
+                MockAlkemioBackend::listSpacePostsJson(spaceId, stageId, kinds, order, first, after, std::move(cb));
+            }
+
+            void getSpaceLensStateJson(const QString &spaceId,
+                                       std::function<void(BackendResult<QString>)> cb) override {
+                if (deferLensState) {
+                    deferLensState = false;
+                    flushLensState = [this, spaceId, cb = std::move(cb)]() mutable {
+                        MockAlkemioBackend::getSpaceLensStateJson(spaceId, std::move(cb));
+                    };
+                    return;
+                }
+                MockAlkemioBackend::getSpaceLensStateJson(spaceId, std::move(cb));
+            }
+
+            void setSpaceLensStateJson(const QString &stateJson,
+                                       std::function<void(BackendResult<Unit>)> cb) override {
+                ++setLensStateCalls;
+                lastSavedLensStateJson = stateJson;
+                MockAlkemioBackend::setSpaceLensStateJson(stateJson, std::move(cb));
+            }
+        };
+
+        auto backend = std::make_unique<DeferredSpacesBackend>();
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. Opus #3: Async post-list completion after openCommentDeepLink(no postId) MUST NOT close deep-linked drawer!
+        mock->deferPosts = true;
+        ctrl.openCommentDeepLink(QStringLiteral("room-post-callout-comments"),
+                                 QStringLiteral("msg-callout-2"),
+                                 QStringLiteral("space-coastal"),
+                                 QString(),
+                                 QStringLiteral("Deep-linked thread"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QCOMPARE(ctrl.spaceDiscussionRoomId(), QStringLiteral("room-post-callout-comments"));
+        QVERIFY(static_cast<bool>(mock->flushPosts));
+        auto fp = std::move(mock->flushPosts);
+        fp();
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QCOMPARE(ctrl.spaceDiscussionRoomId(), QStringLiteral("room-post-callout-comments"));
+        QCOMPARE(ctrl.spaceDiscussionHighlightedMessageId(), QStringLiteral("msg-callout-2"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        ctrl.clearSpaceLens();
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 2. Opus #4: Selecting a post before deferred getSpaceLensState completes MUST NOT overwrite welcomed_at_ms!
+        mock->setLensStateCalls = 0;
+        mock->deferLensState = true;
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QVERIFY(static_cast<bool>(mock->flushLensState));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-budget"));
+        QCOMPARE(mock->setLensStateCalls, 0); // Must NOT write blank defaults before load finishes!
+        auto fls = std::move(mock->flushLensState);
+        fls();
+        QCOMPARE(ctrl.spaceWelcomeVisible(), false); // preserved welcomed_at_ms!
+        QCOMPARE(ctrl.activeSpaceStageId(), QStringLiteral("stage-coastal-2")); // preserved stage!
+        QVERIFY(mock->setLensStateCalls >= 1);
+        QVERIFY(mock->lastSavedLensStateJson.contains(QStringLiteral("welcomed_at_ms")));
+        QVERIFY(mock->lastSavedLensStateJson.contains(QStringLiteral("post-coastal-budget")));
+
+        // 3. Opus #5: Per-window independent Discussion controller for Memo & Whiteboard pop-outs
+        ctrl.openSpaceDocument(QStringLiteral("doc-memo-policy"),
+                               QStringLiteral("memo"),
+                               QStringLiteral("Evaluation criteria"),
+                               QStringLiteral("https://alkem.io/coastal/memo"),
+                               QStringLiteral("room-doc-office-budget"));
+        auto *memoDisc = qobject_cast<DocumentDiscussionController *>(
+            ctrl.documentDiscussionController(QStringLiteral("doc-memo-policy")));
+        QVERIFY(memoDisc != nullptr);
+        QCOMPARE(memoDisc->roomId(), QStringLiteral("room-doc-office-budget"));
+        memoDisc->toggle();
+        QCOMPARE(memoDisc->visible(), true);
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+
+        // Opening another discussion in main workbench & switching to Chats NEVER disturbs Memo window's discussion!
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"), QStringLiteral("Callout"), QStringLiteral("comments"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 2);
+        ctrl.setActiveNavSection(QStringLiteral("chats"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), false);
+        QCOMPARE(memoDisc->visible(), true);
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        const int memoMsgsBefore = memoDisc->timeline()->rowCount();
+        memoDisc->sendMessage(QStringLiteral("Memo-only comment"));
+        QCOMPARE(memoDisc->timeline()->rowCount(), memoMsgsBefore + 1);
+        ctrl.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 4. Opus #6: Pagination (no silent 50-item caps) across Posts, Responses, and Members
+        mock->seedExtraPostsForPaginationTest(QStringLiteral("space-coastal"), 55);
+        mock->seedExtraResponsesForPaginationTest(QStringLiteral("post-coastal-callout"), 55);
+        mock->seedExtraMembersForPaginationTest(QStringLiteral("space-coastal"), 55);
+
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.setSpaceStageId(QString()); // All stages
+        QCOMPARE(ctrl.spacePosts().size(), 50);
+        QCOMPARE(ctrl.spacePostsHasNextPage(), true);
+        ctrl.loadMoreSpacePosts();
+        QCOMPARE(ctrl.spacePostsHasNextPage(), false);
+        QVERIFY(ctrl.spacePosts().size() >= 62);
+
+        QCOMPARE(ctrl.spaceMembers().size(), 50);
+        QCOMPARE(ctrl.spaceMembersHasNextPage(), true);
+        ctrl.loadMoreSpaceMembers();
+        QCOMPARE(ctrl.spaceMembersHasNextPage(), false);
+        QCOMPARE(ctrl.spaceMembers().size(), 59);
+
+        ctrl.enterReviewMode(QStringLiteral("post-coastal-callout"));
+        QCOMPARE(ctrl.activePostResponses().size(), 50);
+        QCOMPARE(ctrl.postResponsesHasNextPage(), true);
+        ctrl.loadMorePostResponses();
+        QCOMPARE(ctrl.postResponsesHasNextPage(), false);
+        QCOMPARE(ctrl.activePostResponses().size(), 58);
+
+        ctrl.signOut();
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
     }
 };
 

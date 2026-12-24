@@ -96,6 +96,8 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/WopiOriginPolicy.cpp
     src/bridge/WopiDocumentController.h
     src/bridge/WopiDocumentController.cpp
+    src/bridge/DocumentDiscussionController.h
+    src/bridge/DocumentDiscussionController.cpp
     src/board/AkdlDecoder.h
     src/board/AkdlDecoder.cpp
     src/board/WhiteboardCanvasItem.h

@@ -3,10 +3,10 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
 
-// Guarded Collabora Office (`WOPI`) Fallback Host when `Qt6WebEngineQuick` is not installed
-// in the Qt prefix (e.g. headless offscreen CI / lightweight desktop build):
-// Displays verified document metadata, View-Only / Editable badge, verified Collabora host,
-// `Open in browser`, and `Reload`, while the attached Discussion drawer stays 100% live!
+// Guarded Document Preview Host when `Qt6WebEngineQuick` is not bundled in this Qt build:
+// Displays calm, jargon-free user copy (zero "WOPI" technical strings!), document title & type,
+// `View only` status when applicable, `Open in browser` (strictly canonical `webUrl`), and `Reload`,
+// while keeping the attached Discussion drawer 100% live beside it.
 Rectangle {
     id: root
     objectName: "wopiFallbackHost"
@@ -16,7 +16,10 @@ Rectangle {
     property string officeTypeIcon: ClarityIcons.docOfficeText
 
     readonly property bool isLoading: Boolean(wopiController && wopiController.loading)
-    readonly property bool canEdit: Boolean(wopiController && wopiController.canEdit)
+    readonly property bool hasError: Boolean(wopiController && wopiController.errorText && String(wopiController.errorText).length > 0)
+    readonly property bool hasLoadedSession: Boolean(wopiController && wopiController.editorUrl && String(wopiController.editorUrl).length > 0)
+    readonly property bool isViewOnly: Boolean(wopiController && hasLoadedSession && !hasError && !wopiController.canEdit && !isLoading)
+    readonly property bool hasWebUrl: Boolean(wopiController && wopiController.hasWebUrl)
     readonly property string verifiedHost: (wopiController && wopiController.verifiedHost) ? String(wopiController.verifiedHost) : ""
     readonly property string titleText: (wopiController && wopiController.title) ? String(wopiController.title) : ClarityStrings.officeTypeText
     readonly property string deniedReason: (wopiController && wopiController.editDeniedReason) ? String(wopiController.editDeniedReason) : ""
@@ -84,10 +87,11 @@ Rectangle {
                         }
 
                         Rectangle {
+                            visible: root.isLoading || root.isViewOnly
                             radius: ClarityTokens.radius_capsule
-                            color: root.canEdit ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceCanvas
+                            color: ClarityTokens.surfaceCanvas
                             border.width: Clarity.hairline(Screen.devicePixelRatio)
-                            border.color: root.canEdit ? ClarityTokens.accent : ClarityTokens.warning
+                            border.color: root.isViewOnly ? ClarityTokens.warning : ClarityTokens.separator
                             implicitHeight: 20
                             implicitWidth: modeTxt.implicitWidth + ClarityTokens.space_s12
 
@@ -96,9 +100,8 @@ Rectangle {
                                 objectName: "wopiFallbackAccessBadge"
                                 anchors.centerIn: parent
                                 textFormat: Text.PlainText
-                                text: root.isLoading ? ClarityStrings.officeConnecting
-                                      : (root.canEdit ? "Editable" : ClarityStrings.officeViewOnly)
-                                color: root.canEdit ? ClarityTokens.accent : ClarityTokens.warning
+                                text: root.isLoading ? ClarityStrings.officeConnecting : ClarityStrings.officeViewOnly
+                                color: root.isViewOnly ? ClarityTokens.warning : ClarityTokens.textSecondary
                                 font.pixelSize: 10
                                 font.weight: Font.DemiBold
                             }
@@ -107,48 +110,23 @@ Rectangle {
                 }
             }
 
-            Rectangle {
-                visible: root.verifiedHost.length > 0
+            Text {
                 Layout.fillWidth: true
-                implicitHeight: hostInfoRow.implicitHeight + ClarityTokens.space_s16
-                radius: ClarityTokens.radius_r6
-                color: ClarityTokens.surfaceCanvas
-                border.width: Clarity.hairline(Screen.devicePixelRatio)
-                border.color: ClarityTokens.separator
-
-                RowLayout {
-                    id: hostInfoRow
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: ClarityTokens.space_s8
-                    spacing: ClarityTokens.space_s8
-
-                    ClarityIcon {
-                        iconUrl: ClarityIcons.statusLock
-                        size: 14
-                        color: ClarityTokens.success
-                    }
-
-                    Text {
-                        objectName: "wopiFallbackVerifiedHost"
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: "Verified Collabora WOPI host: " + root.verifiedHost
-                        color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_caption
-                        elide: Text.ElideRight
-                    }
-                }
+                textFormat: Text.PlainText
+                text: qsTr("The embedded document viewer isn't included in this build. Open this document in your browser while keeping Discussion live beside it.")
+                color: ClarityTokens.textSecondary
+                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                wrapMode: Text.Wrap
+                lineHeight: 1.45
             }
 
             Text {
-                visible: !root.canEdit && root.deniedReason.length > 0
+                visible: root.isViewOnly && root.deniedReason.length > 0
                 Layout.fillWidth: true
                 textFormat: Text.PlainText
                 text: root.deniedReason
                 color: ClarityTokens.textSecondary
-                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                font.pixelSize: ClarityTokens.fontSize_caption
                 wrapMode: Text.Wrap
             }
 
@@ -158,6 +136,7 @@ Rectangle {
 
                 ClarityButton {
                     objectName: "wopiFallbackOpenBrowserBtn"
+                    visible: root.hasWebUrl
                     variant: "primary"
                     implicitHeight: 36
                     iconSource: ClarityIcons.messageExternalLink

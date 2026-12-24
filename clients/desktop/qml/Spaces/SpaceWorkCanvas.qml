@@ -96,6 +96,18 @@ Rectangle {
         return selectedPollOptionIds.length >= minChoices && selectedPollOptionIds.length <= effectiveMax
     }
 
+    readonly property string pollChoicesHint: {
+        if (!poll || poll.status === "closed") return ""
+        const minC = (poll.min_choices !== undefined && Number(poll.min_choices) > 0) ? Number(poll.min_choices) : 1
+        const allowsMultiple = Boolean(poll.allows_multiple)
+        const maxC = (poll.max_choices !== undefined && Number(poll.max_choices) > 0)
+                     ? Number(poll.max_choices) : (allowsMultiple ? 0 : 1)
+        if (!allowsMultiple || maxC === 1) return qsTr("Choose 1")
+        if (maxC > minC) return qsTr("Choose %1–%2").arg(minC).arg(maxC)
+        if (maxC === minC) return qsTr("Choose %1").arg(minC)
+        return qsTr("Choose at least %1").arg(minC)
+    }
+
     function docIconForType(docType) {
         if (docType === "whiteboard") return ClarityIcons.docWhiteboard
         if (docType === "office_text") return ClarityIcons.docOfficeText
@@ -785,7 +797,7 @@ Rectangle {
                                                 anchors.centerIn: parent
                                                 iconUrl: ClarityIcons.actionCheck
                                                 size: 10
-                                                color: "#FFFFFF"
+                                                color: ClarityTokens.textOnAccent
                                             }
                                         }
 
@@ -829,10 +841,13 @@ Rectangle {
                                         const votesTxt = ClarityStrings.format(ClarityStrings.spacesPollVotesCount, {
                                             count: root.poll.total_votes !== undefined ? Number(root.poll.total_votes) : 0
                                         })
+                                        const parts = []
+                                        if (root.pollChoicesHint.length > 0) parts.push(root.pollChoicesHint)
                                         if (root.poll.my_votes && root.poll.my_votes.length > 0) {
-                                            return ClarityStrings.spacesPollVoted + " · " + votesTxt
+                                            parts.push(ClarityStrings.spacesPollVoted)
                                         }
-                                        return votesTxt
+                                        parts.push(votesTxt)
+                                        return parts.join(" · ")
                                     }
                                     color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption

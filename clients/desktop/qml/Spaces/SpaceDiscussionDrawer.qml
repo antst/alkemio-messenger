@@ -22,6 +22,30 @@ Rectangle {
     property var onSendMessage: null
     property var onCloseRequested: null
     property var signalOwner: null
+    property bool acceptMainWorkbenchQuotes: false
+
+    // Parse leading `> ...` quote lines into structured PlainText quote + body (zero HTML injection!)
+    function splitQuoteAndBody(raw) {
+        if (!raw || raw.length === 0) return { quote: "", body: "" }
+        const lines = raw.split(/\r?\n/)
+        const quoteLines = []
+        let idx = 0
+        while (idx < lines.length && lines[idx].trim().startsWith(">")) {
+            let stripped = lines[idx].trim().slice(1).trim()
+            if (stripped.length >= 2 && stripped.startsWith("\"") && stripped.endsWith("\"")) {
+                stripped = stripped.slice(1, -1)
+            }
+            if (stripped.length > 0) quoteLines.push(stripped)
+            idx += 1
+        }
+        while (idx < lines.length && lines[idx].trim().length === 0) {
+            idx += 1
+        }
+        return {
+            quote: quoteLines.join("\n"),
+            body: lines.slice(idx).join("\n")
+        }
+    }
 
     function applyQuotePrefill(prefillText) {
         if (!prefillText || prefillText.length === 0) return
@@ -74,7 +98,11 @@ Rectangle {
         ignoreUnknownSignals: true
         function onSpaceDiscussionSendFinished(ok) { root.notifySendFinished(ok) }
         function onDiscussionSendFinished(ok) { root.notifySendFinished(ok) }
-        function onSpaceDiscussionQuoteRequested(prefill) { root.applyQuotePrefill(prefill) }
+        function onSpaceDiscussionQuoteRequested(prefill) {
+            if (root.acceptMainWorkbenchQuotes) {
+                root.applyQuotePrefill(prefill)
+            }
+        }
     }
 
     ColumnLayout {
@@ -196,6 +224,7 @@ Rectangle {
                         root.highlightedMessageId.length > 0 && messageId === root.highlightedMessageId
                     readonly property string shownBody:
                         displayBodyPlain.length > 0 ? displayBodyPlain : bodyPlain
+                    readonly property var parsedQuote: root.splitQuoteAndBody(shownBody)
 
                     width: ListView.view ? ListView.view.width : 300
                     height: cardBox.implicitHeight
@@ -259,12 +288,50 @@ Rectangle {
                                     }
                                 }
 
+                                // Styled Clarity left-accented Quote Block (100% Text.PlainText, zero raw `>`)
+                                Rectangle {
+                                    objectName: "spaceDiscussionQuoteCard"
+                                    visible: msgDelegate.parsedQuote.quote.length > 0
+                                    Layout.fillWidth: true
+                                    implicitHeight: quoteTxt.implicitHeight + ClarityTokens.space_s12
+                                    radius: ClarityTokens.radius_r6
+                                    color: msgDelegate.isSelf ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceCanvas
+                                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                    border.color: ClarityTokens.separator
+                                    clip: true
+
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.top: parent.top
+                                        anchors.bottom: parent.bottom
+                                        width: 3
+                                        color: ClarityTokens.accent
+                                    }
+
+                                    Text {
+                                        id: quoteTxt
+                                        objectName: "spaceDiscussionQuoteText"
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: ClarityTokens.space_s12
+                                        anchors.rightMargin: ClarityTokens.space_s8
+                                        textFormat: Text.PlainText
+                                        text: msgDelegate.parsedQuote.quote
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                        font.italic: true
+                                        wrapMode: Text.Wrap
+                                        lineHeight: 1.35
+                                    }
+                                }
+
                                 Text {
                                     objectName: "spaceDiscussionBodyText"
-                                    visible: msgDelegate.shownBody.length > 0
+                                    visible: msgDelegate.parsedQuote.body.length > 0
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
-                                    text: msgDelegate.shownBody
+                                    text: msgDelegate.parsedQuote.body
                                     color: ClarityTokens.textPrimary
                                     font.pixelSize: ClarityTokens.fontSize_bodySmall
                                     wrapMode: Text.Wrap

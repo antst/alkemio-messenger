@@ -24,10 +24,10 @@ Window {
     property bool unsavedDialogVisible: false
     property bool forceCloseApproved: false
     property bool presencePopoverVisible: false
-    property bool attachedDiscussionOpen: false
-    readonly property string attachedDiscussionRoomId:
-        (appController && typeof appController.documentDiscussionRoomId === "function" && documentId.length > 0)
-        ? appController.documentDiscussionRoomId(documentId) : ""
+    readonly property var docDiscussion:
+        (appController && typeof appController.documentDiscussionController === "function" && documentId.length > 0)
+        ? appController.documentDiscussionController(documentId) : null
+    readonly property bool hasAttachedDiscussion: Boolean(docDiscussion && docDiscussion.hasRoom)
 
     visible: true
     flags: Qt.Window
@@ -404,20 +404,12 @@ Window {
                             onTriggered: memoView.openFind()
                         }
                         MenuItem {
-                            visible: root.attachedDiscussionRoomId.length > 0
+                            visible: root.hasAttachedDiscussion
                             height: visible ? implicitHeight : 0
                             text: ClarityStrings.spacesDiscussion
                             onTriggered: {
-                                root.attachedDiscussionOpen = !root.attachedDiscussionOpen
-                                if (root.appController) {
-                                    if (root.attachedDiscussionOpen) {
-                                        root.appController.openSpaceDiscussion(
-                                            root.attachedDiscussionRoomId,
-                                            root.docController ? root.docController.title : ClarityStrings.spacesDiscussion,
-                                            "comments")
-                                    } else {
-                                        root.appController.closeSpaceDiscussion()
-                                    }
+                                if (root.docDiscussion) {
+                                    root.docDiscussion.toggle()
                                 }
                             }
                         }
@@ -557,20 +549,19 @@ Window {
             SpaceDiscussionDrawer {
                 id: memoDiscussionDrawer
                 objectName: "memoAttachedDiscussionDrawer"
-                visible: root.attachedDiscussionOpen && root.attachedDiscussionRoomId.length > 0
+                visible: Boolean(root.docDiscussion && root.docDiscussion.hasRoom && root.docDiscussion.visible)
                 Layout.preferredWidth: 340
                 Layout.fillHeight: true
                 drawerTitle: ClarityStrings.spacesDiscussion + " · " + (root.docController ? root.docController.title : ClarityStrings.docKindMemo)
-                timelineModel: root.appController ? root.appController.spaceDiscussionTimeline : null
-                roomId: root.attachedDiscussionRoomId
+                timelineModel: root.docDiscussion ? root.docDiscussion.timeline : null
+                roomId: root.docDiscussion ? root.docDiscussion.roomId : ""
                 authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
-                signalOwner: root.appController
+                signalOwner: root.docDiscussion
                 onSendMessage: function(txt) {
-                    if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
+                    if (root.docDiscussion) root.docDiscussion.sendMessage(txt)
                 }
                 onCloseRequested: function() {
-                    root.attachedDiscussionOpen = false
-                    if (root.appController) root.appController.closeSpaceDiscussion()
+                    if (root.docDiscussion) root.docDiscussion.visible = false
                 }
             }
         }

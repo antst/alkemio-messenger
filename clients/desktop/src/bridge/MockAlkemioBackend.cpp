@@ -475,7 +475,7 @@ void MockAlkemioBackend::seedDemoData() {
             .browserUrl = QStringLiteral("https://alkem.io/community-energy-grid"),
             .targetSpaceId = QStringLiteral("space-energy"),
             .targetRequestId = QStringLiteral("req-energy-invite"),
-            .requestAvailableEvents = QStringList{QStringLiteral("accept"), QStringLiteral("decline")},
+            .requestAvailableEvents = QStringList{QStringLiteral("ACCEPT"), QStringLiteral("REJECT")},
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-4"),
@@ -1169,7 +1169,7 @@ void MockAlkemioBackend::seedDemoData() {
                  {QStringLiteral("status"), QStringLiteral("invited")},
                  {QStringLiteral("roles"), QStringList{}},
                  {QStringLiteral("request_id"), QStringLiteral("req-energy-invite")},
-                 {QStringLiteral("request_available_events"), QStringList{QStringLiteral("accept"), QStringLiteral("decline")}},
+                 {QStringLiteral("request_available_events"), QStringList{QStringLiteral("ACCEPT"), QStringLiteral("REJECT")}},
                  {QStringLiteral("would_join"), QVariantList{}},
              }},
             {QStringLiteral("can"),
@@ -4520,7 +4520,7 @@ void MockAlkemioBackend::listSpacePostsJson(const QString &spaceId,
                                             const QStringList &kinds,
                                             const QString & /*order*/,
                                             int first,
-                                            const QString & /*after*/,
+                                            const QString &after,
                                             std::function<void(BackendResult<QString>)> cb) {
     if (m_nextError) {
         auto err = *m_nextError;
@@ -4528,7 +4528,7 @@ void MockAlkemioBackend::listSpacePostsJson(const QString &spaceId,
         cb(BackendResult<QString>::err(err));
         return;
     }
-    QVariantList filtered;
+    QVariantList matched;
     const auto posts = m_spacePosts.value(spaceId);
     for (const auto &pv : posts) {
         const QVariantMap pm = pv.toMap();
@@ -4538,15 +4538,17 @@ void MockAlkemioBackend::listSpacePostsJson(const QString &spaceId,
         if (!kinds.isEmpty() && !kinds.contains(pm.value(QStringLiteral("content_kind")).toString())) {
             continue;
         }
-        filtered.append(pm);
-        if (first > 0 && filtered.size() >= first) {
-            break;
-        }
+        matched.append(pm);
     }
+    const int offset = after.isEmpty() ? 0 : qMax(0, after.toInt());
+    const int pageSize = first > 0 ? first : static_cast<int>(matched.size());
+    const QVariantList slice = matched.mid(offset, pageSize);
+    const int nextOffset = offset + static_cast<int>(slice.size());
+    const bool hasNext = nextOffset < matched.size();
     const QVariantMap page{
-        {QStringLiteral("items"), filtered},
-        {QStringLiteral("end_cursor"), QVariant()},
-        {QStringLiteral("has_next_page"), false},
+        {QStringLiteral("items"), slice},
+        {QStringLiteral("end_cursor"), hasNext ? QVariant(QString::number(nextOffset)) : QVariant()},
+        {QStringLiteral("has_next_page"), hasNext},
     };
     cb(BackendResult<QString>::ok(QString::fromUtf8(
         QJsonDocument(QJsonObject::fromVariantMap(page)).toJson(QJsonDocument::Compact))));
@@ -4574,7 +4576,7 @@ void MockAlkemioBackend::listPostResponsesJson(const QString &postId,
                                                bool /*mineOnly*/,
                                                const QString & /*order*/,
                                                int first,
-                                               const QString & /*after*/,
+                                               const QString &after,
                                                std::function<void(BackendResult<QString>)> cb) {
     if (m_nextError) {
         auto err = *m_nextError;
@@ -4582,14 +4584,16 @@ void MockAlkemioBackend::listPostResponsesJson(const QString &postId,
         cb(BackendResult<QString>::err(err));
         return;
     }
-    QVariantList items = m_postResponses.value(postId);
-    if (first > 0 && items.size() > first) {
-        items = items.mid(0, first);
-    }
+    const QVariantList allItems = m_postResponses.value(postId);
+    const int offset = after.isEmpty() ? 0 : qMax(0, after.toInt());
+    const int pageSize = first > 0 ? first : static_cast<int>(allItems.size());
+    const QVariantList slice = allItems.mid(offset, pageSize);
+    const int nextOffset = offset + static_cast<int>(slice.size());
+    const bool hasNext = nextOffset < allItems.size();
     const QVariantMap page{
-        {QStringLiteral("items"), items},
-        {QStringLiteral("end_cursor"), QVariant()},
-        {QStringLiteral("has_next_page"), false},
+        {QStringLiteral("items"), slice},
+        {QStringLiteral("end_cursor"), hasNext ? QVariant(QString::number(nextOffset)) : QVariant()},
+        {QStringLiteral("has_next_page"), hasNext},
     };
     cb(BackendResult<QString>::ok(QString::fromUtf8(
         QJsonDocument(QJsonObject::fromVariantMap(page)).toJson(QJsonDocument::Compact))));
@@ -4696,25 +4700,27 @@ void MockAlkemioBackend::listSpaceActivityJson(const QString &spaceId,
 void MockAlkemioBackend::listSpaceMembersJson(const QString &spaceId,
                                               const QString &terms,
                                               int first,
-                                              const QString & /*after*/,
+                                              const QString &after,
                                               std::function<void(BackendResult<QString>)> cb) {
-    QVariantList all = m_spaceMembers.value(spaceId);
-    QVariantList filtered;
+    const QVariantList all = m_spaceMembers.value(spaceId);
+    QVariantList matched;
     const QString needle = terms.trimmed().toLower();
     for (const auto &mv : all) {
         const QVariantMap mm = mv.toMap();
         const QString name = mm.value(QStringLiteral("actor")).toMap().value(QStringLiteral("display_name")).toString().toLower();
         if (needle.isEmpty() || name.contains(needle)) {
-            filtered.append(mm);
-            if (first > 0 && filtered.size() >= first) {
-                break;
-            }
+            matched.append(mm);
         }
     }
+    const int offset = after.isEmpty() ? 0 : qMax(0, after.toInt());
+    const int pageSize = first > 0 ? first : static_cast<int>(matched.size());
+    const QVariantList slice = matched.mid(offset, pageSize);
+    const int nextOffset = offset + static_cast<int>(slice.size());
+    const bool hasNext = nextOffset < matched.size();
     const QVariantMap page{
-        {QStringLiteral("items"), filtered},
-        {QStringLiteral("end_cursor"), QVariant()},
-        {QStringLiteral("has_next_page"), false},
+        {QStringLiteral("items"), slice},
+        {QStringLiteral("end_cursor"), hasNext ? QVariant(QString::number(nextOffset)) : QVariant()},
+        {QStringLiteral("has_next_page"), hasNext},
     };
     cb(BackendResult<QString>::ok(QString::fromUtf8(
         QJsonDocument(QJsonObject::fromVariantMap(page)).toJson(QJsonDocument::Compact))));
@@ -4894,6 +4900,82 @@ void MockAlkemioBackend::openWopiDocument(
                                    ? QStringLiteral("You have view-only access to this document.")
                                    : QString();
     cb(BackendResult<WopiDocumentSessionDto>::ok(std::move(session)));
+}
+
+void MockAlkemioBackend::seedActivityStillOpenItemForDemo() {
+    for (const auto &n : m_alkemioNotifications) {
+        if (n.id == QLatin1String("notif-still-open")) {
+            return;
+        }
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    m_alkemioNotifications.append(AlkemioNotificationItemDto{
+        .id = QStringLiteral("notif-still-open"),
+        .category = QStringLiteral("Invitation"),
+        .kind = QStringLiteral("SPACE_INVITE"),
+        .title = QStringLiteral("Liam Patel invited you to Harbor Pilot"),
+        .body = QStringLiteral("Still awaiting your response for the field sensor working group."),
+        .actorName = QStringLiteral("Liam Patel"),
+        .actorAvatarMonogram = QStringLiteral("LP"),
+        .actorAvatarColorIndex = 2,
+        .isRead = true,
+        .createdAtMs = now - 14LL * 3'600'000,
+        .browserUrl = QStringLiteral("https://alkem.io/coastal/harbor-pilot"),
+        .targetSpaceId = QStringLiteral("space-coastal-harbor"),
+        .targetRequestId = QStringLiteral("req-harbor-still-open"),
+        .requestAvailableEvents = QStringList{QStringLiteral("ACCEPT"), QStringLiteral("REJECT")},
+    });
+}
+
+void MockAlkemioBackend::seedExtraPostsForPaginationTest(const QString &spaceId, int extraCount) {
+    QVariantList list = m_spacePosts.value(spaceId);
+    for (int i = 0; i < extraCount; ++i) {
+        const QString id = QStringLiteral("post-page-%1").arg(i + 1);
+        const QVariantMap pm{
+            {QStringLiteral("id"), id},
+            {QStringLiteral("space_id"), spaceId},
+            {QStringLiteral("title"), QStringLiteral("Paginated Post %1").arg(i + 1)},
+            {QStringLiteral("content_kind"), QStringLiteral("text")},
+            {QStringLiteral("status"), QStringLiteral("published")},
+        };
+        list.append(pm);
+        m_postsById.insert(id, pm);
+    }
+    m_spacePosts.insert(spaceId, list);
+}
+
+void MockAlkemioBackend::seedExtraResponsesForPaginationTest(const QString &postId, int extraCount) {
+    QVariantList list = m_postResponses.value(postId);
+    for (int i = 0; i < extraCount; ++i) {
+        const QString id = QStringLiteral("resp-page-%1").arg(i + 1);
+        const QVariantMap rm{
+            {QStringLiteral("id"), id},
+            {QStringLiteral("parent_post_id"), postId},
+            {QStringLiteral("title"), QStringLiteral("Paginated Response %1").arg(i + 1)},
+            {QStringLiteral("content_kind"), QStringLiteral("text")},
+        };
+        list.append(rm);
+        m_postsById.insert(id, rm);
+    }
+    m_postResponses.insert(postId, list);
+}
+
+void MockAlkemioBackend::seedExtraMembersForPaginationTest(const QString &spaceId, int extraCount) {
+    QVariantList list = m_spaceMembers.value(spaceId);
+    for (int i = 0; i < extraCount; ++i) {
+        const QVariantMap actor{
+            {QStringLiteral("id"), QStringLiteral("actor-page-%1").arg(i + 1)},
+            {QStringLiteral("display_name"), QStringLiteral("Member %1").arg(i + 1)},
+            {QStringLiteral("avatar_monogram"), QStringLiteral("M%1").arg((i + 1) % 10)},
+            {QStringLiteral("avatar_color_index"), (i + 1) % 5},
+        };
+        list.append(QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("mem-page-%1").arg(i + 1)},
+            {QStringLiteral("actor"), actor},
+            {QStringLiteral("roles"), QStringList{QStringLiteral("member")}},
+        });
+    }
+    m_spaceMembers.insert(spaceId, list);
 }
 
 } // namespace alkemio::bridge

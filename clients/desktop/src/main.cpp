@@ -95,9 +95,11 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("whiteboard-edit") ||
                             scene == QLatin1String("spaces-switcher") ||
                             scene == QLatin1String("spaces-lens-outline") ||
-                            scene == QLatin1String("spaces-poll-review") ||
+                            scene == QLatin1String("spaces-poll-quote") ||
+                            scene == QLatin1String("spaces-review-mode") ||
                             scene == QLatin1String("activity-briefing") ||
                             scene == QLatin1String("wopi-office") ||
+                            scene == QLatin1String("wopi-office-readonly") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||
                             scene == QLatin1String("wide-timeline"));
@@ -223,7 +225,8 @@ int main(int argc, char *argv[]) {
         const bool captureBoardWin =
             (scene == QLatin1String("whiteboard-viewer") || scene == QLatin1String("whiteboard-edit"));
         const bool captureCallWin = (scene == QLatin1String("call-undocked-chat"));
-        const bool captureWopiWin = (scene == QLatin1String("wopi-office"));
+        const bool captureWopiWin =
+            (scene == QLatin1String("wopi-office") || scene == QLatin1String("wopi-office-readonly"));
         QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, captureCallWin, captureWopiWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {

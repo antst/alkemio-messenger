@@ -87,19 +87,38 @@ Item {
         }
     }
 
-    function showVisualQaSpacesPollReview() {
+    function showVisualQaSpacesPollQuote() {
         if (root.appController) {
             root.appController.activeNavSection = "spaces"
             root.appController.activateSpaceLens("space-coastal")
             root.appController.selectSpacePost("post-coastal-poll")
             root.appController.openSpaceDiscussion("room-post-callout-comments", "Choose a pilot location", "comments")
+            qaPollSelectTimer.restart()
+        }
+    }
+
+    Timer {
+        id: qaPollSelectTimer
+        interval: 90
+        repeat: false
+        onTriggered: {
+            spaceWorkCanvas.togglePollOption("opt-rotterdam")
+        }
+    }
+
+    function showVisualQaSpacesReviewMode() {
+        if (root.appController) {
+            root.appController.activeNavSection = "spaces"
+            root.appController.activateSpaceLens("space-coastal")
+            root.appController.enterReviewMode("post-coastal-callout")
+            root.appController.openSpaceDiscussion("room-post-callout-comments", "Pilot location proposals", "comments")
         }
     }
 
     function showVisualQaActivityBriefing() {
         if (root.appController) {
             root.appController.activeNavSection = "notifications"
-            root.appController.refreshNotificationsFeed(false)
+            root.appController.seedActivityStillOpenForDemo()
             root.appController.selectNotification("notif-3")
         }
     }
@@ -497,8 +516,21 @@ Item {
                             colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 1
                         }
 
-                        ToolTip.visible: chipHover.hovered
-                        ToolTip.text: modelData.display_name ? String(modelData.display_name) : ""
+                        ToolTip {
+                            visible: chipHover.hovered
+                            contentItem: Text {
+                                textFormat: Text.PlainText
+                                text: modelData.display_name ? String(modelData.display_name) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                            }
+                            background: Rectangle {
+                                radius: ClarityTokens.radius_r6
+                                color: ClarityTokens.surfaceOverlay
+                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                border.color: ClarityTokens.separator
+                            }
+                        }
 
                         MouseArea {
                             anchors.fill: parent
@@ -670,6 +702,7 @@ Item {
                             ? root.appController.spaceDiscussionRoomId : ""
                     authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
                     signalOwner: root.appController
+                    acceptMainWorkbenchQuotes: true
                     onSendMessage: function(txt) {
                         if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
                     }

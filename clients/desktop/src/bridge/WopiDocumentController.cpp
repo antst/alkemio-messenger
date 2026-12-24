@@ -25,7 +25,7 @@ WopiDocumentController::WopiDocumentController(
       m_discussionTimeline(new TimelineModel(this)),
       m_openExternalUrlFn(std::move(openExternalUrlFn)) {
     m_refreshTimer.setSingleShot(true);
-    connect(&m_refreshTimer, &QTimer::timeout, this, &WopiDocumentController::reloadSession);
+    connect(&m_refreshTimer, &QTimer::timeout, this, &WopiDocumentController::handleRefreshTimerTick);
 
     if (m_backend) {
         connect(m_backend, &AlkemioBackend::timelineUpdated, this, [this](const QString &roomId) {
@@ -39,6 +39,10 @@ WopiDocumentController::WopiDocumentController(
 
 WopiDocumentController::~WopiDocumentController() {
     closeSession();
+}
+
+bool WopiDocumentController::hasWebUrl() const {
+    return WopiOriginPolicy::isValidEditorUrl(QUrl(m_webUrl));
 }
 
 bool WopiDocumentController::hasWebEngine() const {
@@ -81,31 +85,43 @@ void WopiDocumentController::updateContext(const QString &fallbackTitle,
 }
 
 void WopiDocumentController::reloadSession() {
+    reloadSessionInternal(/*isBackgroundRefresh=*/false);
+}
+
+void WopiDocumentController::reloadSessionInternal(bool isBackgroundRefresh) {
     if (m_closed || !m_backend || m_documentId.isEmpty()) {
         return;
     }
     m_refreshTimer.stop();
     const quint64 gen = ++m_loadGen;
-    m_loading = true;
-    emit loadingChanged();
-    if (!m_errorText.isEmpty()) {
-        m_errorText.clear();
-        emit errorChanged();
+    if (!isBackgroundRefresh) {
+        m_loading = true;
+        emit loadingChanged();
+        if (!m_errorText.isEmpty()) {
+            m_errorText.clear();
+            emit errorChanged();
+        }
     }
 
     QPointer<WopiDocumentController> self(this);
     m_backend->openWopiDocument(
-        m_documentId, [self, gen](BackendResult<WopiDocumentSessionDto> res) {
+        m_documentId, [self, gen, isBackgroundRefresh](BackendResult<WopiDocumentSessionDto> res) {
             if (!self || self->m_closed || gen != self->m_loadGen) {
                 return;
             }
-            self->m_loading = false;
-            emit self->loadingChanged();
+            if (!isBackgroundRefresh) {
+                self->m_loading = false;
+                emit self->loadingChanged();
+            }
 
             if (!res.isOk()) {
                 self->m_errorText = res.error ? UserFacingError::message(*res.error)
                                               : QStringLiteral("Couldn't open the document.");
                 emit self->errorChanged();
+                // On background token refresh error, KEEP the live editor intact and retry with >= 60s backoff!
+                if (isBackgroundRefresh && !self->m_editorUrl.isEmpty()) {
+                    self->m_refreshTimer.start(static_cast<int>(WopiOriginPolicy::kMinRefreshBackoffMs));
+                }
                 return;
             }
             const auto &s = *res.value;
@@ -116,6 +132,10 @@ void WopiDocumentController::reloadSession() {
                 return;
             }
 
+            if (!self->m_errorText.isEmpty()) {
+                self->m_errorText.clear();
+                emit self->errorChanged();
+            }
             if (!s.docType.isEmpty()) {
                 self->m_docType = s.docType;
             }
@@ -133,6 +153,22 @@ void WopiDocumentController::reloadSession() {
         });
 }
 
+void WopiDocumentController::handleRefreshTimerTick() {
+    if (m_closed) {
+        return;
+    }
+    const bool forced = m_forceReloadNextTick;
+    m_forceReloadNextTick = false;
+    const std::int64_t nowMs = QDateTime::currentMSecsSinceEpoch();
+    // When expiry is still > 20 minutes away (e.g. multi-hour token woken from 1h chunk),
+    // re-arm the timer WITHOUT reloading the live editor!
+    if (!forced && !WopiOriginPolicy::shouldReloadNow(m_expiresAtMs, nowMs)) {
+        scheduleRefreshBeforeExpiry();
+        return;
+    }
+    reloadSessionInternal(/*isBackgroundRefresh=*/true);
+}
+
 int WopiDocumentController::classifyNavigationUrl(const QString &targetUrl) const {
     const auto action = WopiOriginPolicy::classifyNavigation(QUrl(m_editorUrl), QUrl(targetUrl));
     return static_cast<int>(action);
@@ -146,18 +182,11 @@ void WopiDocumentController::openExternalLink(const QString &targetUrl) {
 }
 
 void WopiDocumentController::openInBrowser() {
-    if (!m_openExternalUrlFn) {
+    // SECURITY (`ADR-0018`): NEVER fall back to `m_editorUrl` — it embeds the short-lived WOPI access token!
+    if (!m_openExternalUrlFn || !hasWebUrl()) {
         return;
     }
-    const QUrl web(m_webUrl);
-    if (WopiOriginPolicy::isValidEditorUrl(web)) {
-        m_openExternalUrlFn(m_webUrl);
-        return;
-    }
-    const QUrl ed(m_editorUrl);
-    if (WopiOriginPolicy::isValidEditorUrl(ed)) {
-        m_openExternalUrlFn(m_editorUrl);
-    }
+    m_openExternalUrlFn(m_webUrl);
 }
 
 void WopiDocumentController::setDiscussionVisible(bool visible) {
@@ -226,10 +255,11 @@ void WopiDocumentController::closeSession() {
     releaseDiscussionInterest();
 }
 
-void WopiDocumentController::armRefreshTimerForTest(int delayMs) {
+void WopiDocumentController::armRefreshTimerForTest(int delayMs, bool forceReloadOnTick) {
     if (m_closed || delayMs <= 0) {
         return;
     }
+    m_forceReloadNextTick = forceReloadOnTick;
     m_refreshTimer.start(delayMs);
 }
 
@@ -249,7 +279,6 @@ void WopiDocumentController::acquireDiscussionInterest() {
                 return;
             }
             const quint64 leaseId = *res.value;
-            // If window closed or drawer collapsed/retargeted while acquire was in flight, release immediately!
             if (!self || self->m_closed || !self->m_discussionVisible || leaseGen != self->m_discussionLeaseGen) {
                 if (backendPtr) {
                     backendPtr->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});

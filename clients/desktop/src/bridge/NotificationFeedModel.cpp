@@ -103,17 +103,28 @@ void NotificationFeedModel::setLoading(bool loading, bool failed) {
 }
 
 void NotificationFeedModel::setPage(const AlkemioNotificationsPageDto &page, bool append) {
+    auto applyRespondedFilter = [this](AlkemioNotificationItemDto &item) {
+        if (!item.targetRequestId.isEmpty() && m_respondedRequestIds.contains(item.targetRequestId)) {
+            item.targetRequestId.clear();
+            item.requestAvailableEvents.clear();
+            item.isRead = true;
+        }
+    };
     if (!append) {
         m_allItems = page.items;
+        for (auto &it : m_allItems) {
+            applyRespondedFilter(it);
+        }
     } else {
         QSet<QString> seen;
         seen.reserve(m_allItems.size());
         for (const auto &it : m_allItems) {
             seen.insert(it.id);
         }
-        for (const auto &it : page.items) {
+        for (auto it : page.items) {
             if (!seen.contains(it.id)) {
-                m_allItems.append(it);
+                applyRespondedFilter(it);
+                m_allItems.append(std::move(it));
             }
         }
     }
@@ -176,8 +187,37 @@ void NotificationFeedModel::markIdsUnreadLocally(const QStringList &ids) {
     }
 }
 
+void NotificationFeedModel::markRequestRespondedLocally(const QString &requestId) {
+    const QString rid = requestId.trimmed();
+    if (rid.isEmpty()) {
+        return;
+    }
+    m_respondedRequestIds.insert(rid);
+    int newlyRead = 0;
+    bool changed = false;
+    for (auto &it : m_allItems) {
+        if (it.targetRequestId == rid) {
+            if (!it.isRead) {
+                it.isRead = true;
+                ++newlyRead;
+            }
+            it.targetRequestId.clear();
+            it.requestAvailableEvents.clear();
+            changed = true;
+        }
+    }
+    if (newlyRead > 0) {
+        m_unreadCount = qMax(0, m_unreadCount - newlyRead);
+        emit unreadCountChanged();
+    }
+    if (changed) {
+        rebuildVisible();
+    }
+}
+
 void NotificationFeedModel::clear() {
     m_allItems.clear();
+    m_respondedRequestIds.clear();
     m_endCursor.clear();
     m_hasNextPage = false;
     if (m_unreadCount != 0) {
@@ -250,9 +290,9 @@ QString NotificationFeedModel::classifyBucket(const AlkemioNotificationItemDto &
                            item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     const bool isReply = item.kind.contains(QLatin1String("reply"), Qt::CaseInsensitive) ||
                          item.kind.contains(QLatin1String("comment"), Qt::CaseInsensitive);
-    const bool isInvite = !item.targetRequestId.isEmpty() ||
-                          item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
-                          item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
+    const bool isInvite = !item.targetRequestId.isEmpty() &&
+                          (item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
+                           item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive));
     const bool isPoll = item.kind.contains(QLatin1String("poll"), Qt::CaseInsensitive) ||
                         item.category.contains(QLatin1String("poll"), Qt::CaseInsensitive);
     if (!item.isRead) {
@@ -261,6 +301,7 @@ QString NotificationFeedModel::classifyBucket(const AlkemioNotificationItemDto &
         }
         return QStringLiteral("moved");
     }
+    // Answered invitations have cleared targetRequestId so they drop cleanly into `earlier`.
     if (isInvite || isPoll) {
         return QStringLiteral("still_open");
     }

@@ -244,6 +244,10 @@ public:
     QPair<QString, QString> lastMembershipRequestResponse() const { return m_lastMembershipResponse; }
     int wopiOpenCallCount() const { return m_wopiOpenCallCount; }
     void setNextWopiExpiryOffsetMsForTest(std::int64_t offsetMs) { m_wopiExpiryOffsetMs = offsetMs; }
+    void seedActivityStillOpenItemForDemo();
+    void seedExtraPostsForPaginationTest(const QString &spaceId, int extraCount);
+    void seedExtraResponsesForPaginationTest(const QString &postId, int extraCount);
+    void seedExtraMembersForPaginationTest(const QString &spaceId, int extraCount);
 
     struct RecordedMarkReadCall {
         QString roomId;

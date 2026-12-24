@@ -22,6 +22,7 @@ class WopiDocumentController final : public QObject {
     Q_PROPERTY(QString editorUrl READ editorUrl NOTIFY sessionChanged)
     Q_PROPERTY(QString verifiedHost READ verifiedHost NOTIFY sessionChanged)
     Q_PROPERTY(QString webUrl READ webUrl NOTIFY sessionChanged)
+    Q_PROPERTY(bool hasWebUrl READ hasWebUrl NOTIFY sessionChanged)
     Q_PROPERTY(bool canEdit READ canEdit NOTIFY sessionChanged)
     Q_PROPERTY(QString editDeniedReason READ editDeniedReason NOTIFY sessionChanged)
     Q_PROPERTY(qint64 expiresAtMs READ expiresAtMs NOTIFY sessionChanged)
@@ -51,6 +52,7 @@ public:
     QString editorUrl() const { return m_editorUrl; }
     QString verifiedHost() const { return m_verifiedHost; }
     QString webUrl() const { return m_webUrl; }
+    bool hasWebUrl() const;
     bool canEdit() const { return m_canEdit; }
     QString editDeniedReason() const { return m_editDeniedReason; }
     qint64 expiresAtMs() const { return m_expiresAtMs; }
@@ -77,8 +79,8 @@ public:
     Q_INVOKABLE void sendDiscussionMessage(const QString &text);
     Q_INVOKABLE void closeSession();
 
-    // Test helper to arm the expiry timer with a short delay deterministically.
-    void armRefreshTimerForTest(int delayMs);
+    // Test helpers for deterministic expiry timer checks.
+    void armRefreshTimerForTest(int delayMs, bool forceReloadOnTick = true);
     bool isRefreshTimerActive() const { return m_refreshTimer.isActive(); }
 
 signals:
@@ -89,6 +91,8 @@ signals:
     void discussionSendFinished(bool ok);
 
 private:
+    void reloadSessionInternal(bool isBackgroundRefresh);
+    void handleRefreshTimerTick();
     void acquireDiscussionInterest();
     void releaseDiscussionInterest();
     void refreshDiscussionTimeline();
@@ -108,6 +112,7 @@ private:
     QString m_errorText;
     int m_refreshCount = 0;
     bool m_closed = false;
+    bool m_forceReloadNextTick = false;
     quint64 m_loadGen = 0;
 
     QString m_discussionRoomId;

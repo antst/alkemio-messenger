@@ -884,30 +884,20 @@ Window {
                     }
                 }
 
-                // Attached Discussion drawer toggle (ADR-0018: "a discussion never floats alone")
+                // Attached Discussion drawer toggle (ADR-0018: per-window independent Discussion controller)
                 ClarityButton {
                     objectName: "whiteboardDiscussionToggleBtn"
-                    readonly property string discRoomId:
-                        (root.appController && typeof root.appController.documentDiscussionRoomId === "function" && root.documentId.length > 0)
-                        ? root.appController.documentDiscussionRoomId(root.documentId) : ""
-                    visible: discRoomId.length > 0
+                    readonly property var boardDisc:
+                        (root.appController && typeof root.appController.documentDiscussionController === "function" && root.documentId.length > 0)
+                        ? root.appController.documentDiscussionController(root.documentId) : null
+                    visible: Boolean(boardDisc && boardDisc.hasRoom)
                     variant: "secondary"
                     implicitHeight: 28
-                    active: boardDiscussionDrawer.visible
+                    active: Boolean(boardDisc && boardDisc.visible)
                     iconSource: ClarityIcons.spacesDiscussion
                     text: ClarityStrings.spacesDiscussion
                     onClicked: {
-                        if (!root.appController) return
-                        if (boardDiscussionDrawer.drawerOpen) {
-                            boardDiscussionDrawer.drawerOpen = false
-                            root.appController.closeSpaceDiscussion()
-                        } else {
-                            boardDiscussionDrawer.drawerOpen = true
-                            root.appController.openSpaceDiscussion(
-                                discRoomId,
-                                root.docController ? root.docController.title : ClarityStrings.spacesDiscussion,
-                                "comments")
-                        }
+                        if (boardDisc) boardDisc.toggle()
                     }
                 }
 
@@ -1182,31 +1172,29 @@ Window {
                 onBeforeCanvasPointerDown: root.commitOrCancelInlineText()
             }
 
-            // Attached Discussion Drawer (`ADR-0018`)
+            // Attached Discussion Drawer (`ADR-0018` — independent per-window controller)
             SpaceDiscussionDrawer {
                 id: boardDiscussionDrawer
                 objectName: "whiteboardAttachedDiscussionDrawer"
-                property bool drawerOpen: false
-                readonly property string discRoomId:
-                    (root.appController && typeof root.appController.documentDiscussionRoomId === "function" && root.documentId.length > 0)
-                    ? root.appController.documentDiscussionRoomId(root.documentId) : ""
-                visible: drawerOpen && discRoomId.length > 0
+                readonly property var boardDisc:
+                    (root.appController && typeof root.appController.documentDiscussionController === "function" && root.documentId.length > 0)
+                    ? root.appController.documentDiscussionController(root.documentId) : null
+                visible: Boolean(boardDisc && boardDisc.hasRoom && boardDisc.visible)
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 anchors.right: parent.right
                 width: 340
                 z: 45
                 drawerTitle: ClarityStrings.spacesDiscussion + " · " + (root.docController ? root.docController.title : ClarityStrings.docKindWhiteboard)
-                timelineModel: root.appController ? root.appController.spaceDiscussionTimeline : null
-                roomId: discRoomId
+                timelineModel: boardDisc ? boardDisc.timeline : null
+                roomId: boardDisc ? boardDisc.roomId : ""
                 authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
-                signalOwner: root.appController
+                signalOwner: boardDisc
                 onSendMessage: function(txt) {
-                    if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
+                    if (boardDisc) boardDisc.sendMessage(txt)
                 }
                 onCloseRequested: function() {
-                    drawerOpen = false
-                    if (root.appController) root.appController.closeSpaceDiscussion()
+                    if (boardDisc) boardDisc.visible = false
                 }
             }
 

@@ -2155,7 +2155,7 @@ Item {
                 mockSpaceCtrl.destroy()
             }
 
-            // 2. SpaceDiscussionDrawer: PlainText security + Quote prefill
+            // 2. SpaceDiscussionDrawer: PlainText security + Styled Quote block + Quote prefill
             const discModel = Qt.createQmlObject(`
                 import QtQuick 6.8
                 ListModel {
@@ -2167,8 +2167,8 @@ Item {
                         senderAvatarColorIndex: 1
                         isSelf: false
                         timeText: "14:20"
-                        bodyPlain: "<img src='https://evil.example/p.png'> Check D14"
-                        displayBodyPlain: "<img src='https://evil.example/p.png'> Check D14"
+                        bodyPlain: "> \\"€40k pilot cap\\"\\n\\n<img src='https://evil.example/p.png'> Check D14"
+                        displayBodyPlain: "> \\"€40k pilot cap\\"\\n\\n<img src='https://evil.example/p.png'> Check D14"
                         mediaFilename: ""
                         mediaFriendlyLabel: ""
                     }
@@ -2190,12 +2190,19 @@ Item {
                 tryVerify(() => findChild(disc, "spaceDiscussionBodyText") !== null, 1000)
                 const dTitle = findChild(disc, "spaceDiscussionTitleText")
                 const dSender = findChild(disc, "spaceDiscussionSenderText")
+                const dQuoteCard = findChild(disc, "spaceDiscussionQuoteCard")
+                const dQuoteTxt = findChild(disc, "spaceDiscussionQuoteText")
                 const dBody = findChild(disc, "spaceDiscussionBodyText")
                 const dInput = findChild(disc, "spaceDiscussionInput")
-                verify(dTitle !== null && dSender !== null && dBody !== null && dInput !== null)
+                verify(dTitle !== null && dSender !== null && dQuoteCard !== null &&
+                       dQuoteTxt !== null && dBody !== null && dInput !== null)
                 compare(dTitle.textFormat, Text.PlainText)
                 compare(dSender.textFormat, Text.PlainText)
+                compare(dQuoteCard.visible, true)
+                compare(dQuoteTxt.textFormat, Text.PlainText)
+                compare(dQuoteTxt.text, "€40k pilot cap")
                 compare(dBody.textFormat, Text.PlainText)
+                compare(dBody.text, "<img src='https://evil.example/p.png'> Check D14")
                 disc.applyQuotePrefill("> €40k pilot cap\n\n")
                 compare(dInput.text, "> €40k pilot cap\n\n")
             } finally {
@@ -2203,7 +2210,7 @@ Item {
                 discModel.destroy()
             }
 
-            // 3. WopiDocumentWindow: View-only badge, verified host, Reload, and toggleable attached Discussion drawer
+            // 3. WopiDocumentWindow: View-only badge hidden on load error, Open-in-browser hidden when !hasWebUrl
             const mockWopi = Qt.createQmlObject(`
                 import QtQuick 6.8
                 QtObject {
@@ -2213,6 +2220,7 @@ Item {
                     property string editorUrl: "https://office.alkem.io/browser/dist/cool.html"
                     property string verifiedHost: "office.alkem.io"
                     property string webUrl: "https://alkem.io/coastal/documents/q3-pilot-budget"
+                    property bool hasWebUrl: true
                     property bool canEdit: false
                     property string editDeniedReason: "You have view-only access."
                     property bool loading: false
@@ -2243,16 +2251,25 @@ Item {
                 const wTitle = findChild(wopiWin.contentItem, "wopiWindowTitleText")
                 const wViewOnly = findChild(wopiWin.contentItem, "wopiViewOnlyBadge")
                 const wHost = findChild(wopiWin.contentItem, "wopiVerifiedHostBadge")
+                const wOpenBrowser = findChild(wopiWin.contentItem, "wopiOpenBrowserBtn")
                 const wReload = findChild(wopiWin.contentItem, "wopiReloadBtn")
                 const wDiscToggle = findChild(wopiWin.contentItem, "wopiDiscussionToggleBtn")
                 const wDiscDrawer = findChild(wopiWin.contentItem, "wopiDiscussionDrawer")
-                verify(wTitle !== null && wViewOnly !== null && wHost !== null &&
+                verify(wTitle !== null && wViewOnly !== null && wHost !== null && wOpenBrowser !== null &&
                        wReload !== null && wDiscToggle !== null && wDiscDrawer !== null)
 
                 compare(wTitle.textFormat, Text.PlainText)
                 compare(wViewOnly.visible, true)
+                compare(wOpenBrowser.visible, true)
                 compare(wHost.visible, true)
                 compare(wDiscDrawer.visible, false)
+
+                // Opus #7: Hide View-only badge on load error & hide Open in browser when !hasWebUrl!
+                mockWopi.errorText = "Network offline"
+                compare(wViewOnly.visible, false)
+                mockWopi.errorText = ""
+                mockWopi.hasWebUrl = false
+                compare(wOpenBrowser.visible, false)
 
                 wReload.clicked()
                 compare(mockWopi.reloadCalls, 1)

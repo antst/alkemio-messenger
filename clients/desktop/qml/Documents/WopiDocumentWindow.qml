@@ -22,7 +22,11 @@ Window {
     readonly property var wopi: docController
     readonly property string docType: (wopi && wopi.docType) ? String(wopi.docType) : "office_text"
     readonly property string docTitle: (wopi && wopi.title) ? String(wopi.title) : ClarityStrings.officeTypeText
-    readonly property bool isViewOnly: Boolean(wopi && !wopi.canEdit && !wopi.loading)
+    readonly property bool hasLoadError: Boolean(wopi && wopi.errorText && String(wopi.errorText).length > 0)
+    readonly property bool hasLoadedSession: Boolean(wopi && wopi.editorUrl && String(wopi.editorUrl).length > 0)
+    // Opus R2 #7: NEVER show "View only" badge when the session failed to load!
+    readonly property bool isViewOnly: Boolean(wopi && hasLoadedSession && !hasLoadError && !wopi.canEdit && !wopi.loading)
+    readonly property bool hasWebUrl: Boolean(wopi && wopi.hasWebUrl)
     readonly property string verifiedHost: (wopi && wopi.verifiedHost) ? String(wopi.verifiedHost) : ""
     readonly property bool hasDiscussion: Boolean(wopi && wopi.hasDiscussion)
     readonly property bool discussionOpen: Boolean(wopi && wopi.discussionVisible)
@@ -191,6 +195,7 @@ Window {
 
                 ClarityButton {
                     objectName: "wopiOpenBrowserBtn"
+                    visible: root.hasWebUrl
                     variant: "secondary"
                     implicitHeight: 30
                     iconSource: ClarityIcons.messageExternalLink

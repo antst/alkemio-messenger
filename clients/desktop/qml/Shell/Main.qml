@@ -495,19 +495,24 @@ ApplicationWindow {
             shellView.showVisualQaSpacesSwitcher()
         } else if (AlkemioInitialScene === "spaces-lens-outline") {
             shellView.showVisualQaSpacesLensOutline()
-        } else if (AlkemioInitialScene === "spaces-poll-review") {
-            shellView.showVisualQaSpacesPollReview()
+        } else if (AlkemioInitialScene === "spaces-poll-quote") {
+            shellView.showVisualQaSpacesPollQuote()
+        } else if (AlkemioInitialScene === "spaces-review-mode") {
+            shellView.showVisualQaSpacesReviewMode()
         } else if (AlkemioInitialScene === "activity-briefing") {
             shellView.showVisualQaActivityBriefing()
-        } else if (AlkemioInitialScene === "wopi-office") {
+        } else if (AlkemioInitialScene === "wopi-office" || AlkemioInitialScene === "wopi-office-readonly") {
             if (AlkemioApp) {
+                const isRo = (AlkemioInitialScene === "wopi-office-readonly")
+                const docId = isRo ? "doc-office-readonly" : "doc-office-budget"
+                const title = isRo ? "Municipal Grant Cap (Read Only)" : "Q3 Pilot Budget"
                 AlkemioApp.openWopiDocument(
-                    "doc-office-budget",
+                    docId,
                     "office_sheet",
-                    "Q3 Pilot Budget",
+                    title,
                     "https://alkem.io/coastal/documents/q3-pilot-budget",
                     "room-doc-office-budget")
-                const wopiCtrl = AlkemioApp.documentController("doc-office-budget")
+                const wopiCtrl = AlkemioApp.documentController(docId)
                 if (wopiCtrl) {
                     wopiCtrl.discussionVisible = true
                 }

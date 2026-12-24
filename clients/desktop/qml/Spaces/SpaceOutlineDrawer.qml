@@ -480,6 +480,16 @@ Rectangle {
                             }
                         }
                     }
+
+                    ClarityButton {
+                        objectName: "spaceOutlineLoadMoreMembersBtn"
+                        visible: Boolean(root.appController && root.appController.spaceMembersHasNextPage)
+                        Layout.fillWidth: true
+                        variant: "secondary"
+                        implicitHeight: 32
+                        text: qsTr("Load more")
+                        onClicked: if (root.appController) root.appController.loadMoreSpaceMembers()
+                    }
                 }
             }
         }

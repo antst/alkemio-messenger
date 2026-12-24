@@ -592,6 +592,7 @@ public:
         cb(BackendResult<WopiDocumentSessionDto>::err(
             BackendError{ErrorKind::Unavailable, QStringLiteral("office documents unavailable"), 0}));
     }
+    virtual void seedActivityStillOpenItemForDemo() {}
 
 signals:
     void syncStatusChanged(SyncStatusDto status);
