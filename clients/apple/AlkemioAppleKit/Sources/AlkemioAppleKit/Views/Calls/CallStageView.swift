@@ -181,22 +181,62 @@ public struct MinimizedCallSidebarCard: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    store.showCallStage = true
-                } label: {
-                    Text(ClarityStrings.callsExpandStage)
-                        .font(ClarityTokens.Typography.badge.font.weight(.semibold))
-                        .foregroundStyle(ClarityTokens.Colors.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            ClarityTokens.Colors.surfaceSelected,
-                            in: Capsule(style: .circular)
-                        )
+                if store.isCallUndocked {
+                    HStack(spacing: 4) {
+                        Button {
+                            store.focusCallWindow()
+                        } label: {
+                            Text(ClarityStrings.callsFocusWindow)
+                                .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                                .foregroundStyle(ClarityTokens.Colors.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    ClarityTokens.Colors.surfaceSelected,
+                                    in: Capsule(style: .circular)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(ClarityStrings.callsFocusWindow)
+                        .accessibilityLabel(ClarityStrings.callsFocusWindow)
+
+                        Button {
+                            store.dockCallWindow()
+                        } label: {
+                            ClarityIconView(.callDock, size: 12.5, lineWidth: 1.8)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .frame(width: 24, height: 24)
+                                .background(
+                                    ClarityTokens.Colors.surfaceCanvas,
+                                    in: Circle()
+                                )
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(ClarityStrings.callsDock)
+                        .accessibilityLabel(ClarityStrings.callsDock)
+                    }
+                } else {
+                    Button {
+                        store.showCallStage = true
+                    } label: {
+                        Text(ClarityStrings.callsExpandStage)
+                            .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                ClarityTokens.Colors.surfaceSelected,
+                                in: Capsule(style: .circular)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(ClarityStrings.callsExpandStage)
+                    .accessibilityLabel(ClarityStrings.callsExpandStage)
                 }
-                .buttonStyle(.plain)
-                .help(ClarityStrings.callsExpandStage)
-                .accessibilityLabel(ClarityStrings.callsExpandStage)
             }
 
             HStack(spacing: ClarityTokens.Space.s8) {
@@ -277,16 +317,21 @@ public struct MinimizedCallSidebarCard: View {
     }
 
     private func statusSubtitle(elapsedSeconds: UInt64) -> String {
+        let base: String
         switch store.callConnectionState {
         case .connecting:
-            return ClarityStrings.settingsConnectionConnecting
+            base = ClarityStrings.settingsConnectionConnecting
         case .reconnecting, .failed:
-            return ClarityStrings.callsInterrupted
+            base = ClarityStrings.callsInterrupted
         case .connected:
-            return formatCallElapsedDuration(elapsedSecs: elapsedSeconds)
+            base = formatCallElapsedDuration(elapsedSecs: elapsedSeconds)
         case .disconnected:
-            return ClarityStrings.callsLeave
+            base = ClarityStrings.callsLeave
         }
+        if store.isCallUndocked {
+            return "\(ClarityStrings.callsInSeparateWindow) · \(base)"
+        }
+        return base
     }
 }
 
@@ -318,15 +363,25 @@ public struct CallStageView: View {
     private var isHudFocused: Bool { focusedHudControl != nil }
 
     private let fixedElapsedSeconds: UInt64?
+    public let isUndocked: Bool
 
-    public init(store: MessengerStore, fixedElapsedSeconds: UInt64? = nil) {
+    public init(
+        store: MessengerStore,
+        isUndocked: Bool = false,
+        fixedElapsedSeconds: UInt64? = nil
+    ) {
         self.store = store
+        self.isUndocked = isUndocked
         self.fixedElapsedSeconds = fixedElapsedSeconds
     }
 
     private var activeScreenSharePresenter: CallParticipantState? {
         store.callParticipants.first(where: { !$0.isLocal && $0.screenShareVideoTrack != nil })
             ?? store.callParticipants.first(where: { $0.screenShareVideoTrack != nil })
+    }
+
+    private var hasActiveScreenShare: Bool {
+        activeScreenSharePresenter != nil || store.activeScreenShareSource != nil
     }
 
     private var isAnyVideoShowing: Bool {
@@ -337,10 +392,10 @@ public struct CallStageView: View {
     }
 
     private var effectiveLayoutMode: FfiCallLayoutMode {
-        if activeScreenSharePresenter != nil || store.activeScreenShareSource != nil {
-            return store.callLayoutMode == .grid ? .grid : .shareFocus
+        if store.callLayoutMode == .shareFocus && !hasActiveScreenShare {
+            return .grid
         }
-        return store.callLayoutMode == .shareFocus ? .grid : store.callLayoutMode
+        return store.callLayoutMode
     }
 
     public var body: some View {
@@ -444,26 +499,108 @@ public struct CallStageView: View {
 
             Spacer()
 
-            Button {
-                store.showCallStage = false
-            } label: {
-                HStack(spacing: 6) {
-                    ClarityIconView(.navChats, size: 14, lineWidth: 1.8)
-                    Text(ClarityStrings.callsBackToChat)
-                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+            HStack(spacing: ClarityTokens.Space.s8) {
+                Button {
+                    store.toggleCallChat()
+                } label: {
+                    HStack(spacing: 6) {
+                        ClarityIconView(.callChat, size: 14, lineWidth: 1.8)
+                        Text(ClarityStrings.callsChat)
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        if store.callRoomUnreadCount > 0 && !store.isCallChatVisible {
+                            Text("\(min(store.callRoomUnreadCount, 99))")
+                                .font(ClarityTokens.Typography.badge.font.weight(.bold))
+                                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(ClarityTokens.Colors.accent, in: Capsule(style: .circular))
+                        }
+                    }
+                    .foregroundStyle(store.isCallChatVisible ? ClarityTokens.Colors.textOnAccent : .white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        store.isCallChatVisible ? ClarityTokens.Colors.accent : ClarityTokens.Colors.surfaceHud,
+                        in: Capsule(style: .circular)
+                    )
+                    .overlay(
+                        Capsule(style: .circular)
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                    )
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
-                .overlay(
-                    Capsule(style: .circular)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-                )
+                .buttonStyle(.plain)
+                .help(store.isCallChatVisible ? ClarityStrings.callsHideChat : ClarityStrings.callsShowChat)
+                .accessibilityLabel(store.isCallChatVisible ? ClarityStrings.callsHideChat : ClarityStrings.callsShowChat)
+
+                #if os(macOS)
+                if isUndocked {
+                    Button {
+                        store.dockCallWindow()
+                    } label: {
+                        HStack(spacing: 6) {
+                            ClarityIconView(.callDock, size: 14, lineWidth: 1.8)
+                            Text(ClarityStrings.callsDock)
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+                        .overlay(
+                            Capsule(style: .circular)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(ClarityStrings.callsDock)
+                    .accessibilityLabel(ClarityStrings.callsDock)
+                } else {
+                    Button {
+                        store.undockCallWindow()
+                    } label: {
+                        HStack(spacing: 6) {
+                            ClarityIconView(.callUndock, size: 14, lineWidth: 1.8)
+                            Text(ClarityStrings.callsUndock)
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+                        .overlay(
+                            Capsule(style: .circular)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(ClarityStrings.callsUndock)
+                    .accessibilityLabel(ClarityStrings.callsUndock)
+                }
+                #endif
+
+                if !isUndocked {
+                    Button {
+                        store.showCallStage = false
+                    } label: {
+                        HStack(spacing: 6) {
+                            ClarityIconView(.navChats, size: 14, lineWidth: 1.8)
+                            Text(ClarityStrings.callsBackToChat)
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+                        .overlay(
+                            Capsule(style: .circular)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(ClarityStrings.callsBackToChat)
+                    .accessibilityLabel(ClarityStrings.callsBackToChat)
+                }
             }
-            .buttonStyle(.plain)
-            .help(ClarityStrings.callsBackToChat)
-            .accessibilityLabel(ClarityStrings.callsBackToChat)
         }
     }
 
@@ -514,9 +651,10 @@ public struct CallStageView: View {
     }
 
     private var gridLayout: some View {
-        let count = UInt32(max(1, store.callParticipants.count))
-        let colCount = Int(max(1, computeCallGridColumns(participantCount: count, layoutMode: .grid)))
-        let rowCount = max(1, Int(ceil(Double(store.callParticipants.count) / Double(colCount))))
+        let includeShareTile = hasActiveScreenShare
+        let totalTileCount = max(1, store.callParticipants.count + (includeShareTile ? 1 : 0))
+        let colCount = Int(max(1, computeCallGridColumns(participantCount: UInt32(totalTileCount), layoutMode: .grid)))
+        let rowCount = max(1, Int(ceil(Double(totalTileCount) / Double(colCount))))
         let spacing: CGFloat = 14
 
         return GeometryReader { geo in
@@ -532,6 +670,10 @@ public struct CallStageView: View {
             )
 
             LazyVGrid(columns: columns, spacing: spacing) {
+                if includeShareTile {
+                    screenShareGridTile
+                        .frame(width: tileW, height: tileH)
+                }
                 ForEach(store.callParticipants) { participant in
                     participantTile(participant, compact: false)
                         .frame(width: tileW, height: tileH)
@@ -539,6 +681,63 @@ public struct CallStageView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
         }
+    }
+
+    private var screenShareGridTileLabel: String {
+        if let presenter = activeScreenSharePresenter {
+            let name = normalizeCallParticipantName(rawName: presenter.name, isLocal: presenter.isLocal)
+            return ClarityStrings.callsScreenShareTile.replacingOccurrences(of: "{name}", with: name)
+        }
+        return ClarityStrings.callsScreenShareTile.replacingOccurrences(of: "{name}", with: "You")
+    }
+
+    private var screenShareGridTile: some View {
+        ZStack(alignment: .bottomLeading) {
+            if let presenter = activeScreenSharePresenter, let track = presenter.screenShareVideoTrack {
+                SwiftUIVideoView(track, layoutMode: .fit, mirrorMode: .off)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
+            } else {
+                Color.white.opacity(0.06)
+                    .overlay {
+                        VStack(spacing: 8) {
+                            ClarityIconView(.callScreenShare, size: 30, lineWidth: 1.6)
+                                .foregroundStyle(ClarityTokens.Colors.accent)
+                            if let title = store.activeScreenShareSource?.title, !title.isEmpty {
+                                Text(title)
+                                    .font(ClarityTokens.Typography.caption.font)
+                                    .foregroundStyle(Color.white.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(12)
+                    }
+            }
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(ClarityTokens.Colors.accent)
+                    .frame(width: 7, height: 7)
+                Text(screenShareGridTileLabel)
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+            .padding(10)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.accent.opacity(0.65), lineWidth: 1.5)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture {
+            store.callLayoutMode = .shareFocus
+        }
+        .accessibilityLabel(screenShareGridTileLabel)
     }
 
     private var speakerLayout: some View {
@@ -969,6 +1168,32 @@ public struct CallStageView: View {
             }
 
             // Screen share toggle
+            #if os(iOS)
+            hudCircleButton(
+                icon: store.activeScreenShareSource != nil ? .callScreenShareOff : .callScreenShare,
+                help: store.activeScreenShareSource != nil
+                    ? ClarityStrings.callsStopBroadcast
+                    : ClarityStrings.callsShareScreen,
+                isActive: store.activeScreenShareSource != nil
+            ) {
+                if store.activeScreenShareSource != nil {
+                    Task { await store.stopScreenShare() }
+                } else {
+                    IOSReplayKitPickerLauncher.presentBroadcastPicker()
+                    Task {
+                        await store.startScreenShare(
+                            source: ScreenShareSourceDescriptor(
+                                id: "ios-screen",
+                                kind: .display,
+                                title: "Screen"
+                            ),
+                            options: store.lastScreenShareOptions
+                        )
+                    }
+                }
+            }
+            .focused($focusedHudControl, equals: .screenShare)
+            #else
             hudCircleButton(
                 icon: store.activeScreenShareSource != nil ? .callScreenShareOff : .callScreenShare,
                 help: store.activeScreenShareSource != nil
@@ -983,6 +1208,7 @@ public struct CallStageView: View {
                 }
             }
             .focused($focusedHudControl, equals: .screenShare)
+            #endif
 
             // Participants popover
             hudCircleButton(

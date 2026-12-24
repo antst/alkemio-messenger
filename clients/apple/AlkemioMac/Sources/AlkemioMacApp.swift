@@ -190,6 +190,29 @@ struct AlkemioMacApp: App {
                     store.onOpenWhiteboardWindow = { docId in
                         openWindow(id: "whiteboard", value: docId)
                     }
+                    store.onOpenCallWindow = {
+                        openWindow(id: "call")
+                    }
+                    store.onFocusCallWindow = {
+                        if let callWindow = NSApplication.shared.windows.first(where: {
+                            $0.identifier?.rawValue == "call" || $0.title == "Call"
+                        }) {
+                            if callWindow.isMiniaturized {
+                                callWindow.deminiaturize(nil)
+                            }
+                            callWindow.makeKeyAndOrderFront(nil)
+                            NSApplication.shared.activate(ignoringOtherApps: true)
+                        } else {
+                            openWindow(id: "call")
+                        }
+                    }
+                    store.onCloseCallWindow = {
+                        for window in NSApplication.shared.windows where
+                            window.identifier?.rawValue == "call" || window.title == "Call"
+                        {
+                            window.close()
+                        }
+                    }
                 }
         }
         .defaultSize(width: 1180, height: 760)
@@ -260,6 +283,13 @@ struct AlkemioMacApp: App {
             }
         }
         .defaultSize(width: 1080, height: 760)
+
+        Window("Call", id: "call") {
+            UndockedCallWindowView(store: store)
+                .frame(minWidth: 640, minHeight: 440)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+        }
+        .defaultSize(width: 960, height: 640)
 
         Settings {
             SettingsSheetView(store: store, isEmbeddedWindow: true)

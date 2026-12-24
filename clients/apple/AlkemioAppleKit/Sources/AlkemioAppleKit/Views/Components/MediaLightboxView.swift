@@ -920,7 +920,7 @@ public struct MediaLightboxView: View {
             MediaPlaybackCoordinator.shared.activate(id: videoPlaybackId) {
                 player.pause()
             }
-            configureIOSPlaybackAudioSession(isVideo: true)
+            configureIOSPlaybackAudioSession(isVideo: true, isCallActive: store.activeCall != nil)
             player.play()
         } else {
             #if os(macOS)
@@ -954,9 +954,13 @@ public struct MediaLightboxView: View {
         videoPlaybackObserver?.invalidate()
         videoPlaybackObserver = nil
         MediaPlaybackCoordinator.shared.deactivate(id: videoPlaybackId)
+        let hadPlayer = videoPlayer != nil
         videoPlayer?.pause()
         videoPlayer?.replaceCurrentItem(with: nil)
         videoPlayer = nil
+        if hadPlayer {
+            deactivateIOSPlaybackAudioSessionAsync(isCallActive: store.activeCall != nil)
+        }
     }
 
     /// Captures the exact filesystem target approved by the user in `NSSavePanel` at validation
