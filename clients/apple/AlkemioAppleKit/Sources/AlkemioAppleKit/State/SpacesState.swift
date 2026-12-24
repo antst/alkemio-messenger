@@ -225,17 +225,18 @@ public struct WopiOriginPolicy: Equatable, Sendable {
 
 /// Space invitation gating & server-go membership verb resolution (`ACCEPT` / `REJECT`).
 public enum SpaceInvitationVerbs {
-    /// Explicit `server-go` invitee notification kinds (excludes settled admin responses like
-    /// `space_admin_community_invitation_response` and `organization_admin_associate_invitation_response`).
+    /// Explicit `server-go` invitee notification kinds (excludes settled admin responses and
+    /// `organization_invited_to_space`, which `server-go` reuses for already-accepted welcomes).
     public static let inviteeKinds: Set<String> = [
         "invitation_received",
         "vc_invited",
-        "organization_invited_to_space",
     ]
 
     /// Returns `true` ONLY for actionable Space membership invitations addressed to the invitee.
     public static func isSpaceInvitation(_ item: FfiAlkemioNotificationItem) -> Bool {
-        guard let reqId = item.targetRequestId, !reqId.isEmpty else { return false }
+        guard let reqId = item.targetRequestId, !reqId.isEmpty,
+              let spaceId = item.targetSpaceId, !spaceId.isEmpty
+        else { return false }
         let kind = item.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if kind.contains("welcome") || kind.contains("response") {
             return false

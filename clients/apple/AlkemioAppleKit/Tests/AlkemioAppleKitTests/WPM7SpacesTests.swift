@@ -144,25 +144,23 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertEqual(custom.accept, "ACCEPT_INVITE")
         XCTAssertEqual(custom.reject, "REJECT_INVITE")
 
-        // Exact server-go invitee kinds -> TRUE
-        let invReceived = makeNotification(id: "n-1", category: "INVITATION", kind: "invitation_received", isRead: false, requestId: "req-1")
-        let vcInvited = makeNotification(id: "n-2", category: "INVITATION", kind: "vc_invited", isRead: false, requestId: "req-2")
-        let orgInvited = makeNotification(id: "n-3", category: "INVITATION", kind: "organization_invited_to_space", isRead: false, requestId: "req-3")
+        // Exact server-go invitee kinds -> TRUE (requires non-empty targetSpaceId + targetRequestId)
+        let invReceived = makeNotification(id: "n-1", category: "INVITATION", kind: "invitation_received", isRead: false, spaceId: "space-1", requestId: "req-1")
+        let vcInvited = makeNotification(id: "n-2", category: "INVITATION", kind: "vc_invited", isRead: false, spaceId: "space-1", requestId: "req-2")
         XCTAssertTrue(SpaceInvitationVerbs.isSpaceInvitation(invReceived))
         XCTAssertTrue(SpaceInvitationVerbs.isSpaceInvitation(vcInvited))
-        XCTAssertTrue(SpaceInvitationVerbs.isSpaceInvitation(orgInvited))
 
-        // Settled admin responses & applications & welcome notifications -> FALSE
-        let adminSpaceResp = makeNotification(id: "n-a1", category: "INVITATION", kind: "space_admin_community_invitation_response", isRead: false, requestId: "req-a1")
-        let adminOrgResp = makeNotification(id: "n-a2", category: "INVITATION", kind: "organization_admin_associate_invitation_response", isRead: false, requestId: "req-a2")
-        let application = makeNotification(id: "n-app", category: "APPLICATION", kind: "membership_application", isRead: false, requestId: "req-app")
-        let welcome = makeNotification(id: "n-wel", category: "INVITATION", kind: "organization_invited_to_space_welcome", isRead: false, requestId: "req-wel")
+        // Settled admin responses, organization_invited_to_space (reused for welcomes), & applications -> FALSE
+        let orgInvited = makeNotification(id: "n-3", category: "INVITATION", kind: "organization_invited_to_space", isRead: false, spaceId: "space-1", requestId: "req-3")
+        let adminSpaceResp = makeNotification(id: "n-a1", category: "INVITATION", kind: "space_admin_community_invitation_response", isRead: false, spaceId: "space-1", requestId: "req-a1")
+        let adminOrgResp = makeNotification(id: "n-a2", category: "INVITATION", kind: "organization_admin_associate_invitation_response", isRead: false, spaceId: "space-1", requestId: "req-a2")
+        let application = makeNotification(id: "n-app", category: "APPLICATION", kind: "membership_application", isRead: false, spaceId: "space-1", requestId: "req-app")
+        XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(orgInvited), "organization_invited_to_space is reused for accepted welcomes")
         XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(adminSpaceResp))
         XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(adminOrgResp))
         XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(application))
-        XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(welcome))
 
-        let readOpenInvite = makeNotification(id: "n-still-open", category: "INVITATION", kind: "invitation_received", isRead: true, requestId: "req-open")
+        let readOpenInvite = makeNotification(id: "n-still-open", category: "INVITATION", kind: "invitation_received", isRead: true, spaceId: "space-1", requestId: "req-open")
         let mention = makeNotification(id: "n-mention", category: "MENTION", kind: "comment_mention", isRead: false)
 
         let before = ActivityBriefingSectioning(items: [invReceived, adminSpaceResp, mention, readOpenInvite])
@@ -250,7 +248,7 @@ final class WPM7SpacesTests: XCTestCase {
         await loadMoreTask.value
         XCTAssertFalse(store.activeSpacePosts.contains(where: { $0.id == "post-page-2" }), "Stale page-2 must be dropped")
 
-        // Opus #3: overlapping setSpaceStage calls guarded by spacePostsEpoch
+        // Opus #3: overlapping setSpaceStage calls guarded by spacePostsEpoch with distinct posts per stage
         let stage1Gate = AsyncGate()
         mock.listPostsGatesByStage["stage-1"] = stage1Gate
         let stage1Task = Task { @MainActor in
@@ -259,9 +257,235 @@ final class WPM7SpacesTests: XCTestCase {
         await stage1Gate.waitUntilEntered()
         await store.setSpaceStage("stage-2")
         XCTAssertEqual(store.activeSpaceStageId, "stage-2")
+        XCTAssertEqual(store.activeSpacePosts.map(\.id), ["post-stage-2"])
+
+        // Let stale stage-1 resolve -> must NOT overwrite stage-2's posts!
         await stage1Gate.release()
         await stage1Task.value
-        XCTAssertEqual(store.activeSpaceStageId, "stage-2", "Stale stage-1 fetch must not overwrite stage-2")
+        XCTAssertEqual(store.activeSpaceStageId, "stage-2")
+        XCTAssertEqual(store.activeSpacePosts.map(\.id), ["post-stage-2"], "Stale stage-1 posts must be dropped")
+
+        // Also verify switching stage while loadMoreSpacePosts() is in flight resets isLoadingMoreSpacePosts
+        let stageLoadGate = AsyncGate()
+        mock.listPostsGatesByCursor["cursor-stage-2"] = stageLoadGate
+        let stageMoreTask = Task { @MainActor in
+            await store.loadMoreSpacePosts()
+        }
+        await stageLoadGate.waitUntilEntered()
+        XCTAssertTrue(store.isLoadingMoreSpacePosts)
+        mock.listPostsGatesByStage.removeValue(forKey: "stage-1")
+        await store.setSpaceStage("stage-1")
+        XCTAssertFalse(store.isLoadingMoreSpacePosts, "Stage switch must reset isLoadingMoreSpacePosts immediately")
+        await stageLoadGate.release()
+        await stageMoreTask.value
+        XCTAssertEqual(store.activeSpacePosts.map(\.id), ["post-stage-1"])
+    }
+
+    func testRoomInterestLeaseTrackerSymmetricAcquireAndRelease() {
+        var tracker = RoomInterestLeaseTracker()
+        XCTAssertNil(tracker.recordAcquire(roomId: "room-a", leaseId: 101))
+        XCTAssertEqual(tracker.existingLease(for: "room-a"), 101)
+        XCTAssertEqual(tracker.recordAcquire(roomId: "room-a", leaseId: 102), 101)
+        XCTAssertNil(tracker.recordAcquire(roomId: "room-b", leaseId: 201))
+        XCTAssertEqual(tracker.leasesByRoomId.count, 2)
+
+        XCTAssertEqual(tracker.takeRelease(for: "room-a"), 102)
+        XCTAssertNil(tracker.takeRelease(for: "room-a"))
+        XCTAssertEqual(tracker.leasesByRoomId.count, 1)
+
+        let remaining = tracker.takeAllForRelease()
+        XCTAssertEqual(remaining, [201])
+        XCTAssertEqual(tracker.leasesByRoomId.count, 0)
+    }
+
+    @MainActor
+    func testSpacesSwitcherPinningPostSwitchAndSectionSwitchReleaseLeases() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        await store.loadSpaces(refreshRemote: true)
+        XCTAssertEqual(store.spaces.count, 2)
+        XCTAssertEqual(store.pinnedSpaces.map(\.id), ["space-1"])
+
+        await store.selectSpaceLens("space-1")
+        XCTAssertTrue(store.showSpaceWelcomeSheet)
+        store.dismissSpaceWelcome(spaceId: "space-1")
+        XCTAssertFalse(store.showSpaceWelcomeSheet)
+
+        store.togglePinSpace("space-1")
+        XCTAssertEqual(store.activeSpaceSummary?.isPinnedLocal, false)
+        store.togglePinSpace("space-1")
+        XCTAssertEqual(store.activeSpaceSummary?.isPinnedLocal, true)
+
+        await store.openSpaceDiscussion(roomId: "room-comments-1", kind: .comments, title: "Q3 Poll")
+        XCTAssertEqual(mock.acquiredLeases.count, 1)
+        store.selectSpacePost("post-doc")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(store.spaceDiscussion)
+        XCTAssertEqual(mock.releasedLeaseIds, [1])
+
+        await store.openSpaceDiscussion(roomId: "room-comments-2", kind: .comments, title: "Playbooks")
+        XCTAssertEqual(mock.acquiredLeases.count, 2)
+        store.selectNavSection(.chats)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(store.spaceDiscussion)
+        XCTAssertEqual(mock.releasedLeaseIds, [1, 2])
+    }
+
+    @MainActor
+    func testCursorPaginationAppendsSpacePostsAndResponses() async {
+        let mock = SpacesMockClient()
+        mock.enablePagination = true
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        await store.selectSpaceLens("space-1")
+        XCTAssertEqual(store.activeSpacePosts.count, 2)
+        XCTAssertTrue(store.activeSpacePostsHasMore)
+        XCTAssertEqual(store.activeSpacePostsEndCursor, "cursor-page-2")
+
+        await store.loadMoreSpacePosts()
+        XCTAssertEqual(store.activeSpacePosts.count, 3)
+        XCTAssertFalse(store.activeSpacePostsHasMore)
+        XCTAssertEqual(store.activeSpacePosts.last?.id, "post-page-2")
+
+        await store.openReviewMode(for: store.activeSpacePosts[1])
+        XCTAssertEqual(store.reviewResponses.count, 1)
+        XCTAssertTrue(store.reviewResponsesHasMore)
+        await store.loadMoreReviewResponses()
+        XCTAssertEqual(store.reviewResponses.count, 2)
+        XCTAssertFalse(store.reviewResponsesHasMore)
+    }
+
+    @MainActor
+    func testNotificationInvitationRejectUsesServerGoVerbAndMarksResponded() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        await store.respondToActivityInvitation(
+            notificationId: "notif-inv",
+            requestId: "req-42",
+            accept: false,
+            spaceId: "space-1"
+        )
+        XCTAssertEqual(mock.membershipResponses.last?.requestId, "req-42")
+        XCTAssertEqual(mock.membershipResponses.last?.event, "REJECT", "Must send REJECT (never decline)")
+        XCTAssertTrue(store.respondedRequestIds.contains("req-42"))
+    }
+
+    @MainActor
+    func testWopiCanonicalWebUrlAndSafeBackgroundRefresh() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        var openedWindowIds: [String] = []
+        var closedWindowIds: [String] = []
+        store.onOpenWopiWindow = { openedWindowIds.append($0) }
+        store.onCloseWopiWindow = { closedWindowIds.append($0) }
+
+        await store.openWopiDocument(
+            documentId: "doc-office-1",
+            webUrl: "https://alkem.io/hub/climate-lab/docs/doc-office-1",
+            discussionRoomId: "room-comments-1",
+            discussionTitle: "Watershed Proposal"
+        )
+        XCTAssertEqual(openedWindowIds, ["doc-office-1"])
+        XCTAssertEqual(store.wopiWebUrlByDocId["doc-office-1"], "https://alkem.io/hub/climate-lab/docs/doc-office-1")
+
+        mock.shouldFailWopiOpen = true
+        await store.openWopiDocument(documentId: "doc-office-1", isBackgroundRefresh: true)
+        XCTAssertEqual(openedWindowIds.count, 1, "Background refresh must not call onOpenWopiWindow")
+        XCTAssertNotNil(store.wopiSessionsByDocId["doc-office-1"], "Live WebView session must remain open")
+        XCTAssertNotNil(store.wopiRefreshWarningByDocId["doc-office-1"])
+
+        await store.signOut()
+        XCTAssertEqual(closedWindowIds, ["doc-office-1"])
+        XCTAssertTrue(store.wopiSessionsByDocId.isEmpty)
+    }
+
+    @MainActor
+    func testWopiDiscussionUpdatesLiveOnTimelineEventAndReleasesOldLeaseOnRoomSwitch() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        await store.openWopiDiscussion(documentId: "doc-office-1", roomId: "room-comments-1", title: "Watershed Proposal")
+        XCTAssertEqual(store.wopiDiscussionsByDocId["doc-office-1"]?.items.count, 2)
+
+        // Append a new live message to the mock's cached timeline and trigger refresh via timelineUpdated path
+        mock.extraLiveMessages.append(
+            FfiTimelineItem(
+                id: "msg-live-3",
+                matrixEventId: "$msg-live-3",
+                roomId: "room-comments-1",
+                senderId: "@nora:alkem.io",
+                senderName: "Nora Chen",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "NC",
+                senderAvatarColorIndex: 5,
+                timestampMs: 1_760_000_030_000,
+                bodyPlain: "Added the October sign-off checklist.",
+                bodyHtml: nil,
+                richBlocks: [],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent,
+                localEchoId: nil,
+                serverTsObserved: true
+            )
+        )
+        store.refreshSpaceDiscussionTimeline(for: "room-comments-1")
+        XCTAssertEqual(store.wopiDiscussionsByDocId["doc-office-1"]?.items.count, 3)
+        XCTAssertEqual(store.wopiDiscussionsByDocId["doc-office-1"]?.items.last?.id, "msg-live-3")
+
+        // Switching WOPI discussion to a different room releases the old room's lease!
+        let oldLeaseId = mock.acquiredLeases.first(where: { $0.roomId == "room-comments-1" })?.leaseId
+        await store.openWopiDiscussion(documentId: "doc-office-1", roomId: "room-comments-2", title: "Other Room")
+        XCTAssertNotNil(oldLeaseId)
+        XCTAssertTrue(mock.releasedLeaseIds.contains(oldLeaseId!), "Switching WOPI discussion room must release old lease")
     }
 
     @MainActor
@@ -689,6 +913,7 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
     var acquireGatesByRoomId: [String: AsyncGate] = [:]
     var listPostsGatesByCursor: [String: AsyncGate] = [:]
     var listPostsGatesByStage: [String: AsyncGate] = [:]
+    var extraLiveMessages: [FfiTimelineItem] = []
 
     private let sampleSpaces: [FfiSpaceSummary] = [
         FfiSpaceSummary(
@@ -976,6 +1201,24 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
             p.title = "Page 2 Hydrological Archive"
             return FfiPostPage(items: [p], endCursor: nil, hasNextPage: false)
         }
+        if enablePagination && after == "cursor-stage-2" {
+            var p = makeSamplePosts()[1]
+            p.id = "post-stage-2-page-2"
+            p.title = "Stage 2 Page 2"
+            return FfiPostPage(items: [p], endCursor: nil, hasNextPage: false)
+        }
+        if enablePagination && stageUuid == "stage-1" {
+            var p = makeSamplePosts()[0]
+            p.id = "post-stage-1"
+            p.stageId = "stage-1"
+            return FfiPostPage(items: [p], endCursor: nil, hasNextPage: false)
+        }
+        if enablePagination && stageUuid == "stage-2" {
+            var p = makeSamplePosts()[1]
+            p.id = "post-stage-2"
+            p.stageId = "stage-2"
+            return FfiPostPage(items: [p], endCursor: "cursor-stage-2", hasNextPage: true)
+        }
         return FfiPostPage(
             items: makeSamplePosts(),
             endCursor: enablePagination ? "cursor-page-2" : nil,
@@ -983,11 +1226,21 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
         )
     }
     override func listPostResponses(postUuid: String, mineOnly: Bool, order: FfiPostOrder, first: UInt32, after: String?) async throws -> FfiPostPage {
+        if enablePagination && after == "resp-page-2" {
+            var r2 = makeSamplePosts()[1]
+            r2.id = "resp-2"
+            r2.title = "South District Flood SOP Draft"
+            return FfiPostPage(items: [r2], endCursor: nil, hasNextPage: false)
+        }
         var r1 = makeSamplePosts()[1]
         r1.id = "resp-1"
         r1.title = "North District Flood SOP Draft"
         r1.tagline = "Alert threshold playbook for 48-hour river surge warnings."
-        return FfiPostPage(items: [r1], endCursor: nil, hasNextPage: false)
+        return FfiPostPage(
+            items: [r1],
+            endCursor: enablePagination ? "resp-page-2" : nil,
+            hasNextPage: enablePagination
+        )
     }
     override func votePoll(postUuid: String, optionUuids: [String]) async throws -> FfiPostItem {
         votedPolls.append((postUuid, optionUuids))
@@ -1045,6 +1298,6 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
         )
     }
     override func cachedTimeline(roomUuid: String, beforeTsMs: Int64?, limit: UInt32) throws -> [FfiTimelineItem] {
-        roomUuid == "room-comments-1" ? sampleMessages : []
+        roomUuid == "room-comments-1" ? (sampleMessages + extraLiveMessages) : []
     }
 }

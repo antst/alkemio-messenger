@@ -604,7 +604,8 @@ public struct SpaceDetailReaderView: View {
 
                 Spacer()
 
-                Text("\(store.reviewResponses.count) responses")
+                let totalCount = max(store.reviewResponses.count, Int(store.selectedSpacePost?.responseCount ?? 0))
+                Text("\(totalCount) \(totalCount == 1 ? "response" : "responses")")
                     .font(ClarityTokens.Typography.caption.font)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
             }

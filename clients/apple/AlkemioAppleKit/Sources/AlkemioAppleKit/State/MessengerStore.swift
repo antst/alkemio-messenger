@@ -540,7 +540,6 @@ public final class MessengerStore {
     var spaceDiscussionEpoch: UInt64 = 0
     var wopiDiscussionEpochsByDocId: [String: UInt64] = [:]
     var wopiInstanceTokensByDocId: [String: UUID] = [:]
-    var wopiRefreshRetriesByDocId: [String: Int] = [:]
     @ObservationIgnored var wopiRefreshTasksByDocId: [String: Task<Void, Never>] = [:]
     public var alkemioNotificationsError: String?
     private var alkemioNotificationsRequestEpoch: UInt64 = 0
@@ -1823,7 +1822,9 @@ public final class MessengerStore {
             if activeCall?.roomId == roomId {
                 refreshCallRoomTimeline(for: roomId, countUnreadDelta: !isCallChatActuallyOnScreen)
             }
-            if spaceDiscussion?.roomId == roomId {
+            if spaceDiscussion?.roomId == roomId
+                || wopiDiscussionsByDocId.values.contains(where: { $0.roomId == roomId })
+            {
                 refreshSpaceDiscussionTimeline(for: roomId)
             }
             refreshCachedRooms()
@@ -1844,7 +1845,9 @@ public final class MessengerStore {
             if activeCall?.roomId == roomId {
                 refreshCallRoomTimeline(for: roomId, countUnreadDelta: false)
             }
-            if spaceDiscussion?.roomId == roomId {
+            if spaceDiscussion?.roomId == roomId
+                || wopiDiscussionsByDocId.values.contains(where: { $0.roomId == roomId })
+            {
                 refreshSpaceDiscussionTimeline(for: roomId)
             }
         case .callStateChanged(let roomId, let active):

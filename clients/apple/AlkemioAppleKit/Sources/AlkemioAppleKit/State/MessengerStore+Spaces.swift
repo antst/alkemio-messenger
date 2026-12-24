@@ -715,17 +715,15 @@ extension MessengerStore {
             wopiLoadingDocIds.remove(documentId)
             wopiErrorByDocId[documentId] = nil
             wopiRefreshWarningByDocId[documentId] = nil
-            wopiRefreshRetriesByDocId[documentId] = 0
             scheduleWopiSessionRefresh(for: documentId, expiresAtMs: session.expiresAtMs)
         } catch {
             guard sessionEpoch == capturedSession else { return }
             wopiLoadingDocIds.remove(documentId)
-            if isBackgroundRefresh && wopiSessionsByDocId[documentId] != nil {
-                // Keep the live WebView open and show a calm inline warning + bounded retry (max 3).
+            if isBackgroundRefresh, let existing = wopiSessionsByDocId[documentId] {
+                // Keep the live WebView open and retry every 60s until the current token expires.
                 wopiRefreshWarningByDocId[documentId] = "Session refresh failed — click Reload if saving stops working."
-                let retries = (wopiRefreshRetriesByDocId[documentId] ?? 0) + 1
-                wopiRefreshRetriesByDocId[documentId] = retries
-                if retries <= 3 {
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+                if existing.expiresAtMs > nowMs {
                     scheduleWopiRetry(for: documentId, delaySeconds: 60)
                 }
             } else {
@@ -745,6 +743,12 @@ extension MessengerStore {
         wopiDiscussionEpochsByDocId[documentId] = nextEpoch
         let capturedSession = sessionEpoch
         let leaseKey = "wopi:\(documentId):\(roomId)"
+
+        if let existing = wopiDiscussionsByDocId[documentId], existing.roomId != roomId {
+            let oldKey = "wopi:\(documentId):\(existing.roomId)"
+            await releaseRoomInterestIfHeld(for: oldKey)
+            guard wopiDiscussionEpochsByDocId[documentId] == nextEpoch && sessionEpoch == capturedSession else { return }
+        }
 
         var initialItems: [FfiTimelineItem] = []
         if let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) {
@@ -856,7 +860,6 @@ extension MessengerStore {
         openWopiWindowIds.remove(documentId)
         wopiRefreshTasksByDocId[documentId]?.cancel()
         wopiRefreshTasksByDocId.removeValue(forKey: documentId)
-        wopiRefreshRetriesByDocId.removeValue(forKey: documentId)
         wopiSessionsByDocId.removeValue(forKey: documentId)
         wopiErrorByDocId.removeValue(forKey: documentId)
         wopiRefreshWarningByDocId.removeValue(forKey: documentId)
@@ -947,7 +950,6 @@ extension MessengerStore {
         openWopiWindowIds.removeAll()
         wopiInstanceTokensByDocId.removeAll()
         wopiRefreshTasksByDocId.removeAll()
-        wopiRefreshRetriesByDocId.removeAll()
         wopiSessionsByDocId.removeAll()
         wopiErrorByDocId.removeAll()
         wopiRefreshWarningByDocId.removeAll()
