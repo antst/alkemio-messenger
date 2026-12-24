@@ -459,6 +459,11 @@ private fun SignedInAdaptiveWorkspace(
                                         onClearComposerMode = { store.clearComposerMode() },
                                         onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
                                         onStagePickedFile = { store.stagePickedFile(it) },
+                                        onBeginAttachPicker = { store.capturePendingAttachRoomId() },
+                                        onConsumeAttachTargetRoom = { store.consumePendingAttachRoomId() },
+                                        onStagePickedFileForRoom = { targetRoomId, picked ->
+                                            store.stagePickedFileForRoom(targetRoomId, picked)
+                                        },
                                         onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
                                         onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
                                         onSendVoiceNote = { p, m, s -> store.sendVoiceNote(p, m, s) },
@@ -827,6 +832,11 @@ private fun SignedInAdaptiveWorkspace(
                                 onClearComposerMode = { store.clearComposerMode() },
                                 onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
                                 onStagePickedFile = { store.stagePickedFile(it) },
+                                onBeginAttachPicker = { store.capturePendingAttachRoomId() },
+                                onConsumeAttachTargetRoom = { store.consumePendingAttachRoomId() },
+                                onStagePickedFileForRoom = { targetRoomId, picked ->
+                                    store.stagePickedFileForRoom(targetRoomId, picked)
+                                },
                                 onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
                                 onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
                                 onSendVoiceNote = { p, m, s -> store.sendVoiceNote(p, m, s) },
@@ -1085,6 +1095,13 @@ private fun SignedInAdaptiveWorkspace(
                 call = activeCall,
                 isDemoMode = uiState.isDemoMode,
                 mediaPathCache = uiState.mediaPathCache,
+                isWideTablet = !breakpoint.isCompact,
+                isCallChatVisible = uiState.isCallChatVisible,
+                callRoomTimeline = uiState.callRoomTimeline,
+                callRoomUnreadCount = uiState.callRoomUnreadCount,
+                myActorId = uiState.myProfile?.id,
+                onToggleCallChat = { store.toggleCallChat() },
+                onSendCallChatMessage = { store.sendCallRoomMessage(it) },
                 onMinimize = { store.setCallStageExpanded(false) },
                 onToggleMic = { store.toggleCallMic() },
                 onToggleCamera = {

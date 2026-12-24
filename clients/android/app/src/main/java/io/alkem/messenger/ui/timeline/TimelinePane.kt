@@ -72,7 +72,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -451,6 +450,9 @@ fun TimelinePane(
     onClearComposerMode: () -> Unit,
     onInsertMention: (actorId: String?, displayName: String) -> Unit,
     onStagePickedFile: (PickedLocalFile) -> Unit,
+    onBeginAttachPicker: () -> Unit = {},
+    onConsumeAttachTargetRoom: () -> String? = { null },
+    onStagePickedFileForRoom: (targetRoomId: String?, PickedLocalFile) -> Unit = { _, picked -> onStagePickedFile(picked) },
     onRemoveStagedAttachment: (String) -> Unit,
     onSetRecordingVoiceNote: (Boolean) -> Unit,
     onSendVoiceNote: (localPath: String, mimeType: String, sizeBytes: Long) -> Unit,
@@ -531,23 +533,16 @@ fun TimelinePane(
     var reactorsSheetList by remember(uiState.selectedRoomId) { mutableStateOf<List<FfiReactionSender>?>(null) }
     var emojiPickerTargetItem by remember(uiState.selectedRoomId) { mutableStateOf<FfiTimelineItem?>(null) }
     var showAttachPickerSheet by remember(uiState.selectedRoomId) { mutableStateOf(false) }
-    var pendingAttachRoomId by rememberSaveable { mutableStateOf<String?>(null) }
-    val latestSelectedRoomId by rememberUpdatedState(uiState.selectedRoomId)
 
     val visualMediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(),
     ) { uris ->
-        val targetRoomId = pendingAttachRoomId
-        pendingAttachRoomId = null
+        val targetRoomId = onConsumeAttachTargetRoom()
         if (uris.isNotEmpty() && targetRoomId != null) {
             scope.launch {
                 for (uri in uris) {
                     val picked = MediaFileHelper.copyUriToCache(context, uri) ?: continue
-                    if (latestSelectedRoomId == targetRoomId) {
-                        onStagePickedFile(picked)
-                    } else {
-                        MediaFileHelper.deleteTempUploadFileIfOwned(picked.file.absolutePath)
-                    }
+                    onStagePickedFileForRoom(targetRoomId, picked)
                 }
             }
         }
@@ -556,16 +551,11 @@ fun TimelinePane(
     val documentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        val targetRoomId = pendingAttachRoomId
-        pendingAttachRoomId = null
+        val targetRoomId = onConsumeAttachTargetRoom()
         if (uri != null && targetRoomId != null) {
             scope.launch {
                 val picked = MediaFileHelper.copyUriToCache(context, uri) ?: return@launch
-                if (latestSelectedRoomId == targetRoomId) {
-                    onStagePickedFile(picked)
-                } else {
-                    MediaFileHelper.deleteTempUploadFileIfOwned(picked.file.absolutePath)
-                }
+                onStagePickedFileForRoom(targetRoomId, picked)
             }
         }
     }
@@ -1104,7 +1094,7 @@ fun TimelinePane(
                     label = ClarityStrings.composerAttachPhotoVideo,
                 ) {
                     showAttachPickerSheet = false
-                    pendingAttachRoomId = uiState.selectedRoomId
+                    onBeginAttachPicker()
                     visualMediaLauncher.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
                     )
@@ -1115,7 +1105,7 @@ fun TimelinePane(
                     label = ClarityStrings.composerAttachFile,
                 ) {
                     showAttachPickerSheet = false
-                    pendingAttachRoomId = uiState.selectedRoomId
+                    onBeginAttachPicker()
                     documentLauncher.launch(arrayOf("*/*"))
                 }
             }

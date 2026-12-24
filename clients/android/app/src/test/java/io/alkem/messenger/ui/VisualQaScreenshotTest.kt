@@ -24,6 +24,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiSecureStore
 import java.io.File
@@ -143,6 +144,18 @@ class VisualQaScreenshotTest {
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             view.draw(canvas)
+            // Composite any active ModalBottomSheet / Dialog window on top of the activity decorView
+            val dialog = ShadowDialog.getLatestDialog()
+            if (dialog != null && dialog.isShowing) {
+                val dialogView = dialog.window?.decorView
+                if (dialogView != null && dialogView.width > 0 && dialogView.height > 0) {
+                    val save = canvas.save()
+                    val topOffset = (h - dialogView.height).coerceAtLeast(0).toFloat()
+                    canvas.translate(0f, topOffset)
+                    dialogView.draw(canvas)
+                    canvas.restoreToCount(save)
+                }
+            }
             rendered = bmp
         }
 
@@ -226,6 +239,14 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureCallStageShareTabletDark() = captureScene("call-stage-share", FfiAppearancePreference.DARK, 1280, "call-stage-share-tablet-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureCallStageShareChatTabletDark() = captureScene("call-stage-share-chat", FfiAppearancePreference.DARK, 1280, "call-stage-share-chat-tablet-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun captureCallStagePhoneChatDark() = captureScene("call-stage-phone-chat", FfiAppearancePreference.DARK, 393, "call-stage-phone-chat-dark.png")
 
     @Test
     @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")

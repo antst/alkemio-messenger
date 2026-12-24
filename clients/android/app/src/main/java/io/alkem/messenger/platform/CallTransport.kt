@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import uniffi.alkemio_ffi.FfiCallLayoutMode
+import uniffi.alkemio_ffi.FfiCallLayoutTransition
 import uniffi.alkemio_ffi.FfiCallSurfaceMode
 import uniffi.alkemio_ffi.FfiRoomKind
 
@@ -136,6 +137,61 @@ object CallContractHelpers {
         isScreenShare: Boolean,
         isFrontCamera: Boolean,
     ): Boolean = !isScreenShare && isLocal && isFrontCamera
+
+    @Volatile
+    private var nativeReconcileUnavailable: Boolean = false
+
+    /**
+     * Reconciles call layout mode when screen-sharing starts, changes presenter, or stops.
+     * Delegates to Rust `alkemio-ffi` on device and mirrors the exact contract in pure Kotlin
+     * when JVM/Robolectric unit tests run without loading native `libalkemio_ffi.so`.
+     */
+    fun reconcileCallLayoutForScreenShare(
+        currentLayout: FfiCallLayoutMode,
+        preShareLayout: FfiCallLayoutMode?,
+        hadActiveShare: Boolean,
+        hasActiveShare: Boolean,
+        presenterChanged: Boolean,
+    ): FfiCallLayoutTransition {
+        if (!nativeReconcileUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.reconcileCallLayoutForScreenShare(
+                    currentLayout = currentLayout,
+                    preShareLayout = preShareLayout,
+                    hadActiveShare = hadActiveShare,
+                    hasActiveShare = hasActiveShare,
+                    presenterChanged = presenterChanged,
+                )
+            } catch (_: LinkageError) {
+                nativeReconcileUnavailable = true
+            }
+        }
+        val normalizedPre = preShareLayout?.takeUnless { it == FfiCallLayoutMode.SHARE_FOCUS }
+        return if (hasActiveShare) {
+            if (!hadActiveShare || presenterChanged) {
+                val saved = if (currentLayout == FfiCallLayoutMode.SHARE_FOCUS) normalizedPre else currentLayout
+                FfiCallLayoutTransition(
+                    layoutMode = FfiCallLayoutMode.SHARE_FOCUS,
+                    preShareLayout = saved,
+                )
+            } else {
+                FfiCallLayoutTransition(
+                    layoutMode = currentLayout,
+                    preShareLayout = normalizedPre,
+                )
+            }
+        } else {
+            val nextLayout = if (currentLayout == FfiCallLayoutMode.SHARE_FOCUS) {
+                normalizedPre ?: FfiCallLayoutMode.GRID
+            } else {
+                currentLayout
+            }
+            FfiCallLayoutTransition(
+                layoutMode = nextLayout,
+                preShareLayout = null,
+            )
+        }
+    }
 
     /**
      * Reconciles the active call audio route on live device hot-plug / disconnect:

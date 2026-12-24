@@ -88,6 +88,9 @@ enum class ClarityIcon(@DrawableRes val drawableRes: Int) {
     CallScreenShare(R.drawable.ic_clarity_monitor_up),
     CallScreenShareOff(R.drawable.ic_clarity_monitor_off),
     CallSpeaker(R.drawable.ic_clarity_volume_2),
+    CallUndock(R.drawable.ic_clarity_external_link),
+    CallDock(R.drawable.ic_clarity_picture_in_picture_2),
+    CallChat(R.drawable.ic_clarity_message_circle),
 
     StatusAlert(R.drawable.ic_clarity_circle_alert),
     StatusWifiOff(R.drawable.ic_clarity_wifi_off),
