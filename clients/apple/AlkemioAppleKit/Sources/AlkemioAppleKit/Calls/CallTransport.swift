@@ -121,6 +121,103 @@ public struct ScreenShareSourceDescriptor: Identifiable, @unchecked Sendable {
 }
 
 /// Audio input/output device descriptor (used for macOS device switching).
+/// Cached macOS audio/video device inventory refreshed strictly off `@MainActor` so
+/// `LiveKitCallTransport.emitSnapshot()` is O(1) with zero CoreAudio / CoreMediaIO calls.
+public struct CachedCallMediaDevices: Equatable, Sendable {
+    public var audioInputs: [CallAudioDevice]
+    public var audioOutputs: [CallAudioDevice]
+    public var defaultAudioInputId: String?
+    public var defaultAudioOutputId: String?
+    public var selectedAudioInputId: String?
+    public var selectedAudioOutputId: String?
+    public var videoInputs: [CallVideoDevice]
+    public var defaultVideoInputId: String?
+
+    public init(
+        audioInputs: [CallAudioDevice] = [],
+        audioOutputs: [CallAudioDevice] = [],
+        defaultAudioInputId: String? = nil,
+        defaultAudioOutputId: String? = nil,
+        selectedAudioInputId: String? = nil,
+        selectedAudioOutputId: String? = nil,
+        videoInputs: [CallVideoDevice] = [],
+        defaultVideoInputId: String? = nil
+    ) {
+        self.audioInputs = audioInputs
+        self.audioOutputs = audioOutputs
+        self.defaultAudioInputId = defaultAudioInputId
+        self.defaultAudioOutputId = defaultAudioOutputId
+        self.selectedAudioInputId = selectedAudioInputId
+        self.selectedAudioOutputId = selectedAudioOutputId
+        self.videoInputs = videoInputs
+        self.defaultVideoInputId = defaultVideoInputId
+    }
+}
+
+/// Pure, unit-testable generation fence & optimistic selection coordinator for non-blocking
+/// audio/video device switches so rapid clicks coalesce to the latest user choice.
+public struct CallDeviceSwitchCoordinator: Equatable, Sendable {
+    public private(set) var audioInputGeneration: UInt64 = 0
+    public private(set) var audioOutputGeneration: UInt64 = 0
+    public private(set) var videoInputGeneration: UInt64 = 0
+    public private(set) var pendingAudioInputId: String?
+    public private(set) var pendingAudioOutputId: String?
+    public private(set) var pendingVideoInputId: String?
+
+    public init() {}
+
+    @discardableResult
+    public mutating func beginAudioInputSwitch(deviceId: String) -> UInt64 {
+        audioInputGeneration &+= 1
+        pendingAudioInputId = deviceId
+        return audioInputGeneration
+    }
+
+    public func isLatestAudioInputSwitch(_ gen: UInt64) -> Bool {
+        gen == audioInputGeneration
+    }
+
+    public mutating func finishAudioInputSwitch(_ gen: UInt64) -> Bool {
+        guard gen == audioInputGeneration else { return false }
+        pendingAudioInputId = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func beginAudioOutputSwitch(deviceId: String) -> UInt64 {
+        audioOutputGeneration &+= 1
+        pendingAudioOutputId = deviceId
+        return audioOutputGeneration
+    }
+
+    public func isLatestAudioOutputSwitch(_ gen: UInt64) -> Bool {
+        gen == audioOutputGeneration
+    }
+
+    public mutating func finishAudioOutputSwitch(_ gen: UInt64) -> Bool {
+        guard gen == audioOutputGeneration else { return false }
+        pendingAudioOutputId = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func beginVideoInputSwitch(deviceId: String) -> UInt64 {
+        videoInputGeneration &+= 1
+        pendingVideoInputId = deviceId
+        return videoInputGeneration
+    }
+
+    public func isLatestVideoInputSwitch(_ gen: UInt64) -> Bool {
+        gen == videoInputGeneration
+    }
+
+    public mutating func finishVideoInputSwitch(_ gen: UInt64) -> Bool {
+        guard gen == videoInputGeneration else { return false }
+        pendingVideoInputId = nil
+        return true
+    }
+}
+
 public struct CallAudioDevice: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
@@ -587,9 +684,16 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     private static let persistedVideoInputDefaultsKey = "alkemio.call.selectedVideoInputId"
     private static let persistedAudioInputDefaultsKey = "alkemio.call.selectedAudioInputId"
     private static let persistedAudioOutputDefaultsKey = "alkemio.call.selectedAudioOutputId"
+    private nonisolated static let deviceQueue = DispatchQueue(
+        label: "io.alkem.messenger.call-devices",
+        qos: .userInitiated
+    )
     private var selectedVideoInputId: String?
     private var followSystemDefaultAudioInput: Bool = true
     private var followSystemDefaultAudioOutput: Bool = true
+    private var cachedDevices = CachedCallMediaDevices()
+    private var deviceSwitchCoordinator = CallDeviceSwitchCoordinator()
+    private var deviceRefreshGeneration: UInt64 = 0
     private nonisolated(unsafe) var videoDeviceObservers: [NSObjectProtocol] = []
     #endif
 
@@ -598,33 +702,22 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         #if os(macOS)
         let defaults = UserDefaults.standard
         selectedVideoInputId = defaults.string(forKey: Self.persistedVideoInputDefaultsKey)
-        if let savedInputId = defaults.string(forKey: Self.persistedAudioInputDefaultsKey),
-           let savedInput = AudioManager.shared.inputDevices.first(where: { $0.deviceId == savedInputId })
-        {
-            AudioManager.shared.inputDevice = savedInput
-            followSystemDefaultAudioInput = savedInput.isDefault
-        } else {
-            AudioManager.shared.inputDevice = AudioManager.shared.defaultInputDevice
-            followSystemDefaultAudioInput = true
-        }
-        if let savedOutputId = defaults.string(forKey: Self.persistedAudioOutputDefaultsKey),
-           let savedOutput = AudioManager.shared.outputDevices.first(where: { $0.deviceId == savedOutputId })
-        {
-            AudioManager.shared.outputDevice = savedOutput
-            followSystemDefaultAudioOutput = savedOutput.isDefault
-        } else {
-            AudioManager.shared.outputDevice = AudioManager.shared.defaultOutputDevice
-            followSystemDefaultAudioOutput = true
-        }
+        let savedInputId = defaults.string(forKey: Self.persistedAudioInputDefaultsKey)
+        let savedOutputId = defaults.string(forKey: Self.persistedAudioOutputDefaultsKey)
+        followSystemDefaultAudioInput = (savedInputId == nil)
+        followSystemDefaultAudioOutput = (savedOutputId == nil)
+        cachedDevices.selectedAudioInputId = savedInputId
+        cachedDevices.selectedAudioOutputId = savedOutputId
+
         AudioManager.shared.onDeviceUpdate = { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.handleAudioDevicesDidUpdate()
+                await self?.handleAudioDevicesDidUpdate()
             }
         }
         let center = NotificationCenter.default
         let handleChange: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.emitSnapshot()
+                await self?.refreshCachedDevicesOffMainThread()
             }
         }
         videoDeviceObservers = [
@@ -641,6 +734,12 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 using: handleChange
             ),
         ]
+        Task { @MainActor [weak self] in
+            await self?.restorePersistedAudioDevicesAndRefresh(
+                savedInputId: savedInputId,
+                savedOutputId: savedOutputId
+            )
+        }
         #endif
     }
 
@@ -658,6 +757,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         // disconnect or superseded failed connect can NEVER clear our replacement room/state.
         transportGeneration &+= 1
         screenShareEpoch &+= 1
+        #if os(macOS)
+        Task { @MainActor [weak self] in
+            await self?.refreshCachedDevicesOffMainThread()
+        }
+        #endif
         micEpoch &+= 1
         cameraEpoch &+= 1
         let gen = transportGeneration
@@ -1300,8 +1404,16 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
               self.isCameraDesired
         else { return nil }
         #if os(macOS)
+        let preferredCameraId = selectedVideoInputId
+        let chosenDevice = await Self.resolveSelectedVideoInputDeviceOffMainThread(preferredId: preferredCameraId)
+        guard !Task.isCancelled,
+              self.transportGeneration == gen,
+              self.room === room,
+              self.cameraEpoch == myCameraEpoch,
+              self.isCameraDesired
+        else { return nil }
         let cameraOptions: CameraCaptureOptions
-        if let chosenDevice = resolvedSelectedVideoInputDevice() {
+        if let chosenDevice {
             selectedVideoInputId = chosenDevice.uniqueID
             cameraOptions = CameraCaptureOptions(device: chosenDevice)
         } else {
@@ -1844,7 +1956,7 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     ///   changes (e.g. AirPods / Control Center) are followed automatically.
     /// - When a manually chosen device disconnects (`currentId` no longer in `availableIds`),
     ///   falls back cleanly to `defaultId` and re-enables `followDefault`.
-    public static func reconcileAudioSelection(
+    public nonisolated static func reconcileAudioSelection(
         currentId: String?,
         availableIds: [String],
         defaultId: String,
@@ -1866,77 +1978,97 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
 
     public func selectAudioInput(deviceId: String) async {
         #if os(macOS)
-        let defaultInput = AudioManager.shared.defaultInputDevice
-        if deviceId == defaultInput.deviceId {
-            followSystemDefaultAudioInput = true
+        let isDefault = (deviceId == cachedDevices.defaultAudioInputId)
+            || (cachedDevices.audioInputs.first(where: { $0.id == deviceId })?.isDefault == true)
+        followSystemDefaultAudioInput = isDefault
+        if isDefault {
             UserDefaults.standard.removeObject(forKey: Self.persistedAudioInputDefaultsKey)
-            AudioManager.shared.inputDevice = defaultInput
-        } else if let device = AudioManager.shared.inputDevices.first(where: { $0.deviceId == deviceId }) {
-            followSystemDefaultAudioInput = device.isDefault
-            if device.isDefault {
-                UserDefaults.standard.removeObject(forKey: Self.persistedAudioInputDefaultsKey)
-            } else {
-                UserDefaults.standard.set(device.deviceId, forKey: Self.persistedAudioInputDefaultsKey)
-            }
-            AudioManager.shared.inputDevice = device
+        } else {
+            UserDefaults.standard.set(deviceId, forKey: Self.persistedAudioInputDefaultsKey)
         }
+        cachedDevices.selectedAudioInputId = deviceId
+        let reqGen = deviceSwitchCoordinator.beginAudioInputSwitch(deviceId: deviceId)
+        // Optimistic instant UI feedback on frame 1 (menu dismisses & checkmark updates with zero freeze).
+        emitSnapshot()
+
+        let updated = await Self.onDeviceQueue { () -> (devices: CachedCallMediaDevices, appliedIsDefault: Bool) in
+            let defaultInput = AudioManager.shared.defaultInputDevice
+            let appliedIsDefault: Bool
+            if deviceId == defaultInput.deviceId {
+                AudioManager.shared.inputDevice = defaultInput
+                appliedIsDefault = true
+            } else if let device = AudioManager.shared.inputDevices.first(where: { $0.deviceId == deviceId }) {
+                AudioManager.shared.inputDevice = device
+                appliedIsDefault = device.isDefault
+            } else {
+                appliedIsDefault = isDefault
+            }
+            return (Self.snapshotDevicesSync(), appliedIsDefault)
+        }
+
+        // Only commit if no newer switch superseded this request.
+        guard deviceSwitchCoordinator.finishAudioInputSwitch(reqGen) else { return }
+        followSystemDefaultAudioInput = updated.appliedIsDefault
+        if updated.appliedIsDefault {
+            UserDefaults.standard.removeObject(forKey: Self.persistedAudioInputDefaultsKey)
+        }
+        applyRefreshedDevices(updated.devices)
         emitSnapshot()
         #endif
     }
 
     public func selectAudioOutput(deviceId: String) async {
         #if os(macOS)
-        let defaultOutput = AudioManager.shared.defaultOutputDevice
-        if deviceId == defaultOutput.deviceId {
-            followSystemDefaultAudioOutput = true
+        let isDefault = (deviceId == cachedDevices.defaultAudioOutputId)
+            || (cachedDevices.audioOutputs.first(where: { $0.id == deviceId })?.isDefault == true)
+        followSystemDefaultAudioOutput = isDefault
+        if isDefault {
             UserDefaults.standard.removeObject(forKey: Self.persistedAudioOutputDefaultsKey)
-            AudioManager.shared.outputDevice = defaultOutput
-        } else if let device = AudioManager.shared.outputDevices.first(where: { $0.deviceId == deviceId }) {
-            followSystemDefaultAudioOutput = device.isDefault
-            if device.isDefault {
-                UserDefaults.standard.removeObject(forKey: Self.persistedAudioOutputDefaultsKey)
-            } else {
-                UserDefaults.standard.set(device.deviceId, forKey: Self.persistedAudioOutputDefaultsKey)
-            }
-            AudioManager.shared.outputDevice = device
+        } else {
+            UserDefaults.standard.set(deviceId, forKey: Self.persistedAudioOutputDefaultsKey)
         }
+        cachedDevices.selectedAudioOutputId = deviceId
+        let reqGen = deviceSwitchCoordinator.beginAudioOutputSwitch(deviceId: deviceId)
+        // Optimistic instant UI feedback on frame 1.
+        emitSnapshot()
+
+        let updated = await Self.onDeviceQueue { () -> (devices: CachedCallMediaDevices, appliedIsDefault: Bool) in
+            let defaultOutput = AudioManager.shared.defaultOutputDevice
+            let appliedIsDefault: Bool
+            if deviceId == defaultOutput.deviceId {
+                AudioManager.shared.outputDevice = defaultOutput
+                appliedIsDefault = true
+            } else if let device = AudioManager.shared.outputDevices.first(where: { $0.deviceId == deviceId }) {
+                AudioManager.shared.outputDevice = device
+                appliedIsDefault = device.isDefault
+            } else {
+                appliedIsDefault = isDefault
+            }
+            return (Self.snapshotDevicesSync(), appliedIsDefault)
+        }
+
+        guard deviceSwitchCoordinator.finishAudioOutputSwitch(reqGen) else { return }
+        followSystemDefaultAudioOutput = updated.appliedIsDefault
+        if updated.appliedIsDefault {
+            UserDefaults.standard.removeObject(forKey: Self.persistedAudioOutputDefaultsKey)
+        }
+        applyRefreshedDevices(updated.devices)
         emitSnapshot()
         #endif
     }
 
     #if os(macOS)
-    private func handleAudioDevicesDidUpdate() {
-        let defaultInput = AudioManager.shared.defaultInputDevice
-        let inputResult = Self.reconcileAudioSelection(
-            currentId: AudioManager.shared.inputDevice.deviceId,
-            availableIds: AudioManager.shared.inputDevices.map(\.deviceId),
-            defaultId: defaultInput.deviceId,
-            followDefault: followSystemDefaultAudioInput
-        )
-        followSystemDefaultAudioInput = inputResult.followDefault
-        if inputResult.followDefault {
-            // Re-assert default device so WebRTC re-binds to the new macOS default input immediately.
-            AudioManager.shared.inputDevice = defaultInput
+    private nonisolated static func onDeviceQueue<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            deviceQueue.async {
+                continuation.resume(returning: work())
+            }
         }
-
-        let defaultOutput = AudioManager.shared.defaultOutputDevice
-        let outputResult = Self.reconcileAudioSelection(
-            currentId: AudioManager.shared.outputDevice.deviceId,
-            availableIds: AudioManager.shared.outputDevices.map(\.deviceId),
-            defaultId: defaultOutput.deviceId,
-            followDefault: followSystemDefaultAudioOutput
-        )
-        followSystemDefaultAudioOutput = outputResult.followDefault
-        if outputResult.followDefault {
-            // Re-assert default device so WebRTC re-binds to the new macOS default output immediately.
-            AudioManager.shared.outputDevice = defaultOutput
-        }
-        emitSnapshot()
     }
-    #endif
 
-    #if os(macOS)
-    private static func discoverVideoInputDevices() -> [AVCaptureDevice] {
+    private nonisolated static func discoverVideoInputDevicesSync() -> [AVCaptureDevice] {
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
             mediaType: .video,
@@ -1945,26 +2077,219 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         return discovery.devices
     }
 
-    private func resolvedSelectedVideoInputDevice() -> AVCaptureDevice? {
-        let devices = Self.discoverVideoInputDevices()
-        if let saved = selectedVideoInputId,
-           let matched = devices.first(where: { $0.uniqueID == saved })
-        {
-            return matched
+    private nonisolated static func snapshotDevicesSync() -> CachedCallMediaDevices {
+        let defaultInput = AudioManager.shared.defaultInputDevice
+        var inputs = AudioManager.shared.inputDevices.map {
+            CallAudioDevice(
+                id: $0.deviceId,
+                name: $0.isDefault ? "System Default" : $0.name,
+                isDefault: $0.isDefault
+            )
         }
-        return AVCaptureDevice.default(for: .video) ?? devices.first
+        if !inputs.contains(where: { $0.id == defaultInput.deviceId }) {
+            inputs.insert(
+                CallAudioDevice(id: defaultInput.deviceId, name: "System Default", isDefault: true),
+                at: 0
+            )
+        }
+
+        let defaultOutput = AudioManager.shared.defaultOutputDevice
+        var outputs = AudioManager.shared.outputDevices.map {
+            CallAudioDevice(
+                id: $0.deviceId,
+                name: $0.isDefault ? "System Default" : $0.name,
+                isDefault: $0.isDefault
+            )
+        }
+        if !outputs.contains(where: { $0.id == defaultOutput.deviceId }) {
+            outputs.insert(
+                CallAudioDevice(id: defaultOutput.deviceId, name: "System Default", isDefault: true),
+                at: 0
+            )
+        }
+
+        let currentInputId = AudioManager.shared.inputDevice.deviceId
+        let currentOutputId = AudioManager.shared.outputDevice.deviceId
+
+        let discoveredCameras = discoverVideoInputDevicesSync()
+        let defaultCameraId = AVCaptureDevice.default(for: .video)?.uniqueID
+        let videoInputs = discoveredCameras.map {
+            CallVideoDevice(
+                id: $0.uniqueID,
+                name: $0.localizedName,
+                isDefault: $0.uniqueID == defaultCameraId
+            )
+        }
+
+        return CachedCallMediaDevices(
+            audioInputs: inputs,
+            audioOutputs: outputs,
+            defaultAudioInputId: defaultInput.deviceId,
+            defaultAudioOutputId: defaultOutput.deviceId,
+            selectedAudioInputId: currentInputId,
+            selectedAudioOutputId: currentOutputId,
+            videoInputs: videoInputs,
+            defaultVideoInputId: defaultCameraId
+        )
+    }
+
+    private nonisolated static func resolveSelectedVideoInputDeviceOffMainThread(
+        preferredId: String?
+    ) async -> AVCaptureDevice? {
+        await withCheckedContinuation { continuation in
+            deviceQueue.async {
+                let devices = discoverVideoInputDevicesSync()
+                let resolved: AVCaptureDevice?
+                if let preferredId,
+                   let matched = devices.first(where: { $0.uniqueID == preferredId })
+                {
+                    resolved = matched
+                } else {
+                    resolved = AVCaptureDevice.default(for: .video) ?? devices.first
+                }
+                continuation.resume(returning: resolved)
+            }
+        }
+    }
+
+    private nonisolated static func findVideoInputDeviceOffMainThread(
+        uniqueID: String
+    ) async -> AVCaptureDevice? {
+        await withCheckedContinuation { continuation in
+            deviceQueue.async {
+                let devices = discoverVideoInputDevicesSync()
+                continuation.resume(returning: devices.first(where: { $0.uniqueID == uniqueID }))
+            }
+        }
+    }
+
+    private func applyRefreshedDevices(_ fresh: CachedCallMediaDevices) {
+        var merged = fresh
+        if let pendingInput = deviceSwitchCoordinator.pendingAudioInputId {
+            merged.selectedAudioInputId = pendingInput
+        } else if followSystemDefaultAudioInput, let def = fresh.defaultAudioInputId {
+            merged.selectedAudioInputId = def
+        }
+        if let pendingOutput = deviceSwitchCoordinator.pendingAudioOutputId {
+            merged.selectedAudioOutputId = pendingOutput
+        } else if followSystemDefaultAudioOutput, let def = fresh.defaultAudioOutputId {
+            merged.selectedAudioOutputId = def
+        }
+        cachedDevices = merged
+    }
+
+    private func restorePersistedAudioDevicesAndRefresh(
+        savedInputId: String?,
+        savedOutputId: String?
+    ) async {
+        let initialInputGen = deviceSwitchCoordinator.audioInputGeneration
+        let initialOutputGen = deviceSwitchCoordinator.audioOutputGeneration
+        let result = await Self.onDeviceQueue { () -> (devices: CachedCallMediaDevices, followIn: Bool, followOut: Bool) in
+            let followIn: Bool
+            if let savedInputId,
+               let savedInput = AudioManager.shared.inputDevices.first(where: { $0.deviceId == savedInputId })
+            {
+                AudioManager.shared.inputDevice = savedInput
+                followIn = savedInput.isDefault
+            } else {
+                AudioManager.shared.inputDevice = AudioManager.shared.defaultInputDevice
+                followIn = true
+            }
+
+            let followOut: Bool
+            if let savedOutputId,
+               let savedOutput = AudioManager.shared.outputDevices.first(where: { $0.deviceId == savedOutputId })
+            {
+                AudioManager.shared.outputDevice = savedOutput
+                followOut = savedOutput.isDefault
+            } else {
+                AudioManager.shared.outputDevice = AudioManager.shared.defaultOutputDevice
+                followOut = true
+            }
+
+            return (Self.snapshotDevicesSync(), followIn, followOut)
+        }
+
+        if deviceSwitchCoordinator.audioInputGeneration == initialInputGen {
+            followSystemDefaultAudioInput = result.followIn
+        }
+        if deviceSwitchCoordinator.audioOutputGeneration == initialOutputGen {
+            followSystemDefaultAudioOutput = result.followOut
+        }
+        applyRefreshedDevices(result.devices)
+        emitSnapshot()
+    }
+
+    private func refreshCachedDevicesOffMainThread() async {
+        deviceRefreshGeneration &+= 1
+        let myGen = deviceRefreshGeneration
+        let fresh = await Self.onDeviceQueue {
+            Self.snapshotDevicesSync()
+        }
+        guard deviceRefreshGeneration == myGen else { return }
+        applyRefreshedDevices(fresh)
+        emitSnapshot()
+    }
+
+    private func handleAudioDevicesDidUpdate() async {
+        let followIn = followSystemDefaultAudioInput
+        let followOut = followSystemDefaultAudioOutput
+        let inGen = deviceSwitchCoordinator.audioInputGeneration
+        let outGen = deviceSwitchCoordinator.audioOutputGeneration
+
+        let result = await Self.onDeviceQueue { () -> (devices: CachedCallMediaDevices, followIn: Bool, followOut: Bool) in
+            let defaultInput = AudioManager.shared.defaultInputDevice
+            let inputResult = Self.reconcileAudioSelection(
+                currentId: AudioManager.shared.inputDevice.deviceId,
+                availableIds: AudioManager.shared.inputDevices.map(\.deviceId),
+                defaultId: defaultInput.deviceId,
+                followDefault: followIn
+            )
+            if inputResult.followDefault {
+                // Re-assert default device so WebRTC re-binds to the new macOS default input immediately.
+                AudioManager.shared.inputDevice = defaultInput
+            }
+
+            let defaultOutput = AudioManager.shared.defaultOutputDevice
+            let outputResult = Self.reconcileAudioSelection(
+                currentId: AudioManager.shared.outputDevice.deviceId,
+                availableIds: AudioManager.shared.outputDevices.map(\.deviceId),
+                defaultId: defaultOutput.deviceId,
+                followDefault: followOut
+            )
+            if outputResult.followDefault {
+                // Re-assert default device so WebRTC re-binds to the new macOS default output immediately.
+                AudioManager.shared.outputDevice = defaultOutput
+            }
+
+            return (Self.snapshotDevicesSync(), inputResult.followDefault, outputResult.followDefault)
+        }
+
+        if deviceSwitchCoordinator.audioInputGeneration == inGen {
+            followSystemDefaultAudioInput = result.followIn
+        }
+        if deviceSwitchCoordinator.audioOutputGeneration == outGen {
+            followSystemDefaultAudioOutput = result.followOut
+        }
+        applyRefreshedDevices(result.devices)
+        emitSnapshot()
     }
     #endif
 
     public func selectVideoInput(deviceId: String) async throws {
         #if os(macOS)
-        let devices = Self.discoverVideoInputDevices()
-        guard let device = devices.first(where: { $0.uniqueID == deviceId }) else {
-            emitSnapshot()
+        // Optimistic instant UI feedback on frame 1 (menu dismisses & checkmark updates immediately).
+        selectedVideoInputId = deviceId
+        UserDefaults.standard.set(deviceId, forKey: Self.persistedVideoInputDefaultsKey)
+        let reqGen = deviceSwitchCoordinator.beginVideoInputSwitch(deviceId: deviceId)
+        emitSnapshot()
+
+        guard let device = await Self.findVideoInputDeviceOffMainThread(uniqueID: deviceId) else {
+            await refreshCachedDevicesOffMainThread()
             return
         }
-        selectedVideoInputId = device.uniqueID
-        UserDefaults.standard.set(device.uniqueID, forKey: Self.persistedVideoInputDefaultsKey)
+        guard deviceSwitchCoordinator.isLatestVideoInputSwitch(reqGen) else { return }
+
         if let room, isRoomConnected {
             for pub in room.localParticipant.localVideoTracks where pub.source == .camera {
                 if let videoTrack = pub.track as? LocalVideoTrack,
@@ -1984,67 +2309,37 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 }
             }
         }
-        emitSnapshot()
+        guard deviceSwitchCoordinator.finishVideoInputSwitch(reqGen) else { return }
+        await refreshCachedDevicesOffMainThread()
         #endif
     }
 
     private func emitSnapshot() {
         let participants = buildParticipantStates()
         #if os(macOS)
-        let defaultInput = AudioManager.shared.defaultInputDevice
-        var inputs = AudioManager.shared.inputDevices.map {
-            CallAudioDevice(
-                id: $0.deviceId,
-                name: $0.isDefault ? "System Default" : $0.name,
-                isDefault: $0.isDefault
-            )
-        }
-        if !inputs.contains(where: { $0.id == defaultInput.deviceId }) {
-            inputs.insert(
-                CallAudioDevice(id: defaultInput.deviceId, name: "System Default", isDefault: true),
-                at: 0
-            )
-        }
-        let defaultOutput = AudioManager.shared.defaultOutputDevice
-        var outputs = AudioManager.shared.outputDevices.map {
-            CallAudioDevice(
-                id: $0.deviceId,
-                name: $0.isDefault ? "System Default" : $0.name,
-                isDefault: $0.isDefault
-            )
-        }
-        if !outputs.contains(where: { $0.id == defaultOutput.deviceId }) {
-            outputs.insert(
-                CallAudioDevice(id: defaultOutput.deviceId, name: "System Default", isDefault: true),
-                at: 0
-            )
-        }
+        // O(1) main-actor snapshot: ZERO synchronous CoreAudio / CoreMediaIO / AVCaptureDevice calls!
+        let inputs = cachedDevices.audioInputs
+        let outputs = cachedDevices.audioOutputs
         let selectedInput = followSystemDefaultAudioInput
-            ? defaultInput.deviceId
-            : AudioManager.shared.inputDevice.deviceId
+            ? (cachedDevices.defaultAudioInputId ?? cachedDevices.selectedAudioInputId)
+            : cachedDevices.selectedAudioInputId
         let selectedOutput = followSystemDefaultAudioOutput
-            ? defaultOutput.deviceId
-            : AudioManager.shared.outputDevice.deviceId
-        let discoveredCameras = Self.discoverVideoInputDevices()
-        let defaultCameraId = AVCaptureDevice.default(for: .video)?.uniqueID
-        let videoInputs = discoveredCameras.map {
-            CallVideoDevice(
-                id: $0.uniqueID,
-                name: $0.localizedName,
-                isDefault: $0.uniqueID == defaultCameraId
-            )
-        }
+            ? (cachedDevices.defaultAudioOutputId ?? cachedDevices.selectedAudioOutputId)
+            : cachedDevices.selectedAudioOutputId
+        let videoInputs = cachedDevices.videoInputs
         let activeCapturerDeviceId: String? = room?.localParticipant.localVideoTracks
             .first(where: { $0.source == .camera && !$0.isMuted })
             .flatMap { ($0.track as? LocalVideoTrack)?.capturer as? CameraCapturer }?
             .options.device?.uniqueID
         let selectedVideoId: String?
-        if let saved = selectedVideoInputId, videoInputs.contains(where: { $0.id == saved }) {
+        if let saved = selectedVideoInputId,
+           (videoInputs.isEmpty || videoInputs.contains(where: { $0.id == saved }))
+        {
             selectedVideoId = saved
         } else if let active = activeCapturerDeviceId, videoInputs.contains(where: { $0.id == active }) {
             selectedVideoId = active
         } else {
-            selectedVideoId = defaultCameraId ?? videoInputs.first?.id
+            selectedVideoId = cachedDevices.defaultVideoInputId ?? videoInputs.first?.id
         }
         #else
         let inputs: [CallAudioDevice] = []

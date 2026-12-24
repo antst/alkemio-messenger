@@ -182,21 +182,120 @@ final class MobileMediaTests: XCTestCase {
         XCTAssertEqual(state.seek(toFraction: 0.5), 10, accuracy: 0.0001)
     }
 
-    func testAVPlayableFileResolverCreatesMovSymlinkForExtensionlessCache() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
+    func testAVPlayableFileResolverMaterializesRealFileAndReplacesStaleSymlink() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
             .appendingPathComponent("alkemio-av-mov-test-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
 
         let cachedFile = tmpDir.appendingPathComponent("abcdef0123456789")
-        try Data("mov".utf8).write(to: cachedFile)
+        let payload = Data([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20, 0x00, 0x00, 0x00, 0x00])
+        try payload.write(to: cachedFile)
 
+        // First call produces a real non-symlink .mov file sharing the inode & bytes.
         let playable = AVPlayableFileResolver.playableURL(
             for: cachedFile,
             filename: "tree.MOV",
             mimeType: "video/quicktime"
         )
+        defer { try? fm.removeItem(at: playable) }
+
         XCTAssertEqual(playable.pathExtension.lowercased(), "mov")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: playable.path))
+        let attrs = try fm.attributesOfItem(atPath: playable.path)
+        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeRegular)
+        XCTAssertEqual(try Data(contentsOf: playable), payload)
+
+        let srcAttrs = try fm.attributesOfItem(atPath: cachedFile.path)
+        XCTAssertEqual(
+            attrs[.systemFileNumber] as? NSNumber,
+            srcAttrs[.systemFileNumber] as? NSNumber,
+            "Expected APFS hard link sharing the same inode"
+        )
+
+        // Simulate a leftover symlink from an older build at the exact same cache path and
+        // verify AVPlayableFileResolver replaces it with a real regular file.
+        try fm.removeItem(at: playable)
+        try fm.createSymbolicLink(at: playable, withDestinationURL: cachedFile)
+        XCTAssertEqual(
+            try fm.attributesOfItem(atPath: playable.path)[.type] as? FileAttributeType,
+            .typeSymbolicLink
+        )
+
+        let replaced = AVPlayableFileResolver.playableURL(
+            for: cachedFile,
+            filename: "tree.MOV",
+            mimeType: "video/quicktime"
+        )
+        XCTAssertEqual(replaced, playable)
+        XCTAssertEqual(
+            try fm.attributesOfItem(atPath: replaced.path)[.type] as? FileAttributeType,
+            .typeRegular
+        )
+        XCTAssertEqual(try Data(contentsOf: replaced), payload)
+    }
+
+    func testAVPlayableFileResolverSniffsMagicBytesForQuickTimeAndMp4() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("alkemio-av-sniff-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // QuickTime ftypqt   header (even if mislabeled as video/mp4 or nil) -> .mov
+        let qtFile = tmpDir.appendingPathComponent("hash-qt")
+        let qtHeader = Data([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20, 0x20, 0x05, 0x03, 0x00])
+        try qtHeader.write(to: qtFile)
+        XCTAssertEqual(AVPlayableFileResolver.sniffedExtension(at: qtFile), "mov")
+        let qtPlayable = AVPlayableFileResolver.playableURL(
+            for: qtFile,
+            filename: "clip.mp4",
+            mimeType: "video/mp4"
+        )
+        defer { try? fm.removeItem(at: qtPlayable) }
+        XCTAssertEqual(qtPlayable.pathExtension.lowercased(), "mov")
+
+        // ISO-BMFF ftypisom header -> .mp4
+        let mp4File = tmpDir.appendingPathComponent("hash-mp4")
+        let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00, 0x02, 0x00])
+        try mp4Header.write(to: mp4File)
+        XCTAssertEqual(AVPlayableFileResolver.sniffedExtension(at: mp4File), "mp4")
+        let mp4Playable = AVPlayableFileResolver.playableURL(
+            for: mp4File,
+            filename: nil,
+            mimeType: nil
+        )
+        defer { try? fm.removeItem(at: mp4Playable) }
+        XCTAssertEqual(mp4Playable.pathExtension.lowercased(), "mp4")
+    }
+
+    func testCallDeviceSwitchCoordinatorOptimisticSelectionAndCoalescing() {
+        var coordinator = CallDeviceSwitchCoordinator()
+
+        // Rapid audio input switches coalesce so stale completions are ignored.
+        let micGen1 = coordinator.beginAudioInputSwitch(deviceId: "mic-a")
+        XCTAssertEqual(coordinator.pendingAudioInputId, "mic-a")
+        XCTAssertTrue(coordinator.isLatestAudioInputSwitch(micGen1))
+
+        let micGen2 = coordinator.beginAudioInputSwitch(deviceId: "mic-b")
+        XCTAssertEqual(coordinator.pendingAudioInputId, "mic-b")
+        XCTAssertFalse(coordinator.isLatestAudioInputSwitch(micGen1))
+        XCTAssertFalse(coordinator.finishAudioInputSwitch(micGen1))
+        XCTAssertEqual(coordinator.pendingAudioInputId, "mic-b")
+
+        XCTAssertTrue(coordinator.finishAudioInputSwitch(micGen2))
+        XCTAssertNil(coordinator.pendingAudioInputId)
+
+        // Output and video input fences are independent.
+        let outGen1 = coordinator.beginAudioOutputSwitch(deviceId: "spk-1")
+        let camGen1 = coordinator.beginVideoInputSwitch(deviceId: "cam-1")
+        let camGen2 = coordinator.beginVideoInputSwitch(deviceId: "cam-2")
+
+        XCTAssertTrue(coordinator.finishAudioOutputSwitch(outGen1))
+        XCTAssertNil(coordinator.pendingAudioOutputId)
+        XCTAssertFalse(coordinator.finishVideoInputSwitch(camGen1))
+        XCTAssertEqual(coordinator.pendingVideoInputId, "cam-2")
+        XCTAssertTrue(coordinator.finishVideoInputSwitch(camGen2))
+        XCTAssertNil(coordinator.pendingVideoInputId)
     }
 }

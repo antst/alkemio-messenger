@@ -10125,10 +10125,12 @@ final class MessengerStoreTests: XCTestCase {
         )
         XCTAssertEqual(resolvedVideo.pathExtension, "mp4")
         XCTAssertNotEqual(resolvedVideo.path, uuidCachedVideo.path)
-        let resolvedVideoDest = try? FileManager.default.destinationOfSymbolicLink(atPath: resolvedVideo.path)
+        let resolvedVideoAttrs = try? FileManager.default.attributesOfItem(atPath: resolvedVideo.path)
+        let sourceVideoAttrs = try? FileManager.default.attributesOfItem(atPath: uuidCachedVideo.path)
+        XCTAssertEqual(resolvedVideoAttrs?[.type] as? FileAttributeType, .typeRegular)
         XCTAssertEqual(
-            resolvedVideoDest.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
-            uuidCachedVideo.standardizedFileURL.path
+            resolvedVideoAttrs?[.systemFileNumber] as? NSNumber,
+            sourceVideoAttrs?[.systemFileNumber] as? NSNumber
         )
 
         let uuidCachedAudio = tempDir.appendingPathComponent("def456.\(UUID().uuidString)")

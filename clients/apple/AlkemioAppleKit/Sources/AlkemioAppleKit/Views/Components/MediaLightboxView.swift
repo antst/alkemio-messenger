@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import AlkemioFFI
 import Foundation
+import OSLog
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -896,6 +897,12 @@ public struct MediaLightboxView: View {
             videoPlayer = player
             videoItemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
                 if observedItem.status == .failed {
+                    let errDesc = observedItem.error.map {
+                        let ns = $0 as NSError
+                        return "\(ns.domain)(\(ns.code)): \(ns.localizedDescription)"
+                    } ?? "unknown AVPlayerItem error"
+                    Logger(subsystem: "io.alkem.messenger", category: "media")
+                        .error("MediaLightboxView item failed (\(playable.lastPathComponent, privacy: .public)): \(errDesc, privacy: .public)")
                     Task { @MainActor in
                         if videoPlayer?.currentItem === observedItem {
                             teardownVideoPlayer()
@@ -913,6 +920,7 @@ public struct MediaLightboxView: View {
             MediaPlaybackCoordinator.shared.activate(id: videoPlaybackId) {
                 player.pause()
             }
+            configureIOSPlaybackAudioSession(isVideo: true)
             player.play()
         } else {
             #if os(macOS)

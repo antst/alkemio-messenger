@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import CryptoKit
 import Foundation
+import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
@@ -9,6 +10,22 @@ import AppKit
 #elseif canImport(UIKit)
 import UIKit
 #endif
+
+private let mediaPlaybackLogger = Logger(subsystem: "io.alkem.messenger", category: "media")
+
+/// Configures the iOS `AVAudioSession` for `.playback` so inline/lightbox video and audio play
+/// with sound even when the hardware silent switch is enabled.
+func configureIOSPlaybackAudioSession(isVideo: Bool) {
+    #if os(iOS)
+    let session = AVAudioSession.sharedInstance()
+    do {
+        try session.setCategory(.playback, mode: isVideo ? .moviePlayback : .default)
+        try session.setActive(true)
+    } catch {
+        mediaPlaybackLogger.error("AVAudioSession playback activation failed: \(error.localizedDescription, privacy: .public)")
+    }
+    #endif
+}
 
 /// Pure, unit-testable state machine for inline video playback controls (time, scrubbing,
 /// end-of-playback restart, and mute state).
@@ -92,47 +109,124 @@ public struct InlineVideoPlaybackState: Equatable, Sendable {
 }
 
 /// Ensures an `AVPlayer`-compatible file extension on Rust-cached media files (which may be stored
-/// by content hash without an extension) by symlinking into a dedicated temp directory.
+/// by content hash without an extension) by materializing a real non-symlink path via O(1) APFS
+/// hard link (with atomic copy fallback) so iOS `mediaserverd` preserves the extension and sandbox
+/// access.
 public enum AVPlayableFileResolver {
     private static let knownPlayableExtensions: Set<String> = [
         "mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp",
         "m4a", "mp3", "aac", "wav", "ogg", "opus", "flac", "caf", "aiff", "aif"
     ]
 
+    /// Inspects the first 16 magic bytes of `url` to identify the actual container format.
+    /// Useful when cached files lack an extension or when a QuickTime `.mov` (`ftypqt  `) is
+    /// mislabeled as `video/mp4` (iOS `AVURLAsset` is stricter than macOS about extension/container
+    /// mismatches).
+    public static func sniffedExtension(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 16), data.count >= 4 else { return nil }
+        let bytes = [UInt8](data)
+
+        // EBML header (WebM / Matroska)
+        if bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3 {
+            return "webm"
+        }
+
+        // ISO-BMFF `ftyp` box at bytes 4..<8 with major brand at bytes 8..<12
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70
+        {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
+            switch brand {
+            case "qt  ":
+                return "mov"
+            case "M4V ":
+                return "m4v"
+            case "M4A ":
+                return "m4a"
+            case "isom", "mp41", "mp42", "avc1", "iso2", "mp71", "dash":
+                return "mp4"
+            default:
+                if brand.lowercased().hasPrefix("3gp") {
+                    return "3gp"
+                }
+            }
+        }
+
+        return nil
+    }
+
     public static func playableURL(
         for cachedURL: URL,
         filename: String?,
         mimeType: String?
     ) -> URL {
-        let existingExt = cachedURL.pathExtension.lowercased()
-        if knownPlayableExtensions.contains(existingExt) {
-            return cachedURL
-        }
-        let ext = inferredExtension(filename: filename, mimeType: mimeType)
-        guard !ext.isEmpty else { return cachedURL }
+        let fm = FileManager.default
+        let srcURL = cachedURL.standardizedFileURL
+        let fullPath = srcURL.path
+        let sniffed = sniffedExtension(at: srcURL)
+        let existingExt = srcURL.pathExtension.lowercased()
+        let srcAttrs = try? fm.attributesOfItem(atPath: fullPath)
+        let isSourceSymlink = (srcAttrs?[.type] as? FileAttributeType) == .typeSymbolicLink
 
-        let fullPath = cachedURL.standardizedFileURL.path
+        if !isSourceSymlink,
+           knownPlayableExtensions.contains(existingExt),
+           (sniffed == nil || sniffed == existingExt)
+        {
+            return srcURL
+        }
+
+        let ext = sniffed ?? inferredExtension(filename: filename, mimeType: mimeType)
+        guard !ext.isEmpty else { return srcURL }
+
         let digest = SHA256.hash(data: Data(fullPath.utf8))
         let pathHash = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
 
-        let dir = FileManager.default.temporaryDirectory
+        let dir = fm.temporaryDirectory
             .appendingPathComponent("alkemio-av-cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let linkURL = dir.appendingPathComponent("\(pathHash).\(ext)")
-        let fm = FileManager.default
-        if fm.fileExists(atPath: linkURL.path) {
-            if let existingDest = try? fm.destinationOfSymbolicLink(atPath: linkURL.path),
-               URL(fileURLWithPath: existingDest).standardizedFileURL.path == fullPath
-            {
-                return linkURL
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let destURL = dir.appendingPathComponent("\(pathHash).\(ext)")
+
+        let srcInode = srcAttrs?[.systemFileNumber] as? NSNumber
+        let srcSize = srcAttrs?[.size] as? NSNumber
+        let srcMtime = srcAttrs?[.modificationDate] as? Date
+
+        // Inspect with `attributesOfItem` (lstat) so leftover symlinks (including broken ones)
+        // are always detected and replaced with a real non-symlink file.
+        if let destAttrs = try? fm.attributesOfItem(atPath: destURL.path) {
+            let destType = destAttrs[.type] as? FileAttributeType
+            let destInode = destAttrs[.systemFileNumber] as? NSNumber
+            let destSize = destAttrs[.size] as? NSNumber
+            let destMtime = destAttrs[.modificationDate] as? Date
+
+            let sameInode = (srcInode != nil && destInode != nil && srcInode == destInode)
+            let sameCopy = (srcSize != nil && destSize != nil && srcSize == destSize)
+                && (srcMtime == nil || destMtime == nil || destMtime! >= srcMtime!)
+
+            if destType != .typeSymbolicLink && (sameInode || sameCopy) {
+                return destURL
             }
-            try? fm.removeItem(at: linkURL)
+            try? fm.removeItem(at: destURL)
         }
+
+        // Primary path: O(1) zero-copy APFS hard link (preserves `.mov` across `realpath()`).
         do {
-            try fm.createSymbolicLink(at: linkURL, withDestinationURL: URL(fileURLWithPath: fullPath))
-            return linkURL
+            try fm.linkItem(at: srcURL, to: destURL)
+            return destURL
         } catch {
-            return cachedURL
+            // Fallback (e.g., cross-volume): atomic copy via unique `.part` file + move.
+            let partURL = dir.appendingPathComponent(".\(pathHash)-\(UUID().uuidString).part")
+            do {
+                try fm.copyItem(at: srcURL, to: partURL)
+                try? fm.removeItem(at: destURL)
+                try fm.moveItem(at: partURL, to: destURL)
+                return destURL
+            } catch {
+                try? fm.removeItem(at: partURL)
+                mediaPlaybackLogger.error("Failed to materialize playable media copy: \(error.localizedDescription, privacy: .public)")
+                return srcURL
+            }
         }
     }
 
@@ -143,12 +237,17 @@ public enum AVPlayableFileResolver {
                 return ext
             }
         }
-        let mime = (mimeType ?? "").lowercased().split(separator: ";").first.map(String.init) ?? ""
+        let mime = (mimeType ?? "")
+            .lowercased()
+            .split(separator: ";")
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
         switch mime {
         case "video/mp4": return "mp4"
         case "video/quicktime": return "mov"
         case "video/x-m4v": return "m4v"
         case "video/webm": return "webm"
+        case "video/3gpp": return "3gp"
         case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
         case "audio/aac": return "aac"
         case "audio/mpeg", "audio/mp3": return "mp3"
@@ -478,6 +577,11 @@ public struct InlineVideoPlayerView: View {
             player = newPlayer
             itemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
                 if observedItem.status == .failed {
+                    let errDesc = observedItem.error.map {
+                        let ns = $0 as NSError
+                        return "\(ns.domain)(\(ns.code)): \(ns.localizedDescription)"
+                    } ?? "unknown AVPlayerItem error"
+                    mediaPlaybackLogger.error("InlineVideoPlayerView item failed (\(playable.lastPathComponent, privacy: .public)): \(errDesc, privacy: .public)")
                     Task { @MainActor in
                         if player?.currentItem === observedItem {
                             teardownPlayer()
@@ -495,6 +599,7 @@ public struct InlineVideoPlayerView: View {
             MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                 newPlayer.pause()
             }
+            configureIOSPlaybackAudioSession(isVideo: true)
             newPlayer.play()
         }
     }
@@ -720,6 +825,7 @@ private struct InlineIOSVideoPlayerView: View {
             player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         if playbackState.isPlaying {
+            configureIOSPlaybackAudioSession(isVideo: true)
             player.play()
             scheduleControlsAutoHide()
         } else {
@@ -1022,6 +1128,7 @@ public struct InlineAudioPlayerView: View {
                         player.pause()
                         self.isPlaying = false
                     }
+                    configureIOSPlaybackAudioSession(isVideo: false)
                     player.playImmediately(atRate: playbackRate)
                     isPlaying = true
                 }
@@ -1115,6 +1222,7 @@ public struct InlineAudioPlayerView: View {
                 newPlayer.pause()
                 self.isPlaying = false
             }
+            configureIOSPlaybackAudioSession(isVideo: false)
             newPlayer.playImmediately(atRate: playbackRate)
             isPlaying = true
         }
