@@ -586,6 +586,18 @@
     "pdf.load_failed": "Couldn't open this PDF.",
     "pdf.page_of": "Page {current} of {total}",
     "pdf.download": "Save PDF…",
-    "pdf.share": "Share PDF"
+    "pdf.share": "Share PDF",
+    "pdf.saved_to": "Saved to {filename}",
+    "activity.group_summary_two": "{first} and {second} commented on {target}",
+    "activity.group_summary_many": "{first}, {second} and {count} others commented on {target}",
+    "activity.group_expand": "Show {count} updates",
+    "activity.group_collapse": "Collapse",
+    "spaces.memo_dock": "Dock memo",
+    "spaces.memo_popout": "Open in window",
+    "spaces.cmd_outline": "Space outline",
+    "spaces.cmd_discussion": "Toggle discussion",
+    "spaces.cmd_review_mode": "Toggle responses",
+    "spaces.cmd_next_stage": "Next stage",
+    "spaces.cmd_prev_stage": "Previous stage"
   }
 }

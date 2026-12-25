@@ -95,6 +95,12 @@ QtObject {
     readonly property string chord_boardUndo: "Ctrl+Z"
     readonly property string chord_boardRedo: "Ctrl+Shift+Z|Ctrl+Y"
     readonly property string chord_boardExportPdf: "Ctrl+Shift+E"
+    readonly property string chord_spacesOpenOutline: "Ctrl+I"
+    readonly property string chord_spacesToggleDiscussion: "Ctrl+Shift+D"
+    readonly property string chord_spacesToggleReview: "Ctrl+Shift+R"
+    readonly property string chord_spacesNextStage: "Ctrl+]"
+    readonly property string chord_spacesPrevStage: "Ctrl+["
+    readonly property string chord_spacesReturnStrip: "Escape"
 
     readonly property var all: [
         { id: "quick_switcher", labelKey: "quick_switcher.placeholder", category: "navigation", desktop: "Ctrl+K", macos: "Cmd+K", scope: "app" },
@@ -186,5 +192,11 @@ QtObject {
         { id: "board_undo", labelKey: "doc.undo", category: "board", desktop: "Ctrl+Z", macos: "Cmd+Z", scope: "board" },
         { id: "board_redo", labelKey: "doc.redo", category: "board", desktop: "Ctrl+Shift+Z|Ctrl+Y", macos: "Cmd+Shift+Z", scope: "board" },
         { id: "board_export_pdf", labelKey: "doc.export_pdf", category: "board", desktop: "Ctrl+Shift+E", macos: "Cmd+Shift+E", scope: "board" },
+        { id: "spaces_open_outline", labelKey: "spaces.cmd_outline", category: "spaces", desktop: "Ctrl+I", macos: "Cmd+I", scope: "spaces" },
+        { id: "spaces_toggle_discussion", labelKey: "spaces.cmd_discussion", category: "spaces", desktop: "Ctrl+Shift+D", macos: "Cmd+Shift+D", scope: "spaces" },
+        { id: "spaces_toggle_review", labelKey: "spaces.cmd_review_mode", category: "spaces", desktop: "Ctrl+Shift+R", macos: "Cmd+Shift+R", scope: "spaces" },
+        { id: "spaces_next_stage", labelKey: "spaces.cmd_next_stage", category: "spaces", desktop: "Ctrl+]", macos: "Cmd+]", scope: "spaces" },
+        { id: "spaces_prev_stage", labelKey: "spaces.cmd_prev_stage", category: "spaces", desktop: "Ctrl+[", macos: "Cmd+[", scope: "spaces" },
+        { id: "spaces_return_strip", labelKey: "spaces.back_to_post", category: "spaces", desktop: "Escape", macos: "Escape", scope: "spaces" },
     ]
 }

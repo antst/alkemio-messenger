@@ -104,6 +104,12 @@ public enum ClarityCommands {
     public static let boardUndo = ClarityCommand(id: "board_undo", labelKey: "doc.undo", category: "board", macosChord: "Cmd+Z", desktopChord: "Ctrl+Z", scope: "board")
     public static let boardRedo = ClarityCommand(id: "board_redo", labelKey: "doc.redo", category: "board", macosChord: "Cmd+Shift+Z", desktopChord: "Ctrl+Shift+Z|Ctrl+Y", scope: "board")
     public static let boardExportPdf = ClarityCommand(id: "board_export_pdf", labelKey: "doc.export_pdf", category: "board", macosChord: "Cmd+Shift+E", desktopChord: "Ctrl+Shift+E", scope: "board")
+    public static let spacesOpenOutline = ClarityCommand(id: "spaces_open_outline", labelKey: "spaces.cmd_outline", category: "spaces", macosChord: "Cmd+I", desktopChord: "Ctrl+I", scope: "spaces")
+    public static let spacesToggleDiscussion = ClarityCommand(id: "spaces_toggle_discussion", labelKey: "spaces.cmd_discussion", category: "spaces", macosChord: "Cmd+Shift+D", desktopChord: "Ctrl+Shift+D", scope: "spaces")
+    public static let spacesToggleReview = ClarityCommand(id: "spaces_toggle_review", labelKey: "spaces.cmd_review_mode", category: "spaces", macosChord: "Cmd+Shift+R", desktopChord: "Ctrl+Shift+R", scope: "spaces")
+    public static let spacesNextStage = ClarityCommand(id: "spaces_next_stage", labelKey: "spaces.cmd_next_stage", category: "spaces", macosChord: "Cmd+]", desktopChord: "Ctrl+]", scope: "spaces")
+    public static let spacesPrevStage = ClarityCommand(id: "spaces_prev_stage", labelKey: "spaces.cmd_prev_stage", category: "spaces", macosChord: "Cmd+[", desktopChord: "Ctrl+[", scope: "spaces")
+    public static let spacesReturnStrip = ClarityCommand(id: "spaces_return_strip", labelKey: "spaces.back_to_post", category: "spaces", macosChord: "Escape", desktopChord: "Escape", scope: "spaces")
 
     public static let all: [ClarityCommand] = [
         quickSwitcher,
@@ -195,5 +201,11 @@ public enum ClarityCommands {
         boardUndo,
         boardRedo,
         boardExportPdf,
+        spacesOpenOutline,
+        spacesToggleDiscussion,
+        spacesToggleReview,
+        spacesNextStage,
+        spacesPrevStage,
+        spacesReturnStrip,
     ]
 }

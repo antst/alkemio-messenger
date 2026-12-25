@@ -76,12 +76,12 @@ pub use profile::{
 pub use room::{ActiveCallMembership, PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};
 pub use settings::{
-    ActivityBriefingSection, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode,
-    AppPreferences, AppearancePreference, InvitationAction, NotificationDecision,
-    NotificationDocumentTarget, NotificationPolicyInput, NotificationScope, NotificationSound,
-    PushRouteTarget, SendKeyBehavior, classify_activity_briefing_section, classify_push_url,
-    compute_effective_badge_count, evaluate_message_notification,
-    resolve_invitation_verbs_from_events, resolve_same_origin_url,
+    ActivityBriefingGroup, ActivityBriefingSection, AlkemioNotificationItem,
+    AlkemioNotificationsPage, AppBadgeMode, AppPreferences, AppearancePreference, InvitationAction,
+    NotificationDecision, NotificationDocumentTarget, NotificationPolicyInput, NotificationScope,
+    NotificationSound, PushRouteTarget, SendKeyBehavior, classify_activity_briefing_section,
+    classify_push_url, compute_effective_badge_count, evaluate_message_notification,
+    group_activity_briefing_items, resolve_invitation_verbs_from_events, resolve_same_origin_url,
 };
 pub use spaces::{
     ContinueWorkingItem, EventContentView, GalleryImageView, JoiningSpacePreview, LinkContentView,

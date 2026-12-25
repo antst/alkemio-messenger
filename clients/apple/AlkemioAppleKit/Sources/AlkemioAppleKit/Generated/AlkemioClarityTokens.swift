@@ -154,6 +154,12 @@ public enum ClarityTokens {
             highContrastLight: (0.0314, 0.3490, 0.4078, 1.0000),
             highContrastDark: (0.3608, 0.8824, 0.9608, 1.0000)
         )
+        public static let accentText: Color = ClarityTokens.adaptiveColor(
+            light: (0.0314, 0.3490, 0.4078, 1.0000),
+            dark: (0.3608, 0.8824, 0.9608, 1.0000),
+            highContrastLight: (0.0314, 0.3490, 0.4078, 1.0000),
+            highContrastDark: (0.3608, 0.8824, 0.9608, 1.0000)
+        )
         public static let textOnAccent: Color = ClarityTokens.adaptiveColor(
             light: (1.0000, 1.0000, 1.0000, 1.0000),
             dark: (0.0235, 0.1647, 0.1922, 1.0000),

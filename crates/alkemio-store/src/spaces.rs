@@ -225,6 +225,125 @@ impl LocalStore {
         .map_err(sql_err)?;
         Ok(())
     }
+
+    /// Evicts all local Spaces cache state for `space_id` (`cached_spaces`, `pinned_spaces`,
+    /// `space_lens_state`, and matching `recent_work_items`), plus local room/message/draft/outbox
+    /// rows for any non-conversation rooms in `space_room_ids` OR cached rooms whose
+    /// `summary_json.context.space_id` matches `space_id` (strictly protecting `direct` and
+    /// `group` chat rooms). Returns `(evicted_room_ids, staged_outbox_media_paths)`.
+    pub fn evict_space_local_state(
+        &self,
+        space_id: Uuid,
+        space_room_ids: &[alkemio_domain::RoomId],
+    ) -> DomainResult<(Vec<alkemio_domain::RoomId>, Vec<String>)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let sid = space_id.to_string();
+        tx.execute(
+            "DELETE FROM cached_spaces WHERE space_id = ?1",
+            params![sid],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM pinned_spaces WHERE space_id = ?1",
+            params![sid],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM space_lens_state WHERE space_id = ?1",
+            params![sid],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM recent_work_items
+             WHERE json_extract(item_json, '$.space_id') = ?1
+                OR json_extract(item_json, '$.object_id') = ?1",
+            params![sid],
+        )
+        .map_err(sql_err)?;
+
+        let mut target_rooms: HashSet<alkemio_domain::RoomId> =
+            space_room_ids.iter().copied().collect();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id FROM rooms
+                     WHERE kind NOT IN ('direct', 'group')
+                       AND json_extract(summary_json, '$.context.space_id') = ?1",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![sid], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for raw in rows {
+                let s = raw.map_err(sql_err)?;
+                if let Ok(u) = Uuid::parse_str(&s) {
+                    target_rooms.insert(alkemio_domain::RoomId(u));
+                }
+            }
+        }
+
+        let mut evicted_rooms = Vec::new();
+        let mut staged_paths = Vec::new();
+        for room_id in target_rooms {
+            let room_key = room_id.0.to_string();
+            let room_kind: Option<String> = tx
+                .query_row(
+                    "SELECT kind FROM rooms WHERE id = ?1",
+                    params![room_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            // Never evict Direct or Group conversations even if mistakenly passed in.
+            if matches!(room_kind.as_deref(), Some("direct" | "group")) {
+                continue;
+            }
+            evicted_rooms.push(room_id);
+            staged_paths.extend(crate::collect_room_outbox_media_paths_on(&tx, &room_key)?);
+            tx.execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
+                .map_err(sql_err)?;
+            tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
+                .map_err(sql_err)?;
+            tx.execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
+                .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM thread_drafts WHERE room_id = ?1",
+                params![room_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
+                .map_err(sql_err)?;
+            crate::delete_room_sync_state_on(&tx, &room_key)?;
+            tx.execute(
+                "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+                params![room_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_peer_reads WHERE room_id = ?1",
+                params![room_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_event_timestamps WHERE room_id = ?1",
+                params![room_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_missing_events WHERE room_id = ?1",
+                params![room_key],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
+                params![room_key],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok((evicted_rooms, staged_paths))
+    }
 }
 
 #[cfg(test)]
@@ -463,5 +582,179 @@ mod tests {
         let items = store.list_recent_work_items(120).unwrap();
         assert_eq!(items.len(), 101);
         assert_eq!(items[0], draft);
+    }
+
+    #[test]
+    fn evict_space_local_state_purges_space_caches_and_content_rooms_only() {
+        let dir = tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let space_a = Uuid::new_v4();
+        let space_b = Uuid::new_v4();
+        let dm = RoomId(Uuid::new_v4());
+        let updates = RoomId(Uuid::new_v4());
+        let comments = RoomId(Uuid::new_v4());
+
+        for (rid, kind) in [
+            (dm, RoomKind::Direct),
+            (updates, RoomKind::Updates),
+            (comments, RoomKind::Comments),
+        ] {
+            store
+                .upsert_room(&alkemio_domain::RoomSummary {
+                    id: rid,
+                    matrix_room_id: format!("!{}:alkem.io", rid.0),
+                    kind,
+                    title: "R".into(),
+                    topic: None,
+                    avatar_mxc: None,
+                    avatar_monogram: "R".into(),
+                    avatar_color_index: 0,
+                    unread_count: 0,
+                    highlight_count: 0,
+                    last_message_id: None,
+                    last_message_preview: None,
+                    last_message_ts_ms: None,
+                    typing_actors: Vec::new(),
+                    typing_names: Vec::new(),
+                    is_pinned: false,
+                    is_muted: false,
+                    is_archived: false,
+                    is_marked_unread: false,
+                    draft_text: None,
+                    peer_presence: None,
+                    fully_read_event_id: None,
+                    fully_read_up_to_ts_ms: None,
+                    peer_read_event_id: None,
+                    peer_read_up_to_ts_ms: None,
+                    direct_peer_id: None,
+                    is_virtual_contributor: false,
+                    active_call_id: None,
+                    active_call_participants: Vec::new(),
+                    active_call_memberships: Vec::new(),
+                    folder_ids: Vec::new(),
+                    context: None,
+                    capabilities: RoomCapabilities::default(),
+                })
+                .unwrap();
+        }
+        store
+            .save_draft(&alkemio_domain::Draft {
+                room_id: comments,
+                text: "unfinished comment".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 10,
+            })
+            .unwrap();
+        store
+            .save_draft(&alkemio_domain::Draft {
+                room_id: dm,
+                text: "keep dm draft".into(),
+                reply_to_message_id: None,
+                thread_root_id: None,
+                editing_message_id: None,
+                updated_at_ms: 10,
+            })
+            .unwrap();
+
+        let make_space = |id: Uuid, name: &str| SpaceSummary {
+            id,
+            handle: name.to_lowercase(),
+            display_name: name.into(),
+            kind: SpaceKind::Space,
+            status: SpaceStatus::Active,
+            member_count: Some(5),
+            ..SpaceSummary::default()
+        };
+        store
+            .replace_cached_spaces(&[make_space(space_a, "Alpha"), make_space(space_b, "Beta")])
+            .unwrap();
+        store.set_space_pinned(space_a, true).unwrap();
+        store.set_space_pinned(space_b, true).unwrap();
+        store
+            .set_space_lens_state(&SpaceLensState {
+                space_id: space_a,
+                active_stage_id: None,
+                active_post_id: None,
+                active_response_id: None,
+                welcomed_at_ms: Some(123),
+                updated_at_ms: 123,
+            })
+            .unwrap();
+        store
+            .record_recent_work_item(&ContinueWorkingItem {
+                object_id: Uuid::new_v4(),
+                kind: WorkObjectKind::Post,
+                title: "Alpha Post".into(),
+                space_id: Some(space_a),
+                space_title: Some("Alpha".into()),
+                is_local_draft: true,
+                touched_at_ms: 50,
+            })
+            .unwrap();
+        store
+            .record_recent_work_item(&ContinueWorkingItem {
+                object_id: Uuid::new_v4(),
+                kind: WorkObjectKind::Post,
+                title: "Beta Post".into(),
+                space_id: Some(space_b),
+                space_title: Some("Beta".into()),
+                is_local_draft: false,
+                touched_at_ms: 40,
+            })
+            .unwrap();
+
+        // Evict space_a (intentionally passing `dm` too to prove DMs are protected!).
+        let (evicted_rooms, _) = store
+            .evict_space_local_state(space_a, &[updates, comments, dm])
+            .unwrap();
+        assert!(evicted_rooms.contains(&updates));
+        assert!(evicted_rooms.contains(&comments));
+        assert!(!evicted_rooms.contains(&dm));
+
+        let remaining_spaces = store.list_cached_spaces().unwrap();
+        assert_eq!(remaining_spaces.len(), 1);
+        assert_eq!(remaining_spaces[0].id, space_b);
+        assert!(!store.list_pinned_space_ids().unwrap().contains(&space_a));
+        assert!(store.list_pinned_space_ids().unwrap().contains(&space_b));
+        assert!(store.get_space_lens_state(space_a).unwrap().is_none());
+        let recents = store.list_recent_work_items(10).unwrap();
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents[0].space_id, Some(space_b));
+
+        // Space content rooms & drafts are gone; DM room & draft remain intact.
+        assert!(store.get_room(updates).unwrap().is_none());
+        assert!(store.get_room(comments).unwrap().is_none());
+        assert!(store.get_draft(comments).unwrap().is_none());
+        assert!(store.get_room(dm).unwrap().is_some());
+        assert_eq!(
+            store.get_draft(dm).unwrap().map(|d| d.text),
+            Some("keep dm draft".into())
+        );
+
+        // Verify `invalidate_cached_media` deletes indexed row & file on disk.
+        let key = "alkemio-pdf://test/doc.pdf";
+        let path = store
+            .put_cached_media(key, alkemio_domain::MediaVariant::Original, b"%PDF-1.7")
+            .unwrap();
+        assert!(path.exists());
+        assert!(
+            store
+                .invalidate_cached_media(key, alkemio_domain::MediaVariant::Original)
+                .unwrap()
+        );
+        assert!(!path.exists());
+        assert!(
+            store
+                .get_cached_media(key, alkemio_domain::MediaVariant::Original)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .invalidate_cached_media(key, alkemio_domain::MediaVariant::Original)
+                .unwrap()
+        );
     }
 }

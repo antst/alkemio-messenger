@@ -8279,6 +8279,45 @@ impl LocalStore {
         Err(sql_err(begin_err))
     }
 
+    /// Removes a specific cached media entry from `media_cache` and unlinks its local file on
+    /// disk (used by PDF `Reload` to recover from corrupt or stale cached downloads).
+    /// Returns `true` if a matching cache row existed and was removed.
+    pub fn invalidate_cached_media(
+        &self,
+        mxc_uri: &str,
+        variant: MediaVariant,
+    ) -> DomainResult<bool> {
+        let key = media_cache_key(mxc_uri, variant);
+        let removed_path = {
+            let mut conn = self.lock()?;
+            if self.is_retired() {
+                return Err(DomainError::Unavailable(
+                    "local store retired by sign-out or shutdown".into(),
+                ));
+            }
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let row: Option<String> = tx
+                .query_row(
+                    "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let Some(path_str) = row else {
+                return Ok(false);
+            };
+            tx.execute("DELETE FROM media_cache WHERE cache_key = ?1", params![key])
+                .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            PathBuf::from(path_str)
+        };
+        let _ = fs::remove_file(removed_path);
+        Ok(true)
+    }
+
     /// Looks up a cached media blob and opens a read-only OS file handle to it atomically inside
     /// `BEGIN IMMEDIATE`, refreshing its LRU timestamp.
     ///

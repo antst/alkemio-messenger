@@ -173,6 +173,38 @@ int main() {
                notif, emptySlice, emptySlice, doneSlice) ==
            alkemio::cpp_bridge::CppActivityBriefingSection::Earlier);
 
+    // WP-M7-1d: grouped Activity reply cards, reload PDF & Space-leave eviction smoke
+    alkemio::cpp_bridge::CppAlkemioNotificationItem c1{};
+    c1.id = "00000000-0000-0000-0000-000000000021";
+    c1.category = "SPACES";
+    c1.kind = "comment_created";
+    c1.title = "Proposal";
+    c1.actor_name = "Maya Lin";
+    c1.target_post_id = "00000000-0000-0000-0000-000000000099";
+    c1.is_read = false;
+    c1.created_at_ms = 2000;
+    alkemio::cpp_bridge::CppAlkemioNotificationItem c2 = c1;
+    c2.id = "00000000-0000-0000-0000-000000000022";
+    c2.actor_name = "Alex Mercer";
+    c2.created_at_ms = 1000;
+    rust::Vec<alkemio::cpp_bridge::CppAlkemioNotificationItem> commentItems;
+    commentItems.push_back(c1);
+    commentItems.push_back(c2);
+    rust::Slice<const alkemio::cpp_bridge::CppAlkemioNotificationItem> commentSlice(
+        commentItems.data(), commentItems.size());
+    auto grouped = alkemio::cpp_bridge::group_activity_briefing_items(
+        commentSlice, emptySlice, emptySlice, emptySlice);
+    assert(grouped.size() == 1);
+    assert(grouped[0].is_grouped);
+    assert(grouped[0].total_count == 2);
+    assert(grouped[0].actor_names.size() == 2);
+    auto reloadUnauth = client->reload_document_pdf_json("00000000-0000-0000-0000-000000000001");
+    assert(reloadUnauth.error.has_error);
+    assert(reloadUnauth.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    auto evictOk = client->evict_space_local_state(
+        "00000000-0000-0000-0000-000000000055", emptySlice);
+    assert(!evictOk.error.has_error);
+
     client->cancel_login();
     auto wait = std::async(std::launch::async, [&] {
         return client->wait_document_change(*documentEvents.events, 5000);

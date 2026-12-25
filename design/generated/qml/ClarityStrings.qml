@@ -591,6 +591,18 @@ QtObject {
     readonly property string pdfPageOf: "Page {current} of {total}"
     readonly property string pdfDownload: "Save PDF…"
     readonly property string pdfShare: "Share PDF"
+    readonly property string pdfSavedTo: "Saved to {filename}"
+    readonly property string activityGroupSummaryTwo: "{first} and {second} commented on {target}"
+    readonly property string activityGroupSummaryMany: "{first}, {second} and {count} others commented on {target}"
+    readonly property string activityGroupExpand: "Show {count} updates"
+    readonly property string activityGroupCollapse: "Collapse"
+    readonly property string spacesMemoDock: "Dock memo"
+    readonly property string spacesMemoPopout: "Open in window"
+    readonly property string spacesCmdOutline: "Space outline"
+    readonly property string spacesCmdDiscussion: "Toggle discussion"
+    readonly property string spacesCmdReviewMode: "Toggle responses"
+    readonly property string spacesCmdNextStage: "Next stage"
+    readonly property string spacesCmdPrevStage: "Previous stage"
 
     function format(template, values) {
         var out = template;

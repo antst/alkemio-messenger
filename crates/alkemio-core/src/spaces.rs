@@ -213,11 +213,19 @@ impl MessengerEngine {
         rt.matrix.fetch_room_context(room_id, event_id, limit).await
     }
 
-    /// Refreshes all Spaces the viewer belongs to from GraphQL, updates the SQLite cache, and
-    /// overlays local pin status.
+    /// Refreshes all Spaces the viewer belongs to from GraphQL, updates the SQLite cache,
+    /// automatically evicts local state/pins/lens/rooms for any departed Space, and overlays
+    /// local pin status.
     pub async fn list_my_spaces(&self) -> DomainResult<Vec<SpaceSummary>> {
         let rt = self.require_runtime().await?;
+        let previous = rt.store.list_cached_spaces().unwrap_or_default();
         let mut spaces = rt.graphql.list_my_spaces().await?;
+        let current_ids: std::collections::HashSet<Uuid> = spaces.iter().map(|s| s.id).collect();
+        for old in previous {
+            if !current_ids.contains(&old.id) {
+                let _ = self.evict_space_local_state(old.id, &[]).await;
+            }
+        }
         rt.store.replace_cached_spaces(&spaces)?;
         let pinned = rt.store.list_pinned_space_ids()?;
         for space in &mut spaces {
@@ -241,11 +249,75 @@ impl MessengerEngine {
         self.require_store()?.list_cached_spaces()
     }
 
+    /// Evicts all local caches, pins, lens state, recent work items, non-conversation rooms/drafts,
+    /// and active `RoomInterest` slots associated with a departed or inaccessible Space.
+    pub async fn evict_space_local_state(
+        &self,
+        space_id: Uuid,
+        space_room_ids: &[RoomId],
+    ) -> DomainResult<()> {
+        let rt_opt = if let Ok(guard) = self.runtime.try_read() {
+            guard.clone()
+        } else {
+            self.runtime.read().await.clone()
+        };
+        let Some(rt) = rt_opt else {
+            return Ok(());
+        };
+        let (evicted_rooms, staged_paths) =
+            rt.store.evict_space_local_state(space_id, space_room_ids)?;
+        let rooms_to_release: std::collections::HashSet<RoomId> = evicted_rooms
+            .into_iter()
+            .chain(space_room_ids.iter().copied())
+            .collect();
+
+        // Release any active named RoomInterest slots bound to this Space's rooms.
+        if !rooms_to_release.is_empty() {
+            let mut slots = rt
+                .room_interest_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut leases = rt
+                .room_interest_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let matching_keys: Vec<String> = slots
+                .iter()
+                .filter(|(_, (rid, _))| rooms_to_release.contains(rid))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some((_, lease_id)) = slots.remove(&key)
+                    && let Some(rid) = leases.remove(&lease_id)
+                {
+                    rt.matrix.release_room_interest(rid);
+                }
+            }
+        }
+
+        for path in staged_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    }
+
     /// Loads full Space orientation details (stages, subspaces, leads, external videoCallUrl,
-    /// membership/wouldJoin consequences, capabilities, and Updates room).
+    /// membership/wouldJoin consequences, capabilities, and Updates room). Automatically evicts
+    /// stale local state if the viewer lost access (`NotFound` / `Forbidden` / `Ok(None)`).
     pub async fn get_space_detail(&self, space_id: Uuid) -> DomainResult<Option<SpaceDetail>> {
         let rt = self.require_runtime().await?;
-        let mut detail = rt.graphql.get_space_detail(space_id).await?;
+        let mut detail = match rt.graphql.get_space_detail(space_id).await {
+            Ok(Some(d)) => Some(d),
+            Ok(None) => {
+                let _ = self.evict_space_local_state(space_id, &[]).await;
+                return Ok(None);
+            }
+            Err(err @ (DomainError::NotFound(_) | DomainError::Forbidden(_))) => {
+                let _ = self.evict_space_local_state(space_id, &[]).await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(ref mut d) = detail {
             let pinned = rt.store.list_pinned_space_ids()?;
             d.summary.is_pinned_local = pinned.contains(&d.summary.id);
@@ -437,6 +509,23 @@ impl MessengerEngine {
         &self,
         document_id: DocumentId,
     ) -> DomainResult<CachedPdfDocument> {
+        self.fetch_document_pdf_inner(document_id, false).await
+    }
+
+    /// Invalidates any locally cached copy of `document_id` and re-downloads fresh verified PDF
+    /// bytes (used by native PDF viewer `Reload` buttons to recover from corrupt or updated files).
+    pub async fn reload_document_pdf(
+        &self,
+        document_id: DocumentId,
+    ) -> DomainResult<CachedPdfDocument> {
+        self.fetch_document_pdf_inner(document_id, true).await
+    }
+
+    async fn fetch_document_pdf_inner(
+        &self,
+        document_id: DocumentId,
+        force_reload: bool,
+    ) -> DomainResult<CachedPdfDocument> {
         let rt = self.require_runtime().await?;
         let target = rt
             .graphql
@@ -453,9 +542,15 @@ impl MessengerEngine {
             .as_deref()
             .ok_or_else(|| DomainError::NotFound("PDF document has no downloadable file".into()))?;
         let cache_key = format!("alkemio-pdf://{}/{}", document_id.0, file_url);
-        let local_path = if let Some(existing) = rt
-            .store
-            .get_cached_media(&cache_key, MediaVariant::Original)?
+        if force_reload {
+            let _ = rt
+                .store
+                .invalidate_cached_media(&cache_key, MediaVariant::Original);
+        }
+        let local_path = if !force_reload
+            && let Some(existing) = rt
+                .store
+                .get_cached_media(&cache_key, MediaVariant::Original)?
         {
             existing
         } else {
@@ -742,5 +837,87 @@ mod tests {
         assert!(rt.matrix.subscribed_room_interests().is_empty());
         assert!(rt.room_interest_leases.lock().unwrap().is_empty());
         assert!(rt.room_interest_slots.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn evict_space_local_state_releases_active_slots_and_purges_caches() {
+        use alkemio_domain::{
+            ActorId, AuthSession, DeviceId, MatrixIdCodec, SpaceKind, SpaceStatus,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse("https://alkem.io").unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+
+        let me = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-evict-test".into()),
+                access_token: "tok-evict-test".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let rt = engine.require_runtime().await.unwrap();
+        let space_id = Uuid::new_v4();
+        let updates_room = RoomId(Uuid::new_v4());
+        let other_room = RoomId(Uuid::new_v4());
+
+        rt.store
+            .replace_cached_spaces(&[SpaceSummary {
+                id: space_id,
+                handle: "coastal".into(),
+                display_name: "Coastal".into(),
+                kind: SpaceKind::Space,
+                status: SpaceStatus::Active,
+                member_count: Some(3),
+                ..SpaceSummary::default()
+            }])
+            .unwrap();
+        engine.pin_space(space_id, true).unwrap();
+        engine
+            .set_room_interest_slot("main", Some(updates_room), RoomKind::Updates)
+            .await
+            .unwrap();
+        engine
+            .set_room_interest_slot("wopi:doc1", Some(other_room), RoomKind::Comments)
+            .await
+            .unwrap();
+
+        // Evicting `space_id` with its updates room releases the active `main` slot, purges
+        // pins/caches, and leaves unrelated `wopi:doc1` intact.
+        engine
+            .evict_space_local_state(space_id, &[updates_room])
+            .await
+            .unwrap();
+        assert!(engine.cached_spaces().unwrap().is_empty());
+        assert!(
+            !rt.store
+                .list_pinned_space_ids()
+                .unwrap()
+                .contains(&space_id)
+        );
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(other_room, RoomKind::Comments)]
+        );
     }
 }
