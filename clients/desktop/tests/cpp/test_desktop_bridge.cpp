@@ -4813,6 +4813,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // Instant paint from cachedSpacesJson with ZERO RoomInterest leases
         QVERIFY(ctrl.mySpaces().size() >= 4);
@@ -4890,6 +4891,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
 
@@ -4951,6 +4953,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Finite Activity briefing contains Needs you, Moved, Caught-Up divider, quiet footer,
         //    and Earlier lives behind the `Earlier ›` disclosure (`earlierEntries()`)!
@@ -5280,6 +5283,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Opus #3: Async post-list completion after openCommentDeepLink(no postId) MUST NOT close deep-linked drawer!
         mock->deferPosts = true;
@@ -5443,6 +5447,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Opus R3 #3: Deep-link suppression clears cleanly after post-list arrival AND on user navigation!
         mock->deferPosts = true;
@@ -5728,6 +5733,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Opus R4 #1: DocumentDiscussionController MUST be registered BEFORE `documentWindowRequested` fires!
         QObject *seenMemoDiscInSignal = nullptr;
@@ -5880,6 +5886,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Unified openLink(url) covers ALL 5 Rust AlkemioLinkTarget variants cleanly!
         // (a) chat -> selectRoom
@@ -6112,6 +6119,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. PDF Reload invalidates cache via Rust `reload_document_pdf_json` and bumps renderRevision!
         ctrl.openPdfDocument(QStringLiteral("doc-pdf-brief"),
@@ -6317,6 +6325,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Rust `summarize_activity_briefing` + `group_activity_briefing_items` (mention-first + real Space names!)
         ctrl.seedActivityStillOpenForDemo();
@@ -6468,6 +6477,7 @@ private slots:
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. V3 + Blocker #4: Queue count matches badge 1:1 AND queue snapshot survives 1s dwell mark-read!
         ctrl.setActiveNavSection(QStringLiteral("notifications"));
@@ -6550,6 +6560,7 @@ private slots:
         AlkemioController ctrl(std::move(mockPtr), std::make_unique<StubPlatformShim>());
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Drafts, autosave, failed publish + explicit Retry (NEVER auto-retried!), confirmed publish -> open created doc
         ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
@@ -6770,6 +6781,7 @@ private slots:
         AlkemioController ctrl(std::move(mockPtr), std::make_unique<StubPlatformShim>());
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
 
         // 1. Blocker #2: Forum entry saves Space post + Review mode; Forum exit restores cleanly with ZERO leaked Forum post!
         ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
@@ -6961,6 +6973,98 @@ private slots:
             }
         }
 #endif
+    }
+
+    void experimentalSpacesDefaultOffToggleLifecycleAndPreferencePersistence() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
+
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. Default OFF on startup: zero Spaces/Forum/Live calls!
+        QCOMPARE(ctrl.experimentalSpacesEnabled(), false);
+        QCOMPARE(ctrl.preferencesMap().value(QStringLiteral("experimentalSpacesEnabled")).toBool(), false);
+        QCOMPARE(mock->listMySpacesCallCount(), 0);
+        QCOMPARE(mock->platformForumCallCount(), 0);
+        QCOMPARE(mock->startSpaceLiveCallCount(), 0);
+        QCOMPARE(mock->spaceLiveEventsRunning(), false);
+
+        // 2. Gating when OFF: Spaces navigation & Forum are no-ops; Space/Post links open in browser;
+        //    Chat & Document links continue working natively!
+        ctrl.setActiveNavSection(QStringLiteral("spaces"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        ctrl.onSpacesRailClicked();
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.activeSpaceLensId(), QString());
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        ctrl.openPlatformForum();
+        QCOMPARE(ctrl.forumActive(), false);
+
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.openLink(QStringLiteral("https://alkem.io/coastal/posts/pilot-location-proposals"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(platformPtr->lastOpenedUrl, QUrl(QStringLiteral("https://alkem.io/coastal/posts/pilot-location-proposals")));
+
+        // Chat links still open natively
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.setActiveNavSection(QStringLiteral("notifications"));
+        ctrl.openLink(QStringLiteral("https://alkem.io/chat/room-maya"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(ctrl.selectedRoomId(), QStringLiteral("room-maya"));
+        QVERIFY(platformPtr->lastOpenedUrl.isEmpty());
+
+        // Document links (PDF/Memo/Whiteboard/Office) still open natively
+        ctrl.openLink(QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief"));
+        QCOMPARE(ctrl.documentKind(QStringLiteral("doc-pdf-brief")), QStringLiteral("pdf"));
+        ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
+
+        // Activity "Open in <Space>" opens browser URL externally when Spaces is disabled
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.openSpaceFromNotification(QStringLiteral("space-coastal"), QStringLiteral("post-coastal-callout"), QStringLiteral("notif-4"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(ctrl.activeSpaceLensId(), QString());
+        QVERIFY(platformPtr->lastOpenedUrl.isValid());
+
+        // 3. Toggle false -> true: immediately refreshes Spaces, Forum, drafts, and starts live events
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
+        QCOMPARE(ctrl.experimentalSpacesEnabled(), true);
+        QVERIFY(mock->listMySpacesCallCount() >= 1);
+        QVERIFY(mock->platformForumCallCount() >= 1);
+        QCOMPARE(mock->spaceLiveEventsRunning(), true);
+        QVERIFY(!ctrl.mySpaces().isEmpty());
+
+        // Saving an unrelated preference preserves experimentalSpacesEnabled == true
+        ctrl.updatePreference(QStringLiteral("showLinkPreviews"), false);
+        QCOMPARE(ctrl.experimentalSpacesEnabled(), true);
+        QCOMPARE(mock->appPreferences().experimentalSpacesEnabled, true);
+        QCOMPARE(mock->appPreferences().showLinkPreviews, false);
+
+        // Enter Space, dock a Memo, open Discussion, then toggle true -> false
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
+        QCOMPARE(ctrl.activeSpaceLensId(), QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"), QStringLiteral("Evaluation criteria"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+
+        // 4. Toggle true -> false: closes docked Memo & Discussion, stops live events, clears Space lens,
+        //    closes Forum, and returns from "spaces" to "chats"!
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), false);
+        QCOMPARE(ctrl.experimentalSpacesEnabled(), false);
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+        QCOMPARE(ctrl.spaceDiscussionVisible(), false);
+        QCOMPARE(mock->spaceLiveEventsRunning(), false);
+        QCOMPARE(ctrl.activeSpaceLensId(), QString());
+        QCOMPARE(ctrl.forumActive(), false);
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(mock->lastLiveContextSpaceId(), QString());
     }
 };
 

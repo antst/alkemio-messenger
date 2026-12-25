@@ -393,6 +393,7 @@ AppPreferencesDto mapPreferences(const cb::CppAppPreferences &p) {
     case cb::CppAppBadgeMode::UnreadChats: out.badgeMode = AppBadgeMode::UnreadChats; break;
     case cb::CppAppBadgeMode::Off: out.badgeMode = AppBadgeMode::Off; break;
     }
+    out.experimentalSpacesEnabled = p.experimental_spaces_enabled;
     return out;
 }
 
@@ -434,6 +435,7 @@ cb::CppAppPreferences toCppPreferences(const AppPreferencesDto &p) {
     case AppBadgeMode::UnreadChats: out.badge_mode = cb::CppAppBadgeMode::UnreadChats; break;
     case AppBadgeMode::Off: out.badge_mode = cb::CppAppBadgeMode::Off; break;
     }
+    out.experimental_spaces_enabled = p.experimentalSpacesEnabled;
     return out;
 }
 
@@ -706,6 +708,7 @@ void LiveAlkemioBackend::stopActiveClientLocked() {
     {
         QMutexLocker locker(&m_clientMutex);
         m_stopEventPump.store(true, std::memory_order_release);
+        m_stopSpaceLivePump.store(true, std::memory_order_release);
         oldClient = std::move(m_client);
         oldThread = std::move(m_eventThread);
         oldDocThread = std::move(m_docEventThread);
@@ -870,15 +873,35 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
     });
     docThread->setObjectName(QStringLiteral("AlkemioDocEventPump"));
 
+    {
+        QMutexLocker locker(&m_clientMutex);
+        m_eventThread.reset(thread);
+        m_docEventThread.reset(docThread);
+    }
+    thread->start();
+    docThread->start();
+}
+
+void LiveAlkemioBackend::startSpaceLiveEvents() {
+    QMutexLocker locker(&m_clientMutex);
+    if (!m_client || m_shuttingDown.load(std::memory_order_acquire) ||
+        m_stopEventPump.load(std::memory_order_acquire) || m_spaceLiveEventThread) {
+        return;
+    }
+    m_stopSpaceLivePump.store(false, std::memory_order_release);
+    std::shared_ptr<ClientInstance> instance = m_client;
+    QPointer<LiveAlkemioBackend> self(this);
     auto *spaceLiveThread = QThread::create([this, self, instance = std::move(instance)]() {
         auto sub = instance->client->subscribe_space_live_events();
         if (sub.error.has_error) {
             return;
         }
-        while (!m_stopEventPump.load(std::memory_order_acquire) &&
+        while (!m_stopSpaceLivePump.load(std::memory_order_acquire) &&
+               !m_stopEventPump.load(std::memory_order_acquire) &&
                !m_shuttingDown.load(std::memory_order_acquire)) {
             const auto ev = instance->client->wait_space_live_event(*sub.events, 400);
             if (ev.closed ||
+                m_stopSpaceLivePump.load(std::memory_order_acquire) ||
                 m_stopEventPump.load(std::memory_order_acquire) ||
                 m_shuttingDown.load(std::memory_order_acquire) || !self) {
                 break;
@@ -895,8 +918,9 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
                         return;
                     }
                     {
-                        QMutexLocker locker(&self->m_clientMutex);
-                        if (self->m_client != instance) {
+                        QMutexLocker innerLock(&self->m_clientMutex);
+                        if (self->m_client != instance ||
+                            self->m_stopSpaceLivePump.load(std::memory_order_acquire)) {
                             return;
                         }
                     }
@@ -906,16 +930,21 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
         }
     });
     spaceLiveThread->setObjectName(QStringLiteral("AlkemioSpaceLivePump"));
+    m_spaceLiveEventThread.reset(spaceLiveThread);
+    spaceLiveThread->start();
+}
 
+void LiveAlkemioBackend::stopSpaceLiveEvents() {
+    std::unique_ptr<QThread> oldSpaceLiveThread;
     {
         QMutexLocker locker(&m_clientMutex);
-        m_eventThread.reset(thread);
-        m_docEventThread.reset(docThread);
-        m_spaceLiveEventThread.reset(spaceLiveThread);
+        m_stopSpaceLivePump.store(true, std::memory_order_release);
+        oldSpaceLiveThread = std::move(m_spaceLiveEventThread);
     }
-    thread->start();
-    docThread->start();
-    spaceLiveThread->start();
+    if (oldSpaceLiveThread) {
+        oldSpaceLiveThread->quit();
+        oldSpaceLiveThread->wait();
+    }
 }
 
 void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance> &source,

@@ -725,6 +725,8 @@ public:
                                 std::function<void(BackendResult<Unit>)> cb) {
         cb(BackendResult<Unit>::ok(Unit{}));
     }
+    virtual void startSpaceLiveEvents() {}
+    virtual void stopSpaceLiveEvents() {}
     virtual void seedDraftsForDemo() {}
 
 signals:

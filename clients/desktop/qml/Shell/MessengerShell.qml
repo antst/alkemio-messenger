@@ -74,6 +74,7 @@ Item {
 
     function showVisualQaSpacesSwitcher() {
         if (root.appController) {
+            root.appController.updatePreference("experimentalSpacesEnabled", true)
             root.appController.activeNavSection = "spaces"
             root.appController.clearSpaceLens()
         }
@@ -81,6 +82,7 @@ Item {
 
     function showVisualQaSpacesLensOutline() {
         if (root.appController) {
+            root.appController.updatePreference("experimentalSpacesEnabled", true)
             root.appController.activeNavSection = "spaces"
             root.appController.activateSpaceLens("space-coastal")
             root.appController.openSpaceOutline()
@@ -89,6 +91,7 @@ Item {
 
     function showVisualQaSpacesPollQuote() {
         if (root.appController) {
+            root.appController.updatePreference("experimentalSpacesEnabled", true)
             root.appController.activeNavSection = "spaces"
             root.appController.activateSpaceLens("space-coastal")
             root.appController.selectSpacePost("post-coastal-poll")
@@ -108,6 +111,7 @@ Item {
 
     function showVisualQaSpacesReviewMode() {
         if (root.appController) {
+            root.appController.updatePreference("experimentalSpacesEnabled", true)
             root.appController.activeNavSection = "spaces"
             root.appController.activateSpaceLens("space-coastal")
             root.appController.enterReviewMode("post-coastal-callout")
@@ -119,6 +123,7 @@ Item {
 
     function showVisualQaSpacesSidebarSwitcher() {
         if (root.appController) {
+            root.appController.updatePreference("experimentalSpacesEnabled", true)
             root.appController.activeNavSection = "spaces"
             root.appController.activateSpaceLens("space-coastal")
             root.appController.selectSpacePost("post-coastal-callout")
@@ -129,6 +134,7 @@ Item {
 
     function showVisualQaSpacesDockedMemo() {
         if (root.appController) {
+            root.appController.updatePreference("experimentalSpacesEnabled", true)
             root.appController.activeNavSection = "spaces"
             root.appController.activateSpaceLens("space-coastal")
             root.appController.selectSpacePost("post-coastal-criteria")
@@ -152,6 +158,7 @@ Item {
 
     function showVisualQaActivityBriefingExpanded() {
         if (root.appController) {
+            root.appController.updatePreference("experimentalSpacesEnabled", true)
             root.appController.activeNavSection = "notifications"
             root.appController.seedActivityStillOpenForDemo()
             root.appController.seedGroupedActivityRepliesForDemo()
@@ -471,8 +478,9 @@ Item {
                     }
                 }
 
-                // Spaces personal switcher & lens mode (WP-M7 / ADR-0018 — zero fake unread badge)
+                // Spaces personal switcher & lens mode (WP-M7 / ADR-0018 — gated by experimentalSpacesEnabled)
                 Item {
+                    visible: Boolean(root.appController && root.appController.experimentalSpacesEnabled)
                     Layout.alignment: Qt.AlignHCenter
                     Layout.preferredWidth: 44
                     Layout.preferredHeight: 44
@@ -531,7 +539,9 @@ Item {
 
                 // Hairline divider before locally Pinned Space Lens chips (`ADR-0018`)
                 Rectangle {
-                    visible: Boolean(root.appController && root.appController.pinnedSpaces && root.appController.pinnedSpaces.length > 0)
+                    objectName: "railPinnedSpacesDivider"
+                    visible: Boolean(root.appController && root.appController.experimentalSpacesEnabled &&
+                                     root.appController.pinnedSpaces && root.appController.pinnedSpaces.length > 0)
                     Layout.alignment: Qt.AlignHCenter
                     Layout.preferredWidth: 28
                     Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
@@ -540,7 +550,8 @@ Item {
 
                 // Compact locally-pinned Space Lens chips (NEVER subscribes to Matrix rooms!)
                 Repeater {
-                    model: (root.appController && root.appController.pinnedSpaces) ? root.appController.pinnedSpaces : []
+                    model: (root.appController && root.appController.experimentalSpacesEnabled &&
+                            root.appController.pinnedSpaces) ? root.appController.pinnedSpaces : []
 
                     Rectangle {
                         required property var modelData
@@ -708,7 +719,8 @@ Item {
         Item {
             id: spacesWorkbenchContainer
             objectName: "spacesWorkbenchContainer"
-            visible: root.appController && root.appController.activeNavSection === "spaces"
+            visible: Boolean(root.appController && root.appController.experimentalSpacesEnabled &&
+                             root.appController.activeNavSection === "spaces")
             Layout.fillWidth: true
             Layout.fillHeight: true
 

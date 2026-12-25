@@ -685,11 +685,22 @@ Rectangle {
                                     variant: "secondary"
                                     active: true
                                     implicitHeight: 38
-                                    iconSource: ClarityIcons.navSpaces
+                                    iconSource: (root.appController && root.appController.experimentalSpacesEnabled)
+                                                ? ClarityIcons.navSpaces
+                                                : ClarityIcons.messageExternalLink
                                     text: root.openInSpaceLabel
-                                    onClicked: if (root.appController && typeof root.appController.openSpaceFromNotification === "function") {
-                                        root.appController.openSpaceFromNotification(
-                                            root.targetSpaceId, root.targetPostId, root.selectedId)
+                                    onClicked: if (root.appController) {
+                                        if (root.appController.experimentalSpacesEnabled) {
+                                            if (typeof root.appController.openSpaceFromNotification === "function") {
+                                                root.appController.openSpaceFromNotification(
+                                                    root.targetSpaceId, root.targetPostId, root.selectedId)
+                                            }
+                                        } else if (root.hasValidHttpUrl && typeof root.appController.openExternalUrl === "function") {
+                                            root.appController.openExternalUrl(root.effectiveUrl)
+                                        } else if (typeof root.appController.openSpaceFromNotification === "function") {
+                                            root.appController.openSpaceFromNotification(
+                                                root.targetSpaceId, root.targetPostId, root.selectedId)
+                                        }
                                     }
                                 }
                             }
@@ -931,17 +942,33 @@ Rectangle {
                                 }
 
                                 // 2. `Open in <Space>` — filled if no inline item action; tonal (`secondary` + `active: true`) when demoted!
+                                // When Experimental Spaces is off, opens the notification's external browser URL cleanly.
                                 ClarityButton {
                                     objectName: "activityDetailOpenSpaceBtn"
                                     visible: root.hasSpaceTarget && !root.isSpaceInvitation
                                     variant: (root.hasInlineItemAction || root.hasNativeItemAction) ? "secondary" : "primary"
                                     active: root.hasInlineItemAction || root.hasNativeItemAction
                                     implicitHeight: 38
-                                    iconSource: ClarityIcons.navSpaces
+                                    iconSource: (root.appController && root.appController.experimentalSpacesEnabled)
+                                                ? ClarityIcons.navSpaces
+                                                : ClarityIcons.messageExternalLink
                                     text: root.openInSpaceLabel
-                                    onClicked: if (root.appController && typeof root.appController.openSpaceFromNotification === "function") {
-                                        root.appController.openSpaceFromNotification(
-                                            root.targetSpaceId, root.targetPostId, root.selectedId)
+                                    onClicked: if (root.appController) {
+                                        if (root.appController.experimentalSpacesEnabled) {
+                                            if (typeof root.appController.openSpaceFromNotification === "function") {
+                                                root.appController.openSpaceFromNotification(
+                                                    root.targetSpaceId, root.targetPostId, root.selectedId)
+                                            }
+                                        } else if (root.hasValidHttpUrl && typeof root.appController.openExternalUrl === "function") {
+                                            if (root.selectedId.length > 0 && !root.isPollSelection &&
+                                                typeof root.appController.markNotificationRead === "function") {
+                                                root.appController.markNotificationRead(root.selectedId)
+                                            }
+                                            root.appController.openExternalUrl(root.effectiveUrl)
+                                        } else if (typeof root.appController.openSpaceFromNotification === "function") {
+                                            root.appController.openSpaceFromNotification(
+                                                root.targetSpaceId, root.targetPostId, root.selectedId)
+                                        }
                                     }
                                 }
                             }

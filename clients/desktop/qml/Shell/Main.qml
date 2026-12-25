@@ -48,6 +48,7 @@ ApplicationWindow {
     // are gated on `!isTextInputFocused()`.
     readonly property bool spacesChordShortcutsEnabled:
         Boolean(AlkemioApp && AlkemioApp.authState === "ready" &&
+                AlkemioApp.experimentalSpacesEnabled &&
                 AlkemioApp.activeNavSection === "spaces" &&
                 AlkemioApp.activeSpaceLensId.length > 0 &&
                 AlkemioApp.callSurfaceMode !== "stage" &&
@@ -61,7 +62,8 @@ ApplicationWindow {
     // NEVER register two simultaneously enabled window-wide `Shortcut`s with the same sequence!
     function handleNextFolderOrReturnShortcut() {
         if (!AlkemioApp || AlkemioApp.authState !== "ready") return
-        if (AlkemioApp.activeNavSection === "spaces" && AlkemioApp.hasReturnTarget) {
+        if (AlkemioApp.experimentalSpacesEnabled &&
+            AlkemioApp.activeNavSection === "spaces" && AlkemioApp.hasReturnTarget) {
             AlkemioApp.returnToPreviousContext()
         } else {
             AlkemioApp.stepFolder(1)
@@ -70,7 +72,8 @@ ApplicationWindow {
 
     function handleInfoOrOutlineShortcut() {
         if (!AlkemioApp || AlkemioApp.authState !== "ready") return
-        if (AlkemioApp.activeNavSection === "spaces" && AlkemioApp.activeSpaceLensId.length > 0) {
+        if (AlkemioApp.experimentalSpacesEnabled &&
+            AlkemioApp.activeNavSection === "spaces" && AlkemioApp.activeSpaceLensId.length > 0) {
             AlkemioApp.toggleSpaceOutline()
         } else {
             AlkemioApp.toggleInspector("info")
@@ -307,7 +310,10 @@ ApplicationWindow {
     Shortcut {
         sequence: "Alt+3"
         context: Qt.WindowShortcut
-        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.activeNavSection = "spaces"
+        enabled: Boolean(AlkemioApp && AlkemioApp.experimentalSpacesEnabled)
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready" && AlkemioApp.experimentalSpacesEnabled) {
+            AlkemioApp.activeNavSection = "spaces"
+        }
     }
 
     // ADR-0016 Activity keyboard triage (`scope: "activity"` — active ONLY in Activity without focused text input)
@@ -656,6 +662,7 @@ ApplicationWindow {
             shellView.showVisualQaSpacesDockedMemo()
         } else if (AlkemioInitialScene === "spaces-post-composer") {
             if (AlkemioApp) {
+                AlkemioApp.updatePreference("experimentalSpacesEnabled", true)
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.activateSpaceLens("space-coastal")
                 AlkemioApp.seedDraftsForDemo()
@@ -663,6 +670,7 @@ ApplicationWindow {
             }
         } else if (AlkemioInitialScene === "spaces-drafts-strip") {
             if (AlkemioApp) {
+                AlkemioApp.updatePreference("experimentalSpacesEnabled", true)
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.activateSpaceLens("space-coastal")
                 AlkemioApp.seedDraftsForDemo()
@@ -670,6 +678,7 @@ ApplicationWindow {
             }
         } else if (AlkemioInitialScene === "spaces-add-response") {
             if (AlkemioApp) {
+                AlkemioApp.updatePreference("experimentalSpacesEnabled", true)
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.activateSpaceLens("space-coastal")
                 AlkemioApp.selectSpacePost("post-coastal-callout")
@@ -677,6 +686,7 @@ ApplicationWindow {
             }
         } else if (AlkemioInitialScene === "spaces-reactions-watch") {
             if (AlkemioApp) {
+                AlkemioApp.updatePreference("experimentalSpacesEnabled", true)
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.activateSpaceLens("space-coastal")
                 AlkemioApp.selectSpacePost("post-coastal-callout")
@@ -685,6 +695,7 @@ ApplicationWindow {
             }
         } else if (AlkemioInitialScene === "spaces-scoped-search") {
             if (AlkemioApp) {
+                AlkemioApp.updatePreference("experimentalSpacesEnabled", true)
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.activateSpaceLens("space-coastal")
                 AlkemioApp.runSpaceSearch("pilot", "space", "", false)
@@ -692,12 +703,14 @@ ApplicationWindow {
             }
         } else if (AlkemioInitialScene === "spaces-apply-form") {
             if (AlkemioApp) {
+                AlkemioApp.updatePreference("experimentalSpacesEnabled", true)
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.activateSpaceLens("space-watershed")
                 AlkemioApp.openSpaceApplyDialog("space-watershed")
             }
         } else if (AlkemioInitialScene === "spaces-forum") {
             if (AlkemioApp) {
+                AlkemioApp.updatePreference("experimentalSpacesEnabled", true)
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.openPlatformForum("cat-forum-discussions")
                 AlkemioApp.selectSpacePost("post-forum-disc-1")

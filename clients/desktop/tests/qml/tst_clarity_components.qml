@@ -4005,5 +4005,177 @@ Item {
                 exitMock.destroy()
             }
         }
+
+        function test_experimental_spaces_ui_gate_and_long_press_folder_drag() {
+            // 1. SettingsDialog renders Experimental section + badge + Enable Spaces toggle (default OFF)
+            const settingsMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string serverUrl: "https://alkem.io"
+                    property bool isConnected: true
+                    property var preferences: ({
+                        appearance: "system",
+                        sendKey: "enter",
+                        showLinkPreviews: true,
+                        showArchivedChats: false,
+                        closeToTray: true,
+                        launchAtLogin: false,
+                        experimentalSpacesEnabled: false
+                    })
+                    property string lastPrefKey: ""
+                    property var lastPrefVal: null
+                    function updatePreference(k, v) {
+                        lastPrefKey = k
+                        lastPrefVal = v
+                        const next = Object.assign({}, preferences)
+                        next[k] = v
+                        preferences = next
+                    }
+                }
+            `, testRoot)
+            const settingsComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Settings/SettingsDialog.qml")
+            compare(settingsComp.status, Component.Ready)
+            const settingsDlg = settingsComp.createObject(testRoot, { appController: settingsMock })
+            verify(settingsDlg !== null)
+            try {
+                const expHeader = findChild(settingsDlg, "settingsExperimentalHeader")
+                const expBadge = findChild(settingsDlg, "settingsExperimentalBadge")
+                const expToggle = findChild(settingsDlg, "settingsExperimentalSpacesToggle")
+                const expNote = findChild(settingsDlg, "settingsExperimentalSpacesNote")
+                verify(expHeader !== null && expBadge !== null && expToggle !== null && expNote !== null)
+                compare(expHeader.text, ClarityStrings.settingsExperimentalHeader)
+                compare(expNote.text, ClarityStrings.settingsExperimentalSpacesNote)
+                compare(expToggle.checked, false)
+                expToggle.toggledValue(true)
+                compare(settingsMock.lastPrefKey, "experimentalSpacesEnabled")
+                compare(settingsMock.lastPrefVal, true)
+                compare(expToggle.checked, true)
+            } finally {
+                settingsDlg.destroy()
+                settingsMock.destroy()
+            }
+
+            // 2. ActivityDetailPane "Open in <Space>" opens browser URL externally when Spaces is disabled!
+            const actMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool experimentalSpacesEnabled: false
+                    property string selectedNotificationId: "notif-space-1"
+                    property var notifications: QtObject {
+                        property int unreadCount: 1
+                        property int needsYouCount: 1
+                    }
+                    property bool activityQueueActive: false
+                    property int activityQueueIndex: -1
+                    property int activityQueueTotal: 0
+                    property var selectedNotification: ({
+                        notificationId: "notif-space-1",
+                        title: "Q3 hydrology benchmark",
+                        body: "New post in Coastal Resilience",
+                        actorName: "Maya Lin",
+                        actorAvatarMonogram: "ML",
+                        actorAvatarColorIndex: 1,
+                        isRead: false,
+                        targetType: "none",
+                        targetSpaceId: "space-coastal",
+                        targetSpaceName: "Coastal Resilience",
+                        targetPostId: "post-1",
+                        effectiveUrl: "https://alkem.io/coastal/posts/post-1"
+                    })
+                    property string openedExternalUrl: ""
+                    property string markedReadId: ""
+                    property int openSpaceCalls: 0
+                    function openExternalUrl(u) { openedExternalUrl = u }
+                    function markNotificationRead(id) { markedReadId = id }
+                    function openSpaceFromNotification(s, p, n) { openSpaceCalls += 1 }
+                }
+            `, testRoot)
+            const detailComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/ActivityDetailPane.qml")
+            compare(detailComp.status, Component.Ready)
+            const detail = detailComp.createObject(testRoot, { appController: actMock, width: 760, height: 600 })
+            verify(detail !== null)
+            try {
+                waitForRendering(detail)
+                const openBtn = findChild(detail, "activityDetailOpenSpaceBtn")
+                verify(openBtn !== null && openBtn.visible)
+                compare(openBtn.iconSource, ClarityIcons.messageExternalLink)
+                openBtn.clicked()
+                compare(actMock.openedExternalUrl, "https://alkem.io/coastal/posts/post-1")
+                compare(actMock.markedReadId, "notif-space-1")
+                compare(actMock.openSpaceCalls, 0)
+
+                // When enabled, switches icon to navSpaces and opens natively!
+                actMock.experimentalSpacesEnabled = true
+                compare(openBtn.iconSource, ClarityIcons.navSpaces)
+                openBtn.clicked()
+                compare(actMock.openSpaceCalls, 1)
+            } finally {
+                detail.destroy()
+                actMock.destroy()
+            }
+
+            // 3. Long-mouse-press + drag reorder on a BUILT-IN folder ("Groups" before "Unread") in FolderStrip!
+            const folderMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string selectedFolderId: "all"
+                    property string lastSelectedFolderId: ""
+                    property var lastReorderedIds: []
+                    property var folders: [
+                        { folderId: "all", kind: "all", title: "All", iconEmoji: "", isCustom: false, showsUnreadCount: false, unreadChatCount: 0, mutedUnreadChatCount: 0 },
+                        { folderId: "unread", kind: "unread", title: "Unread", iconEmoji: "", isCustom: false, showsUnreadCount: true, unreadChatCount: 2, mutedUnreadChatCount: 0 },
+                        { folderId: "people", kind: "people", title: "People", iconEmoji: "", isCustom: false, showsUnreadCount: true, unreadChatCount: 1, mutedUnreadChatCount: 0 },
+                        { folderId: "groups", kind: "groups", title: "Groups", iconEmoji: "", isCustom: false, showsUnreadCount: true, unreadChatCount: 3, mutedUnreadChatCount: 0 },
+                        { folderId: "custom-1", kind: "custom", title: "Ops", iconEmoji: "🧭", isCustom: true, showsUnreadCount: true, unreadChatCount: 0, mutedUnreadChatCount: 0 }
+                    ]
+                    function selectFolder(id) {
+                        lastSelectedFolderId = id
+                        selectedFolderId = id
+                    }
+                    function reorderChatFolders(ids) {
+                        lastReorderedIds = ids
+                    }
+                }
+            `, testRoot)
+            const stripComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Sidebar/FolderStrip.qml")
+            compare(stripComp.status, Component.Ready)
+            const strip = stripComp.createObject(testRoot, { appController: folderMock, width: 420, height: 34, z: 100 })
+            verify(strip !== null)
+            try {
+                waitForRendering(strip)
+                const groupsChip = findChild(strip, "folderChip_groups")
+                const groupsMouse = findChild(strip, "folderChipMouse_groups")
+                const unreadChip = findChild(strip, "folderChip_unread")
+                const peopleMouse = findChild(strip, "folderChipMouse_people")
+                const flick = findChild(strip, "folderStripFlickable")
+                const dropBar = findChild(strip, "folderStripDropIndicator")
+                verify(groupsChip !== null && groupsMouse !== null && unreadChip !== null &&
+                       peopleMouse !== null && flick !== null && dropBar !== null)
+
+                // Long-mouse-press (>= 260 ms) on built-in "Groups", then drag horizontally onto "Unread"
+                mousePress(groupsMouse, groupsMouse.width / 2, groupsMouse.height / 2, Qt.LeftButton)
+                tryCompare(strip, "dragFromIndex", 3, 600)
+                compare(flick.interactive, false)
+                compare(dropBar.visible, true)
+
+                const targetPtInGroups = unreadChip.mapToItem(groupsMouse, unreadChip.width * 0.25, unreadChip.height / 2)
+                mouseMove(groupsMouse, targetPtInGroups.x, targetPtInGroups.y)
+                compare(strip.dragTargetIndex, 1)
+
+                mouseRelease(groupsMouse, targetPtInGroups.x, targetPtInGroups.y, Qt.LeftButton)
+                compare(strip.dragFromIndex, -1)
+                compare(flick.interactive, true)
+                compare(folderMock.lastReorderedIds, ["all", "groups", "unread", "people", "custom-1"])
+                // Dragging MUST NOT spuriously fire selectFolder!
+                compare(folderMock.lastSelectedFolderId, "")
+
+                // Normal quick click still selects built-in folder cleanly
+                mouseClick(peopleMouse, peopleMouse.width / 2, peopleMouse.height / 2, Qt.LeftButton)
+                compare(folderMock.lastSelectedFolderId, "people")
+            } finally {
+                strip.destroy()
+                folderMock.destroy()
+            }
+        }
     }
 }
