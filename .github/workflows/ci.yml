@@ -61,6 +61,8 @@ jobs:
         run: make bindings-cpp
       - name: Configure, build & test Qt 6.8 desktop (offscreen)
         working-directory: clients/desktop
+        env:
+          ALKEMIO_REQUIRE_PDF_RENDERER: "1"
         run: |
           cmake --preset linux-offscreen-test \
             -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}" \
