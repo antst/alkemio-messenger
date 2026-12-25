@@ -823,6 +823,196 @@ final class WPM7Phase2Tests: XCTestCase {
         XCTAssertEqual(emittedEvents.map(\.label), ["99+", "99+", "99+", nil])
     }
 
+    @MainActor
+    func testUnifiedRustActivityRoutingForStackedItemsAndSpacesFlag() async {
+        let (store, _) = makeMockStore()
+        XCTAssertFalse(store.experimentalSpacesEnabled)
+
+        let stackedCommentItem = FfiAlkemioNotificationItem(
+            id: "notif-comment-1",
+            category: "COMMENT",
+            kind: "COMMENT_ADDED",
+            title: "Roadmap discussion",
+            body: "Added a comment",
+            actorName: "Sam",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "SA",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_700_000_000_000,
+            browserUrl: "https://alkem.io/hub/space-1/post-1",
+            documentTarget: nil,
+            targetRoomId: "!room-comments:alkem.io",
+            targetMessageId: "$evt-1",
+            targetSpaceId: "space-1",
+            targetSpaceName: "Product",
+            targetPostId: "post-1",
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+
+        // 1. Compact phone with Spaces OFF: stacked comment item MUST push detail, NEVER open browser.
+        XCTAssertEqual(
+            store.activityFeedTapAction(for: stackedCommentItem, isCompactPhone: true, forceBrowser: false),
+            .selectOrPushDetail
+        )
+        // Explicit open target with Spaces OFF & supportsStandaloneCommentSheet == false falls back to browser (not comment deep-link).
+        XCTAssertEqual(
+            store.activityOpenTargetAction(for: stackedCommentItem, forceBrowser: false),
+            .openBrowser
+        )
+
+        // 2. Stacked Memo/Whiteboard comment item MUST resolve to `.openDocument` even when Spaces is OFF.
+        let stackedMemoItem = FfiAlkemioNotificationItem(
+            id: "notif-memo-1",
+            category: "COMMENT",
+            kind: "COMMENT_ADDED",
+            title: "Design Doc",
+            body: "Commented on doc",
+            actorName: "Sam",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "SA",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_700_000_000_000,
+            browserUrl: "https://alkem.io/doc/memo-1",
+            documentTarget: FfiNotificationDocumentTarget(
+                id: "memo-1",
+                kind: .memo,
+                title: "Design Doc",
+                url: "https://alkem.io/doc/memo-1",
+                discussionRoomId: "!room-memo:alkem.io"
+            ),
+            targetRoomId: "!room-memo:alkem.io",
+            targetMessageId: "$evt-2",
+            targetSpaceId: "space-1",
+            targetSpaceName: "Product",
+            targetPostId: "post-1",
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+        XCTAssertEqual(
+            store.activityFeedTapAction(for: stackedMemoItem, isCompactPhone: true, forceBrowser: false),
+            .openDocument
+        )
+        XCTAssertEqual(
+            store.activityOpenTargetAction(for: stackedMemoItem, forceBrowser: false),
+            .openDocument
+        )
+
+        // 3. `DocumentKind.other` is NOT a native document target -> pushes detail on phone.
+        let otherDocItem = FfiAlkemioNotificationItem(
+            id: "notif-other-1",
+            category: "DOCUMENTS",
+            kind: "DOCUMENT_UPDATED",
+            title: "External Deck",
+            body: "Updated link",
+            actorName: "Sam",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "SA",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_700_000_000_000,
+            browserUrl: "https://alkem.io/other/1",
+            documentTarget: FfiNotificationDocumentTarget(
+                id: "other-1",
+                kind: .other,
+                title: "External Deck",
+                url: "https://alkem.io/other/1"
+            ),
+            targetRoomId: nil,
+            targetMessageId: nil,
+            targetSpaceId: nil,
+            targetSpaceName: nil,
+            targetPostId: nil,
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+        XCTAssertEqual(
+            store.activityFeedTapAction(for: otherDocItem, isCompactPhone: true, forceBrowser: false),
+            .selectOrPushDetail
+        )
+        XCTAssertEqual(
+            store.activityOpenTargetAction(for: otherDocItem, forceBrowser: false),
+            .openBrowser
+        )
+
+        // 4. Matched Chat room beats comment deep-links even when Spaces is OFF.
+        let chatRoomId = "11111111-2222-3333-4444-555555555555"
+        store.rooms = [
+            FfiRoomSummary(
+                id: chatRoomId,
+                matrixRoomId: "!\(chatRoomId):alkem.io",
+                kind: .group,
+                title: "Team Chat",
+                topic: nil,
+                avatarMxc: nil,
+                avatarMonogram: "TC",
+                avatarColorIndex: 0,
+                unreadCount: 1,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: "Hi",
+                lastMessageTsMs: 1_700_000_000_000,
+                typingActorIds: [],
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                isMarkedUnread: false,
+                draftText: nil,
+                fullyReadEventId: nil,
+                fullyReadUpToTsMs: nil,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil,
+                directPeerId: nil,
+                isVirtualContributor: false,
+                canEditInfo: false,
+                canInvite: false,
+                canKickBan: false,
+                canManageRoles: false,
+                canResetConversation: false,
+                activeCallId: nil,
+                activeCallParticipants: [],
+                activeCallMemberships: []
+            )
+        ]
+        let chatNotifItem = FfiAlkemioNotificationItem(
+            id: "notif-chat-1",
+            category: "CHAT",
+            kind: "MESSAGE_RECEIVED",
+            title: "Team Chat",
+            body: "New message",
+            actorName: "Sam",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "SA",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_700_000_000_000,
+            browserUrl: "\(store.connectionConfig.homeserverURL)/?chat=\(chatRoomId)",
+            documentTarget: nil,
+            targetRoomId: "!room-comments:alkem.io",
+            targetMessageId: "$evt-3",
+            targetSpaceId: "space-1",
+            targetSpaceName: "Product",
+            targetPostId: nil,
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+        XCTAssertEqual(store.matchedChatRoomId(for: chatNotifItem), chatRoomId)
+        XCTAssertEqual(
+            store.activityFeedTapAction(for: chatNotifItem, isCompactPhone: true, forceBrowser: false),
+            .openChatRoom
+        )
+        XCTAssertEqual(
+            store.activityOpenTargetAction(for: chatNotifItem, forceBrowser: false),
+            .openChatRoom
+        )
+    }
+
     // MARK: - Env-Gated Light & Dark Visual QA Capture (`ALKEMIO_CAPTURE_WPM72B_QA=1`)
 
     #if os(macOS)

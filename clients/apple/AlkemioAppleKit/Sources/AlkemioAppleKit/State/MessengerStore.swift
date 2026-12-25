@@ -8008,9 +8008,58 @@ public final class MessengerStore {
         return nil
     }
 
-    /// Opens a notification's target (marking it read immediately and cancelling any dwell timer).
-    /// Chat targets switch to `Chats`; Document targets open natively; non-document Space/Post/Comment
-    /// targets route in-app to Spaces/Discussion when `!forceBrowser`; web links open in the OS browser.
+    /// Returns a validated `http`/`https` browser URL for an Activity notification, preferring
+    /// any document target URL over the generic `browserUrl`.
+    public static func resolvedActivityHttpUrl(for item: FfiAlkemioNotificationItem) -> URL? {
+        guard let raw = item.documentTarget?.url ?? item.browserUrl,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http"
+        else { return nil }
+        return url
+    }
+
+    /// Resolves the canonical Activity feed tap action via Rust (`resolveActivityFeedTap`).
+    public func activityFeedTapAction(
+        for item: FfiAlkemioNotificationItem,
+        isCompactPhone: Bool,
+        forceBrowser: Bool
+    ) -> FfiActivityFeedTapAction {
+        resolveActivityFeedTap(
+            input: FfiActivityFeedTapInput(
+                hasNativeDocumentTarget: item.documentTarget.map { $0.kind != .other } ?? false,
+                hasMatchedChatRoom: matchedChatRoomId(for: item) != nil,
+                hasHttpUrl: Self.resolvedActivityHttpUrl(for: item) != nil,
+                isCompactPhone: isCompactPhone,
+                forceBrowser: forceBrowser
+            )
+        )
+    }
+
+    /// Resolves the canonical Activity open-target action via Rust (`resolveActivityOpenTarget`).
+    public func activityOpenTargetAction(
+        for item: FfiAlkemioNotificationItem,
+        forceBrowser: Bool = false
+    ) -> FfiActivityOpenTargetAction {
+        let hasCommentDeepLink =
+            (item.targetRoomId.map { !$0.isEmpty } ?? false)
+            && (item.targetMessageId.map { !$0.isEmpty } ?? false)
+        return resolveActivityOpenTarget(
+            input: FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget: item.documentTarget.map { $0.kind != .other } ?? false,
+                hasMatchedChatRoom: matchedChatRoomId(for: item) != nil,
+                hasCommentDeepLink: hasCommentDeepLink,
+                hasSpaceTarget: item.targetSpaceId.map { !$0.isEmpty } ?? false,
+                hasHttpUrl: Self.resolvedActivityHttpUrl(for: item) != nil,
+                experimentalSpacesEnabled: experimentalSpacesEnabled,
+                supportsStandaloneCommentSheet: false,
+                forceBrowser: forceBrowser
+            )
+        )
+    }
+
+    /// Opens a notification's target (marking it read immediately and cancelling any dwell timer),
+    /// delegating routing precedence to Rust (`resolveActivityOpenTarget`).
     public func openNotificationTarget(
         _ item: FfiAlkemioNotificationItem,
         openInBrowser: (URL) -> Void,
@@ -8018,25 +8067,28 @@ public final class MessengerStore {
     ) {
         cancelNotificationDwellTimer()
         Task { await markAlkemioNotificationRead(id: item.id) }
-        if !forceBrowser, let roomId = matchedChatRoomId(for: item) {
-            selectNavSection(.chats)
-            selectRoom(roomId)
-            return
-        }
-        if !forceBrowser, experimentalSpacesEnabled, item.documentTarget == nil {
-            if let roomId = item.targetRoomId, !roomId.isEmpty,
-               let messageId = item.targetMessageId, !messageId.isEmpty
-            {
-                Task { await self.openNotificationCommentDeepLink(item) }
-                return
+        switch activityOpenTargetAction(for: item, forceBrowser: forceBrowser) {
+        case .openDocument:
+            handleNotificationDocumentTap(item, openInBrowser: openInBrowser, forceBrowser: false)
+        case .openChatRoom:
+            if let roomId = matchedChatRoomId(for: item) {
+                selectNavSection(.chats)
+                selectRoom(roomId)
             }
+        case .openCommentDeepLink:
+            Task { await self.openNotificationCommentDeepLink(item) }
+        case .openSpace:
             if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
                 spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
                 Task { await self.selectSpaceLens(spaceId, initialPostId: item.targetPostId) }
-                return
             }
+        case .openBrowser:
+            if let url = Self.resolvedActivityHttpUrl(for: item) {
+                openInBrowser(url)
+            }
+        case .none:
+            break
         }
-        handleNotificationDocumentTap(item, openInBrowser: openInBrowser, forceBrowser: forceBrowser)
     }
 
     // MARK: - Activity Keyboard Triage (`scope: "activity"`)

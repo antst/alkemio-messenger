@@ -489,43 +489,6 @@ public struct ActivityDetailCanvasView: View {
                         }
                     }
                 }
-            } else if let roomId = item.targetRoomId, !roomId.isEmpty,
-                      let messageId = item.targetMessageId, !messageId.isEmpty
-            {
-                primaryActionButton(title: ClarityStrings.spacesComments, icon: .navChats) {
-                    Task { await store.openNotificationCommentDeepLink(item) }
-                }
-                if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                    if store.experimentalSpacesEnabled {
-                        tonalActionButton(title: openInSpaceLabel, icon: .navSpaces) {
-                            Task {
-                                await store.markAlkemioNotificationRead(id: item.id)
-                                store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
-                                await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
-                            }
-                        }
-                    } else if let url = resolvedUrl(for: item) {
-                        tonalActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
-                            Task { await store.markAlkemioNotificationRead(id: item.id) }
-                            MessengerStore.openExternalURLInOS(url)
-                        }
-                    }
-                }
-            } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                if store.experimentalSpacesEnabled {
-                    primaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
-                        Task {
-                            await store.markAlkemioNotificationRead(id: item.id)
-                            store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
-                            await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
-                        }
-                    }
-                } else if let url = resolvedUrl(for: item) {
-                    primaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
-                        Task { await store.markAlkemioNotificationRead(id: item.id) }
-                        MessengerStore.openExternalURLInOS(url)
-                    }
-                }
             } else if store.matchedChatRoomId(for: item) != nil {
                 primaryActionButton(title: ClarityStrings.feedOpenChat, icon: .navChats) {
                     store.openNotificationTarget(
@@ -533,6 +496,37 @@ public struct ActivityDetailCanvasView: View {
                         openInBrowser: { MessengerStore.openExternalURLInOS($0) },
                         forceBrowser: false
                     )
+                }
+            } else if store.experimentalSpacesEnabled,
+                      let roomId = item.targetRoomId, !roomId.isEmpty,
+                      let messageId = item.targetMessageId, !messageId.isEmpty
+            {
+                primaryActionButton(title: ClarityStrings.spacesComments, icon: .navChats) {
+                    Task { await store.openNotificationCommentDeepLink(item) }
+                }
+                if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                    tonalActionButton(title: openInSpaceLabel, icon: .navSpaces) {
+                        Task {
+                            await store.markAlkemioNotificationRead(id: item.id)
+                            store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                            await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                        }
+                    }
+                }
+            } else if store.experimentalSpacesEnabled,
+                      let spaceId = item.targetSpaceId, !spaceId.isEmpty
+            {
+                primaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
+                    Task {
+                        await store.markAlkemioNotificationRead(id: item.id)
+                        store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                        await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                    }
+                }
+            } else if let url = resolvedUrl(for: item) {
+                primaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
+                    Task { await store.markAlkemioNotificationRead(id: item.id) }
+                    MessengerStore.openExternalURLInOS(url)
                 }
             }
 

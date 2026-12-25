@@ -1024,9 +1024,15 @@ extension MessengerStore {
     }
 
     public func openNotificationCommentDeepLink(_ item: FfiAlkemioNotificationItem) async {
+        if let roomId = matchedChatRoomId(for: item) {
+            await markAlkemioNotificationRead(id: item.id)
+            selectNavSection(.chats)
+            selectRoom(roomId)
+            return
+        }
         if !experimentalSpacesEnabled {
             await markAlkemioNotificationRead(id: item.id)
-            if let raw = item.browserUrl, let url = URL(string: raw) {
+            if let url = MessengerStore.resolvedActivityHttpUrl(for: item) {
                 MessengerStore.openExternalURLInOS(url)
             }
             return
