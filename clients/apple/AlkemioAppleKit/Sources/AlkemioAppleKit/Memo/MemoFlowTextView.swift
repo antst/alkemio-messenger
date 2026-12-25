@@ -639,6 +639,9 @@ private struct MacMemoFlowTextRepresentable: NSViewRepresentable {
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
         tv.isAutomaticTextReplacementEnabled = false
+        tv.isContinuousSpellCheckingEnabled = true
+        tv.isGrammarCheckingEnabled = true
+        tv.isAutomaticSpellingCorrectionEnabled = false
         tv.textContainerInset = NSSize(width: cellIndex == nil ? 4 : 6, height: cellIndex == nil ? 4 : 4)
         tv.isHorizontallyResizable = false
         tv.isVerticallyResizable = true

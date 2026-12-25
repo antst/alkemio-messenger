@@ -1005,6 +1005,9 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 0, height: 2)
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = true
+        textView.isGrammarCheckingEnabled = true
+        textView.isAutomaticSpellingCorrectionEnabled = false
         if #available(macOS 15.0, *) {
             // Keep Writing Tools available (Edit menu & right-click -> Writing Tools) while
             // avoiding macOS 27.2's inline CampoLightweightUI floating overlay glitch.
@@ -1402,6 +1405,59 @@ private struct IOSComposerTextView: UIViewRepresentable {
             pendingEditRange = nil
             commitChange(newValue: newValue, edit: edit)
             textView.invalidateIntrinsicContentSize()
+        }
+    }
+}
+#endif
+
+// MARK: - macOS SwiftUI TextEditor / TextField Spell & Grammar Checking Helper
+
+extension View {
+    /// Enables native macOS continuous spellchecking and grammar checking (red/blue underlines +
+    /// right-click Spelling and Grammar menu, with automatic spelling correction disabled by default)
+    /// on SwiftUI `TextEditor` / multiline `TextField` surfaces. No-op on iOS/iPadOS where `UITextView`
+    /// already uses `.default` OS spellchecking.
+    public func enableMacOSSpellAndGrammarChecking() -> some View {
+        #if os(macOS)
+        background(MacOSSpellCheckProbeView())
+        #else
+        self
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct MacOSSpellCheckProbeView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { Self.configureNearbyTextViews(from: view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { Self.configureNearbyTextViews(from: nsView) }
+    }
+
+    private static func configureNearbyTextViews(from anchor: NSView) {
+        guard let container = anchor.superview else { return }
+        applyRecursive(in: container)
+    }
+
+    private static func applyRecursive(in root: NSView) {
+        if let tv = root as? NSTextView {
+            if !tv.isContinuousSpellCheckingEnabled {
+                tv.isContinuousSpellCheckingEnabled = true
+            }
+            if !tv.isGrammarCheckingEnabled {
+                tv.isGrammarCheckingEnabled = true
+            }
+            if tv.isAutomaticSpellingCorrectionEnabled {
+                tv.isAutomaticSpellingCorrectionEnabled = false
+            }
+            return
+        }
+        for child in root.subviews {
+            applyRecursive(in: child)
         }
     }
 }

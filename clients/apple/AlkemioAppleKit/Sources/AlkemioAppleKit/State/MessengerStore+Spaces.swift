@@ -886,10 +886,18 @@ extension MessengerStore {
             )
         }
         guard var discussion = spaceDiscussion else { return }
-        if discussion.draftText.isEmpty {
+        if discussion.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             discussion.draftText = "\(cleaned)\n\n"
         } else {
-            discussion.draftText += "\n\(cleaned)\n\n"
+            let sep: String
+            if discussion.draftText.hasSuffix("\n\n") {
+                sep = ""
+            } else if discussion.draftText.hasSuffix("\n") {
+                sep = "\n"
+            } else {
+                sep = "\n\n"
+            }
+            discussion.draftText += "\(sep)\(cleaned)\n\n"
         }
         spaceDiscussion = discussion
     }
