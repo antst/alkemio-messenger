@@ -742,7 +742,7 @@ Rectangle {
                                             font.pixelSize: ClarityTokens.fontSize_bodySmall
                                             font.weight: briefDelegate.isRead ? Font.Normal : Font.DemiBold
                                             wrapMode: Text.Wrap
-                                            maximumLineCount: 2
+                                            maximumLineCount: 4
                                             elide: Text.ElideRight
 
                                             MouseArea {

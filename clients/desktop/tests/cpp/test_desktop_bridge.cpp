@@ -6129,7 +6129,20 @@ private slots:
         QVERIFY(saveDir.isValid());
         QVERIFY(pdf->saveAsFile(saveDir.filePath(QStringLiteral("grant-final.pdf"))));
         QCOMPARE(pdf->lastSavedFilename(), QStringLiteral("grant-final.pdf"));
-        QCOMPARE(pdf->statusToast(), QStringLiteral("Saved to grant-final.pdf"));
+        pdf->clearSavedToast();
+        QVERIFY(pdf->lastSavedFilename().isEmpty());
+
+        // Opus R2 #4: Failed reload while a valid PDF is open MUST preserve the live pages
+        // and surface a dismissible inline error without wiping out `pageCount`!
+        if (hasPdfRenderer) {
+            mock->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+            pdf->reloadDocument();
+            QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+            QCOMPARE(pdf->pageCount(), 2);
+            QVERIFY(!pdf->errorText().isEmpty());
+            pdf->clearError();
+            QVERIFY(pdf->errorText().isEmpty());
+        }
         ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
 
         // 2. Rust-first Grouped Activity Reply Cards (`group_activity_briefing_items`), expand/collapse & single mark-all-read!
@@ -6160,12 +6173,39 @@ private slots:
         QCOMPARE(grpExpanded.value(QStringLiteral("isExpanded")).toBool(), true);
         QCOMPARE(grpExpanded.value(QStringLiteral("children")).toList().size(), 3);
 
+        // Opus R2 #1 (Blocker): Mixed 3-reply group (1 already read, 2 unread) — server failure MUST
+        // send ONLY the 2 newly-flipped unread IDs, roll back ONLY those 2 (leaving the already-read
+        // item read!), and restore unread count by exact delta +2!
+        const int readCallsBeforeSingle = mock->markAlkemioNotificationsReadCallCount();
+        ctrl.markNotificationIdsRead({QStringLiteral("notif-reply-group-3")});
+        QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBeforeSingle + 1);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-3"))->isRead, true);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-2"))->isRead, false);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-1"))->isRead, false);
+
+        const int unreadBeforeFailedBatch = ctrl.notifications()->unreadCount();
+        const int readCallsBeforeFailedBatch = mock->markAlkemioNotificationsReadCallCount();
+        mock->setNextError(BackendError{ErrorKind::Network, QStringLiteral("temporary outage"), 0});
+        ctrl.markNotificationIdsRead(groupItemIds);
+        QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBeforeFailedBatch + 1);
+        QCOMPARE(mock->lastMarkedNotificationReadIds().size(), 2);
+        QVERIFY(!mock->lastMarkedNotificationReadIds().contains(QStringLiteral("notif-reply-group-3")));
+        // Already-read reply MUST remain read; the 2 newly-flipped replies MUST roll back to unread!
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-3"))->isRead, true);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-2"))->isRead, false);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-1"))->isRead, false);
+        QCOMPARE(ctrl.notifications()->unreadCount(), unreadBeforeFailedBatch);
+
+        // Now succeed: sends only the 2 remaining unread IDs; calling again on all-read skips RPC!
         const int readCallsBefore = mock->markAlkemioNotificationsReadCallCount();
         ctrl.markNotificationIdsRead(groupItemIds);
         QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBefore + 1);
+        QCOMPARE(mock->lastMarkedNotificationReadIds().size(), 2);
         const QVariantMap grpAfterRead = findGroupEntry();
         QCOMPARE(grpAfterRead.value(QStringLiteral("unreadCount")).toInt(), 0);
         QCOMPARE(grpAfterRead.value(QStringLiteral("isRead")).toBool(), true);
+        ctrl.markNotificationIdsRead(groupItemIds);
+        QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBefore + 1); // no-op RPC skipped!
 
         // 3. Optional Docked Memo Split View (`Ctrl+\`) lifecycle: dock, promote to pop-out, and teardown!
         ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
@@ -6186,6 +6226,22 @@ private slots:
         ctrl.toggleDockedMemoForActivePost();
         QCOMPARE(ctrl.hasDockedMemo(), true);
         ctrl.activateSpaceLens(QStringLiteral("space-energy"));
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+
+        // Dock again -> switching Space scope to Updates tears down docked Memo cleanly!
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.setSpaceScope(QStringLiteral("updates"));
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+        ctrl.setSpaceScope(QStringLiteral("all"));
+
+        // Dock again -> closeAllDocumentWindows() includes m_dockedMemoController!
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.closeAllDocumentWindows();
         QCOMPARE(ctrl.hasDockedMemo(), false);
 
         // Dock again -> Section switch away from Spaces tears down docked Memo cleanly!

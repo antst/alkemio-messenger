@@ -32,7 +32,9 @@ AbstractButton {
             : (variant === "danger"
                 ? (down ? Qt.darker(ClarityTokens.danger, 1.12) : (hovered ? Qt.darker(ClarityTokens.danger, 1.05) : ClarityTokens.danger))
                 : (variant === "secondary"
-                    ? (down ? ClarityTokens.surfacePressed : (hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised))
+                    ? (active
+                        ? ClarityTokens.surfaceSelected
+                        : (down ? ClarityTokens.surfacePressed : (hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised)))
                     : (active ? ClarityTokens.surfaceSelected : (down ? ClarityTokens.surfacePressed : (hovered ? ClarityTokens.surfaceHover : "transparent"))))))
 
     readonly property color labelColor: !enabled
@@ -45,13 +47,13 @@ AbstractButton {
                     ? ClarityTokens.danger
                     : (variant === "link"
                         ? ClarityTokens.textSecondary
-                        : (active ? (ClarityTokens.dark ? ClarityTokens.accent : Qt.darker(ClarityTokens.accent, 1.22)) : ClarityTokens.textPrimary)))))
+                        : (active ? ClarityTokens.accentText : ClarityTokens.textPrimary)))))
 
     background: Rectangle {
         radius: root.cornerRadius
         color: root.fillColor
-        border.width: root.activeFocus ? 2 : ((root.variant === "secondary" || (!root.enabled && root.variant === "primary")) ? Clarity.hairline(Screen.devicePixelRatio) : 0)
-        border.color: root.activeFocus ? ClarityTokens.accent : ClarityTokens.separator
+        border.width: root.activeFocus ? 2 : ((root.variant === "secondary" || (!root.enabled && root.variant === "primary")) ? (root.active ? 1 : Clarity.hairline(Screen.devicePixelRatio)) : 0)
+        border.color: (root.activeFocus || (root.variant === "secondary" && root.active)) ? ClarityTokens.accent : ClarityTokens.separator
 
         Behavior on color {
             enabled: Clarity.fastMs > 0

@@ -160,95 +160,110 @@ Item {
         }
     }
 
-    // Floating Formatting Palette (Clarity single-bar rule: 8 px below header, centered, scrollable on narrow windows)
+    // Floating Formatting Palette (Clarity single-bar rule on desktop, adaptive compact/wrapping on docked panes so Undo/Redo never clip)
     ClarityCard {
         id: formattingPalette
         objectName: "memoFormattingPalette"
+        readonly property bool compactMode: root.width < 660
+        readonly property int btnSize: compactMode ? 26 : 32
         visible: root.docController && root.docController.editable
         anchors.top: parent.top
         anchors.topMargin: ClarityTokens.space_s8
         anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - ClarityTokens.space_s24, paletteRow.implicitWidth + ClarityTokens.space_s16)
-        height: 44
+        width: Math.min(parent.width - ClarityTokens.space_s16, compactMode ? 520 : 620)
+        height: Math.max(40, paletteFlow.implicitHeight + ClarityTokens.space_s12)
         surfaceColor: ClarityTokens.surfaceOverlay
         cornerRadius: ClarityTokens.radius_r14
         elevation: 1
         z: 30
 
-        Flickable {
-            anchors.fill: parent
+        Flow {
+            id: paletteFlow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
             anchors.leftMargin: ClarityTokens.space_s8
             anchors.rightMargin: ClarityTokens.space_s8
-            contentWidth: paletteRow.implicitWidth
-            contentHeight: height
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
+            spacing: formattingPalette.compactMode ? 1 : ClarityTokens.space_s2
 
-            Row {
-                id: paletteRow
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: ClarityTokens.space_s2
-
-                ClarityButton {
-                    variant: "ghost"
-                    implicitHeight: 32
-                    iconSource: ClarityIcons.memoHeading
-                    text: ClarityStrings.memoStyleText
-                    onClicked: styleMenu.popup()
-                    Menu {
-                        id: styleMenu
-                        MenuItem { text: ClarityStrings.memoStyleText; onTriggered: root.applyBlockStyleAtCaret("paragraph", 0) }
-                        MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 1 }); onTriggered: root.applyBlockStyleAtCaret("heading", 1) }
-                        MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 2 }); onTriggered: root.applyBlockStyleAtCaret("heading", 2) }
-                        MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 3 }); onTriggered: root.applyBlockStyleAtCaret("heading", 3) }
-                        MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 4 }); onTriggered: root.applyBlockStyleAtCaret("heading", 4) }
-                    }
+            ClarityButton {
+                variant: "ghost"
+                implicitHeight: formattingPalette.btnSize
+                implicitWidth: formattingPalette.compactMode ? 58 : Math.max(76, contentItem.implicitWidth + ClarityTokens.space_s16)
+                iconSource: ClarityIcons.memoHeading
+                text: ClarityStrings.memoStyleText
+                onClicked: styleMenu.popup()
+                Menu {
+                    id: styleMenu
+                    MenuItem { text: ClarityStrings.memoStyleText; onTriggered: root.applyBlockStyleAtCaret("paragraph", 0) }
+                    MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 1 }); onTriggered: root.applyBlockStyleAtCaret("heading", 1) }
+                    MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 2 }); onTriggered: root.applyBlockStyleAtCaret("heading", 2) }
+                    MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 3 }); onTriggered: root.applyBlockStyleAtCaret("heading", 3) }
+                    MenuItem { text: ClarityStrings.format(ClarityStrings.memoStyleHeading, { level: 4 }); onTriggered: root.applyBlockStyleAtCaret("heading", 4) }
                 }
+            }
 
-                Rectangle { width: 1; height: 18; anchors.verticalCenter: parent.verticalCenter; color: ClarityTokens.separator }
+            Item {
+                width: formattingPalette.compactMode ? 5 : 9
+                height: formattingPalette.btnSize
+                Rectangle { anchors.centerIn: parent; width: 1; height: 16; color: ClarityTokens.separator }
+            }
 
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoBold; accessibleLabel: ClarityStrings.memoBold; onClicked: root.toggleMarkOnSelection("bold") }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoItalic; accessibleLabel: ClarityStrings.memoItalic; onClicked: root.toggleMarkOnSelection("italic") }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoUnderline; accessibleLabel: ClarityStrings.memoUnderline; onClicked: root.toggleMarkOnSelection("underline") }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoStrikethrough; accessibleLabel: ClarityStrings.memoStrikethrough; onClicked: root.toggleMarkOnSelection("strike") }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoCode; accessibleLabel: ClarityStrings.memoInlineCode; onClicked: root.toggleMarkOnSelection("code") }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoHighlight; accessibleLabel: ClarityStrings.memoHighlight; onClicked: root.toggleMarkOnSelection("highlight") }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoBold; accessibleLabel: ClarityStrings.memoBold; onClicked: root.toggleMarkOnSelection("bold") }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoItalic; accessibleLabel: ClarityStrings.memoItalic; onClicked: root.toggleMarkOnSelection("italic") }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoUnderline; accessibleLabel: ClarityStrings.memoUnderline; onClicked: root.toggleMarkOnSelection("underline") }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoStrikethrough; accessibleLabel: ClarityStrings.memoStrikethrough; onClicked: root.toggleMarkOnSelection("strike") }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoCode; accessibleLabel: ClarityStrings.memoInlineCode; onClicked: root.toggleMarkOnSelection("code") }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoHighlight; accessibleLabel: ClarityStrings.memoHighlight; onClicked: root.toggleMarkOnSelection("highlight") }
 
-                Rectangle { width: 1; height: 18; anchors.verticalCenter: parent.verticalCenter; color: ClarityTokens.separator }
+            Item {
+                width: formattingPalette.compactMode ? 5 : 9
+                height: formattingPalette.btnSize
+                Rectangle { anchors.centerIn: parent; width: 1; height: 16; color: ClarityTokens.separator }
+            }
 
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoBulletList; accessibleLabel: ClarityStrings.memoBulletList; onClicked: root.applyBlockStyleAtCaret("bulletList", 0) }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoNumberedList; accessibleLabel: ClarityStrings.memoNumberedList; onClicked: root.applyBlockStyleAtCaret("orderedList", 0) }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoQuote; accessibleLabel: ClarityStrings.memoQuote; onClicked: root.applyBlockStyleAtCaret("blockquote", 0) }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoCodeBlock; accessibleLabel: ClarityStrings.memoCodeBlock; onClicked: root.applyBlockStyleAtCaret("codeBlock", 0) }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoDivider; accessibleLabel: ClarityStrings.memoDivider; onClicked: if (root.docController) root.docController.insertDivider(root.activeSegmentIndex, root.activeSelectionEnd) }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoBulletList; accessibleLabel: ClarityStrings.memoBulletList; onClicked: root.applyBlockStyleAtCaret("bulletList", 0) }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoNumberedList; accessibleLabel: ClarityStrings.memoNumberedList; onClicked: root.applyBlockStyleAtCaret("orderedList", 0) }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoQuote; accessibleLabel: ClarityStrings.memoQuote; onClicked: root.applyBlockStyleAtCaret("blockquote", 0) }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoCodeBlock; accessibleLabel: ClarityStrings.memoCodeBlock; onClicked: root.applyBlockStyleAtCaret("codeBlock", 0) }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoDivider; accessibleLabel: ClarityStrings.memoDivider; onClicked: if (root.docController) root.docController.insertDivider(root.activeSegmentIndex, root.activeSelectionEnd) }
 
-                Rectangle { width: 1; height: 18; anchors.verticalCenter: parent.verticalCenter; color: ClarityTokens.separator }
+            Item {
+                width: formattingPalette.compactMode ? 5 : 9
+                height: formattingPalette.btnSize
+                Rectangle { anchors.centerIn: parent; width: 1; height: 16; color: ClarityTokens.separator }
+            }
 
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.messageLink; accessibleLabel: ClarityStrings.memoLink; onClicked: root.openLinkPopover() }
-                ClarityButton { variant: "icon"; implicitWidth: 32; implicitHeight: 32; iconSource: ClarityIcons.memoTable; accessibleLabel: ClarityStrings.memoTable; onClicked: if (root.docController) root.docController.insertTable(3, 3) }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.messageLink; accessibleLabel: ClarityStrings.memoLink; onClicked: root.openLinkPopover() }
+            ClarityButton { variant: "icon"; implicitWidth: formattingPalette.btnSize; implicitHeight: formattingPalette.btnSize; iconSource: ClarityIcons.memoTable; accessibleLabel: ClarityStrings.memoTable; onClicked: if (root.docController) root.docController.insertTable(3, 3) }
 
-                Rectangle { width: 1; height: 18; anchors.verticalCenter: parent.verticalCenter; color: ClarityTokens.separator }
+            Item {
+                width: formattingPalette.compactMode ? 5 : 9
+                height: formattingPalette.btnSize
+                Rectangle { anchors.centerIn: parent; width: 1; height: 16; color: ClarityTokens.separator }
+            }
 
-                ClarityButton {
-                    variant: "icon"
-                    implicitWidth: 32
-                    implicitHeight: 32
-                    iconSource: ClarityIcons.memoUndo
-                    accessibleLabel: ClarityStrings.docUndo
-                    enabled: root.docController && root.docController.canUndo
-                    opacity: enabled ? 1.0 : 0.4
-                    onClicked: if (root.docController) root.docController.undo()
-                }
-                ClarityButton {
-                    variant: "icon"
-                    implicitWidth: 32
-                    implicitHeight: 32
-                    iconSource: ClarityIcons.memoRedo
-                    accessibleLabel: ClarityStrings.docRedo
-                    enabled: root.docController && root.docController.canRedo
-                    opacity: enabled ? 1.0 : 0.4
-                    onClicked: if (root.docController) root.docController.redo()
-                }
+            ClarityButton {
+                objectName: "memoUndoBtn"
+                variant: "icon"
+                implicitWidth: formattingPalette.btnSize
+                implicitHeight: formattingPalette.btnSize
+                iconSource: ClarityIcons.memoUndo
+                accessibleLabel: ClarityStrings.docUndo
+                enabled: root.docController && root.docController.canUndo
+                opacity: enabled ? 1.0 : 0.4
+                onClicked: if (root.docController) root.docController.undo()
+            }
+            ClarityButton {
+                objectName: "memoRedoBtn"
+                variant: "icon"
+                implicitWidth: formattingPalette.btnSize
+                implicitHeight: formattingPalette.btnSize
+                iconSource: ClarityIcons.memoRedo
+                accessibleLabel: ClarityStrings.docRedo
+                enabled: root.docController && root.docController.canRedo
+                opacity: enabled ? 1.0 : 0.4
+                onClicked: if (root.docController) root.docController.redo()
             }
         }
     }
@@ -366,7 +381,7 @@ Item {
     ScrollView {
         id: memoScroll
         anchors.fill: parent
-        anchors.topMargin: (formattingPalette.visible ? 60 : ClarityTokens.space_s16)
+        anchors.topMargin: (formattingPalette.visible ? (formattingPalette.height + ClarityTokens.space_s16) : ClarityTokens.space_s16)
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 

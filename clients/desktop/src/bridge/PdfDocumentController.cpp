@@ -102,6 +102,9 @@ PdfDocumentController::PdfDocumentController(AlkemioBackend *backend,
           this)),
       m_openExternalUrlFn(std::move(openExternalUrlFn)),
       m_renderState(std::make_shared<PdfRenderState>()) {
+    m_savedToastTimer.setSingleShot(true);
+    m_savedToastTimer.setInterval(3000);
+    connect(&m_savedToastTimer, &QTimer::timeout, this, &PdfDocumentController::clearSavedToast);
     connect(m_discussion, &DocumentDiscussionController::changed, this, &PdfDocumentController::discussionChanged);
     PdfPageImageProvider::registerState(m_documentId, m_renderState);
 }
@@ -149,11 +152,29 @@ void PdfDocumentController::reloadDocument() {
     loadPdfInternal(/*forceReload=*/true);
 }
 
+void PdfDocumentController::clearError() {
+    if (m_errorText.isEmpty()) {
+        return;
+    }
+    m_errorText.clear();
+    emit errorChanged();
+}
+
+void PdfDocumentController::clearSavedToast() {
+    m_savedToastTimer.stop();
+    if (m_lastSavedFilename.isEmpty()) {
+        return;
+    }
+    m_lastSavedFilename.clear();
+    emit savedToastChanged();
+}
+
 void PdfDocumentController::loadPdfInternal(bool forceReload) {
     if (m_closed || !m_backend || m_documentId.isEmpty()) {
         return;
     }
     const quint64 gen = ++m_loadGen;
+    const bool preserveExistingOnReloadError = forceReload && m_pageCount > 0 && !m_localPath.isEmpty();
     if (m_renderState) {
         QMutexLocker locker(&m_renderState->mutex);
         m_renderState->loadGeneration = gen;
@@ -167,7 +188,7 @@ void PdfDocumentController::loadPdfInternal(bool forceReload) {
 
     QPointer<PdfDocumentController> self(this);
     const std::shared_ptr<PdfRenderState> state = m_renderState;
-    auto onFetched = [self, state, gen](BackendResult<QString> res) {
+    auto onFetched = [self, state, gen, preserveExistingOnReloadError](BackendResult<QString> res) {
             if (!self || self->m_closed || state->closed.load(std::memory_order_acquire) ||
                 gen != self->m_loadGen) {
                 return;
@@ -221,7 +242,7 @@ void PdfDocumentController::loadPdfInternal(bool forceReload) {
             emit self->documentChanged();
 
             // Probe PDF metadata off the UI thread so pdfinfo / QPdfDocument::load never block UI.
-            QThreadPool::globalInstance()->start([self, state, gen, localPath]() {
+            QThreadPool::globalInstance()->start([self, state, gen, localPath, preserveExistingOnReloadError]() {
                 if (state->closed.load(std::memory_order_acquire)) {
                     return;
                 }
@@ -285,14 +306,16 @@ void PdfDocumentController::loadPdfInternal(bool forceReload) {
                         state->loadGeneration != gen) {
                         return;
                     }
-                    state->pageCache.clear();
-                    state->cacheTotalBytes = 0;
                     if (errMsg.isEmpty() && probedPages > 0) {
+                        state->pageCache.clear();
+                        state->cacheTotalBytes = 0;
                         state->localPath = localPath;
                         state->pageCount = probedPages;
                         state->renderRevision += 1;
                         nextRevision = state->renderRevision;
-                    } else {
+                    } else if (!preserveExistingOnReloadError) {
+                        state->pageCache.clear();
+                        state->cacheTotalBytes = 0;
                         state->pageCount = 0;
                     }
                 }
@@ -302,7 +325,7 @@ void PdfDocumentController::loadPdfInternal(bool forceReload) {
                 if (auto *app = QCoreApplication::instance()) {
                     QMetaObject::invokeMethod(
                         app,
-                        [weakSelf = self, state, gen, errMsg, probedPages, nextRevision]() {
+                        [weakSelf = self, state, gen, errMsg, probedPages, nextRevision, preserveExistingOnReloadError]() {
                             if (!weakSelf || weakSelf->m_closed ||
                                 state->closed.load(std::memory_order_acquire) ||
                                 gen != weakSelf->m_loadGen) {
@@ -312,7 +335,9 @@ void PdfDocumentController::loadPdfInternal(bool forceReload) {
                             emit weakSelf->loadingChanged();
 
                             if (!errMsg.isEmpty() || probedPages <= 0) {
-                                weakSelf->m_pageCount = 0;
+                                if (!preserveExistingOnReloadError) {
+                                    weakSelf->m_pageCount = 0;
+                                }
                                 weakSelf->m_errorText = errMsg.isEmpty()
                                                             ? QStringLiteral("Couldn't open this PDF.")
                                                             : errMsg;
@@ -529,8 +554,8 @@ bool PdfDocumentController::saveAsFile(const QString &destPathOrUrl) {
         return false;
     }
     m_lastSavedFilename = QFileInfo(destPath).fileName();
-    m_statusToast = QStringLiteral("Saved to %1").arg(m_lastSavedFilename);
-    emit statusToastChanged();
+    emit savedToastChanged();
+    m_savedToastTimer.start();
     return true;
 }
 

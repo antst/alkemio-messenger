@@ -93,8 +93,8 @@ public:
     void setLoading(bool loading, bool failed = false);
     void setPage(const AlkemioNotificationsPageDto &page, bool append);
     void setUnreadCount(int count);
-    void markIdsReadLocally(const QStringList &ids);
-    void markIdsUnreadLocally(const QStringList &ids);
+    QStringList markIdsReadLocally(const QStringList &ids);
+    QStringList markIdsUnreadLocally(const QStringList &ids);
     void markRequestRespondedLocally(const QString &requestId);
     void markPollVotedLocally(const QString &postId);
     void markQueueItemCompletedLocally(const QString &notificationId);

@@ -166,42 +166,44 @@ void NotificationFeedModel::setUnreadCount(int count) {
     emit unreadCountChanged();
 }
 
-void NotificationFeedModel::markIdsReadLocally(const QStringList &ids) {
+QStringList NotificationFeedModel::markIdsReadLocally(const QStringList &ids) {
+    QStringList flipped;
     if (ids.isEmpty()) {
-        return;
+        return flipped;
     }
     const QSet<QString> idSet(ids.begin(), ids.end());
-    int newlyRead = 0;
     for (auto &it : m_allItems) {
         if (!it.isRead && idSet.contains(it.id)) {
             it.isRead = true;
-            ++newlyRead;
+            flipped.append(it.id);
         }
     }
-    if (newlyRead > 0) {
-        m_unreadCount = qMax(0, m_unreadCount - newlyRead);
+    if (!flipped.isEmpty()) {
+        m_unreadCount = qMax(0, m_unreadCount - static_cast<int>(flipped.size()));
         emit unreadCountChanged();
         rebuildVisible();
     }
+    return flipped;
 }
 
-void NotificationFeedModel::markIdsUnreadLocally(const QStringList &ids) {
+QStringList NotificationFeedModel::markIdsUnreadLocally(const QStringList &ids) {
+    QStringList flipped;
     if (ids.isEmpty()) {
-        return;
+        return flipped;
     }
     const QSet<QString> idSet(ids.begin(), ids.end());
-    int newlyUnread = 0;
     for (auto &it : m_allItems) {
         if (it.isRead && idSet.contains(it.id)) {
             it.isRead = false;
-            ++newlyUnread;
+            flipped.append(it.id);
         }
     }
-    if (newlyUnread > 0) {
-        m_unreadCount += newlyUnread;
+    if (!flipped.isEmpty()) {
+        m_unreadCount += static_cast<int>(flipped.size());
         emit unreadCountChanged();
         rebuildVisible();
     }
+    return flipped;
 }
 
 void NotificationFeedModel::markRequestRespondedLocally(const QString &requestId) {

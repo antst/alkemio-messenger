@@ -48,7 +48,8 @@ ApplicationWindow {
                 AlkemioApp.activeNavSection === "spaces" &&
                 AlkemioApp.activeSpaceLensId.length > 0 &&
                 AlkemioApp.callSurfaceMode !== "stage" &&
-                !quickSwitcherOverlay.open && !rootLightbox.open)
+                !quickSwitcherOverlay.open && !rootLightbox.open &&
+                !isTextInputFocused())
 
     // Unambiguous single-handler dispatchers for shared chords (`Ctrl+Shift+I` & `Ctrl+Tab`):
     // NEVER register two simultaneously enabled window-wide `Shortcut`s with the same sequence!

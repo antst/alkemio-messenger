@@ -593,7 +593,8 @@ Rectangle {
                     ClarityButton {
                         objectName: "spaceHeaderDockMemoBtn"
                         visible: root.isMemoDoc
-                        variant: root.isCurrentMemoDocked ? "tonal" : "secondary"
+                        variant: "secondary"
+                        active: root.isCurrentMemoDocked
                         implicitHeight: 32
                         iconSource: ClarityIcons.docMemo
                         text: ClarityStrings.spacesMemoDock
@@ -1045,7 +1046,8 @@ Rectangle {
                                 ClarityButton {
                                     objectName: "spaceDockMemoBtn"
                                     visible: root.isMemoDoc
-                                    variant: root.isCurrentMemoDocked ? "tonal" : "secondary"
+                                    variant: "secondary"
+                                    active: root.isCurrentMemoDocked
                                     implicitHeight: 34
                                     iconSource: ClarityIcons.docMemo
                                     text: ClarityStrings.spacesMemoDock

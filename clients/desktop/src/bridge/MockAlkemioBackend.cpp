@@ -2605,14 +2605,14 @@ void MockAlkemioBackend::listAlkemioNotifications(int first,
 
 void MockAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
                                                       std::function<void(BackendResult<int>)> cb) {
+    ++m_markAlkemioNotificationsReadCalls;
+    m_lastMarkedNotificationReadIds = ids;
     if (m_nextError) {
         auto err = *m_nextError;
         m_nextError.reset();
         cb(BackendResult<int>::err(err));
         return;
     }
-    ++m_markAlkemioNotificationsReadCalls;
-    m_lastMarkedNotificationReadIds = ids;
     for (auto &it : m_alkemioNotifications) {
         if (!it.isRead && ids.contains(it.id)) {
             it.isRead = true;

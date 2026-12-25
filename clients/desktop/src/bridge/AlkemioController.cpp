@@ -2227,6 +2227,11 @@ void AlkemioController::openDocument(const QString &documentId,
         }
         return;
     }
+    // If this Memo is currently docked inside Spaces, close the docked pane cleanly first
+    // so there are never two simultaneous live Yjs editors for the same document.
+    if (m_dockedMemoId == docId) {
+        closeDockedMemo();
+    }
     ensureAttachedDocDiscussion(docId, QStringLiteral("memo:"), discussionRoomId, title);
     if (m_documentControllers.contains(docId)) {
         emit documentWindowRequested(docId);
@@ -2451,6 +2456,10 @@ bool AlkemioController::hasUnsavedOpenDocuments() const {
             return true;
         }
     }
+    if (m_dockedMemoController &&
+        (m_dockedMemoController->hasUnsavedEdits() || m_dockedMemoController->closingBlocked())) {
+        return true;
+    }
     return false;
 }
 
@@ -2490,6 +2499,7 @@ void AlkemioController::closeDocumentWindow(const QString &documentId) {
 }
 
 void AlkemioController::closeAllDocumentWindows() {
+    closeDockedMemo();
     const QStringList ids = openDocumentIds();
     for (const QString &id : ids) {
         closeDocumentWindow(id);
@@ -2535,25 +2545,28 @@ void AlkemioController::markNotificationIdsRead(const QStringList &notificationI
     if (ids.isEmpty()) {
         return;
     }
-    if (ids.contains(m_dwellNotificationId)) {
+    const QStringList flippedIds = m_notifications.markIdsReadLocally(ids);
+    if (flippedIds.isEmpty()) {
+        return;
+    }
+    if (flippedIds.contains(m_dwellNotificationId)) {
         m_activityDwellTimer.stop();
         m_dwellNotificationId.clear();
     }
-    const int previousUnreadCount = m_notifications.unreadCount();
-    m_notifications.markIdsReadLocally(ids);
     if (!m_selectedNotificationId.isEmpty()) {
         emit selectedNotificationChanged();
     }
     if (m_backend) {
         const std::uint64_t gen = m_sessionGen;
         QPointer<AlkemioController> self(this);
-        m_backend->markAlkemioNotificationsRead(ids, [self, gen, ids, previousUnreadCount](BackendResult<int> res) {
+        m_backend->markAlkemioNotificationsRead(flippedIds, [self, gen, flippedIds](BackendResult<int> res) {
             if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
                 return;
             }
             if (!res.isOk()) {
-                self->m_notifications.markIdsUnreadLocally(ids);
-                self->m_notifications.setUnreadCount(previousUnreadCount);
+                // Roll back ONLY the IDs that were actually flipped from unread -> read,
+                // restoring the exact delta without clobbering concurrent push/read updates!
+                self->m_notifications.markIdsUnreadLocally(flippedIds);
                 if (!self->m_selectedNotificationId.isEmpty()) {
                     emit self->selectedNotificationChanged();
                 }
@@ -5475,6 +5488,9 @@ void AlkemioController::setSpaceScope(const QString &scope) {
         return;
     }
     m_spaceScope = normalized;
+    if (m_spaceScope == QLatin1String("updates")) {
+        closeDockedMemo();
+    }
     emit spaceScopeChanged();
     syncSpaceUpdatesInterest();
     if (m_spaceScope != QLatin1String("updates")) {
@@ -6976,6 +6992,10 @@ void AlkemioController::dockMemoInSpace(const QString &documentId,
     }
     if (m_dockedMemoId == docId && m_dockedMemoController != nullptr) {
         return;
+    }
+    // Avoid two simultaneous live Yjs editors for the same Memo with competing undo stacks.
+    if (m_documentControllers.contains(docId)) {
+        closeDocumentWindow(docId);
     }
     if (m_dockedMemoController != nullptr) {
         closeDockedMemo();

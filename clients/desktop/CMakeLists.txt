@@ -430,7 +430,7 @@ set(CPACK_PACKAGE_CONTACT "Alkemio Engineering <dev@alkem.io>")
 set(CPACK_DEBIAN_PACKAGE_SECTION "net")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 if(Qt6Pdf_FOUND)
-    set(CPACK_DEBIAN_PACKAGE_DEPENDS "qt6-pdf")
+    # `CPACK_DEBIAN_PACKAGE_SHLIBDEPS` automatically resolves the linked `libqt6pdf6` runtime dependency.
     set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "poppler-utils")
 else()
     set(CPACK_DEBIAN_PACKAGE_DEPENDS "poppler-utils")

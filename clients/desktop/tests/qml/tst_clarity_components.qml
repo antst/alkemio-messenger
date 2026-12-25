@@ -2838,6 +2838,7 @@ Item {
                 dockBtn.clicked()
                 compare(dockMock.dockCalls, 1)
                 compare(dockMock.hasDockedMemo, true)
+                compare(dockBtn.active, true)
                 popoutBtn.clicked()
                 compare(dockMock.popoutCalls, 1)
                 closeBtn.clicked()
@@ -2845,6 +2846,44 @@ Item {
             } finally {
                 spaceCanvas.destroy()
                 dockMock.destroy()
+            }
+
+            // 3b. ui-qa R2 #2: Docked 560 px MemoEditorView toolbar keeps Undo & Redo 100% visible (zero clipping!)
+            const memoToolbarMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool editable: true
+                    property bool canUndo: true
+                    property bool canRedo: true
+                    property var segmentLayout: []
+                    property string findQuery: ""
+                    property int findMatchCount: 0
+                    property int findCurrentIndex: -1
+                    property int activeFindIndex: -1
+                    function undo() {}
+                    function redo() {}
+                }
+            `, testRoot)
+            const memoViewComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Documents/MemoEditorView.qml")
+            compare(memoViewComp.status, Component.Ready)
+            const narrowMemoView = memoViewComp.createObject(testRoot, {
+                docController: memoToolbarMock,
+                width: 560,
+                height: 600
+            })
+            verify(narrowMemoView !== null)
+            try {
+                waitForRendering(narrowMemoView)
+                const pal = findChild(narrowMemoView, "memoFormattingPalette")
+                const undoBtn = findChild(narrowMemoView, "memoUndoBtn")
+                const redoBtn = findChild(narrowMemoView, "memoRedoBtn")
+                verify(pal !== null && undoBtn !== null && redoBtn !== null)
+                compare(undoBtn.visible, true)
+                compare(redoBtn.visible, true)
+                verify(redoBtn.x + redoBtn.width <= pal.width)
+            } finally {
+                narrowMemoView.destroy()
+                memoToolbarMock.destroy()
             }
 
             // 4. PDF Reload button + ClarityStrings.pdfSavedTo toast in PdfDocumentWindow
@@ -2867,8 +2906,10 @@ Item {
                     property bool discussionVisible: false
                     property var discussion: null
                     property int reloadDocCalls: 0
+                    property int clearErrCalls: 0
                     function reloadDocument() { reloadDocCalls += 1 }
                     function reloadPdf() {}
+                    function clearError() { clearErrCalls += 1; errorText = "" }
                     function openInBrowser() {}
                     function toggleDiscussion() {}
                     function closeSession() {}
@@ -2882,12 +2923,24 @@ Item {
                 const reloadBtn = findChild(pdfWin.contentItem, "pdfReloadBtn")
                 const savedToast = findChild(pdfWin.contentItem, "pdfSavedToast")
                 const savedTxt = findChild(pdfWin.contentItem, "pdfSavedToastText")
-                verify(reloadBtn !== null && savedToast !== null && savedTxt !== null)
+                const inlineBanner = findChild(pdfWin.contentItem, "pdfInlineErrorBanner")
+                const inlineDismiss = findChild(pdfWin.contentItem, "pdfInlineDismissBtn")
+                const pageList = findChild(pdfWin.contentItem, "pdfPageListView")
+                verify(reloadBtn !== null && savedToast !== null && savedTxt !== null &&
+                       inlineBanner !== null && inlineDismiss !== null && pageList !== null)
                 compare(savedToast.visible, true)
                 compare(savedTxt.textFormat, Text.PlainText)
                 compare(savedTxt.text, "Saved to grant-export.pdf")
                 reloadBtn.clicked()
                 compare(pdfReloadMock.reloadDocCalls, 1)
+
+                // Opus R2 #4: Reload error with valid PDF keeps live PDF visible + shows dismissible inline banner!
+                pdfReloadMock.errorText = "Temporary network error"
+                compare(pageList.visible, true)
+                compare(inlineBanner.visible, true)
+                inlineDismiss.clicked()
+                compare(pdfReloadMock.clearErrCalls, 1)
+                compare(inlineBanner.visible, false)
             } finally {
                 pdfWin.destroy()
                 pdfReloadMock.destroy()
