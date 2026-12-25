@@ -75,13 +75,6 @@ Rectangle {
         savedWorkingListContentY = 0
     }
 
-    function escapeToolTipHtml(raw) {
-        return String(raw || "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-    }
-
     function iconForPost(post) {
         if (!post) return ClarityIcons.docMemo
         const ck = post.content_kind ? String(post.content_kind) : ""
@@ -313,10 +306,28 @@ Rectangle {
                     implicitHeight: 28
                     iconSource: ClarityIcons.actionClose
                     accessibleLabel: ClarityStrings.inspectorClose
-                    ToolTip.visible: hovered
-                    ToolTip.text: root.escapeToolTipHtml(root.activeSpaceName)
                     onClicked: if (root.appController && typeof root.appController.closeSpacesSidebarSwitcher === "function") {
                         root.appController.closeSpacesSidebarSwitcher()
+                    }
+
+                    ToolTip {
+                        id: closeSwitcherToolTip
+                        objectName: "spacesCloseSwitcherToolTip"
+                        visible: parent.hovered && text.length > 0
+                        text: root.activeSpaceName
+                        padding: ClarityTokens.space_s8
+                        contentItem: Text {
+                            textFormat: Text.PlainText
+                            text: closeSwitcherToolTip.text
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                        }
+                        background: Rectangle {
+                            radius: ClarityTokens.radius_r6
+                            color: ClarityTokens.surfaceRaised
+                            border.width: 1
+                            border.color: ClarityTokens.separator
+                        }
                     }
                 }
             }
@@ -521,9 +532,27 @@ Rectangle {
                     implicitHeight: 28
                     iconSource: ClarityIcons.actionSearch
                     accessibleLabel: ClarityStrings.chatlistSearchPlaceholder
-                    ToolTip.visible: hovered
-                    ToolTip.text: root.escapeToolTipHtml(ClarityStrings.format(ClarityStrings.spacesSearchPlaceholder, { space: root.activeSpaceName }))
                     onClicked: if (root.appController) root.appController.openSpaceSearch("space")
+
+                    ToolTip {
+                        id: lensSearchToolTip
+                        objectName: "spacesLensSearchToolTip"
+                        visible: parent.hovered && text.length > 0
+                        text: ClarityStrings.format(ClarityStrings.spacesSearchPlaceholder, { space: root.activeSpaceName })
+                        padding: ClarityTokens.space_s8
+                        contentItem: Text {
+                            textFormat: Text.PlainText
+                            text: lensSearchToolTip.text
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                        }
+                        background: Rectangle {
+                            radius: ClarityTokens.radius_r6
+                            color: ClarityTokens.surfaceRaised
+                            border.width: 1
+                            border.color: ClarityTokens.separator
+                        }
+                    }
                 }
 
                 ClarityButton {
@@ -1428,18 +1457,32 @@ Rectangle {
                                             }
                                         }
 
-                                        Text {
+                                        RowLayout {
                                             visible: failed
                                             Layout.fillWidth: true
-                                            textFormat: Text.PlainText
-                                            text: (modelData && modelData.last_error && String(modelData.last_error).length > 0)
-                                                  ? String(modelData.last_error)
-                                                  : ClarityStrings.spacesDraftPublishFailed
-                                            color: ClarityTokens.danger
-                                            font.pixelSize: ClarityTokens.fontSize_caption
-                                            wrapMode: Text.Wrap
-                                            maximumLineCount: 2
-                                            elide: Text.ElideRight
+                                            spacing: ClarityTokens.space_s4
+
+                                            ClarityIcon {
+                                                iconUrl: ClarityIcons.statusAlert
+                                                size: 13
+                                                color: ClarityTokens.danger
+                                                Layout.alignment: Qt.AlignTop
+                                                Layout.topMargin: 2
+                                            }
+
+                                            Text {
+                                                objectName: "spaceDraftErrorText_" + did
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                text: (modelData && modelData.last_error && String(modelData.last_error).length > 0)
+                                                      ? String(modelData.last_error)
+                                                      : ClarityStrings.spacesDraftPublishFailed
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: 2
+                                                elide: Text.ElideRight
+                                            }
                                         }
 
                                         RowLayout {

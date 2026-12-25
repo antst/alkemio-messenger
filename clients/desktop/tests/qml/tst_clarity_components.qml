@@ -3621,6 +3621,51 @@ Item {
                 editMock.destroy()
             }
 
+            // 1b. Brand-new composer first autosave (`""` -> UUID) MUST NOT clobber in-flight typing!
+            const autoMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    signal postComposerChanged()
+                    property bool postComposerOpen: true
+                    property bool postComposerIsEdit: false
+                    property bool postComposerPublishing: false
+                    property bool postComposerDraftSaved: false
+                    property string postComposerError: ""
+                    property string forumId: ""
+                    property var postComposerDraft: ({
+                        id: "",
+                        kind: "text",
+                        title: "",
+                        tagline: "",
+                        description: ""
+                    })
+                    function savePostComposerDraft(f) {}
+                    function closePostComposer() { postComposerOpen = false }
+                }
+            `, testRoot)
+            const autoDlg = compComp.createObject(testRoot, { appController: autoMock, width: 820, height: 640 })
+            verify(autoDlg !== null)
+            try {
+                waitForRendering(autoDlg)
+                const autoTitle = findChild(autoDlg, "spacePostComposerTitleInput")
+                verify(autoTitle !== null)
+                autoTitle.text = "Fresh typing in flight"
+                // Simulate first autosave assigning a new UUID with an older title snapshot
+                autoMock.postComposerDraft = {
+                    id: "draft-autosaved-1",
+                    kind: "text",
+                    title: "Fresh",
+                    tagline: "",
+                    description: ""
+                }
+                autoMock.postComposerDraftSaved = true
+                autoMock.postComposerChanged()
+                compare(autoTitle.text, "Fresh typing in flight")
+            } finally {
+                autoDlg.destroy()
+                autoMock.destroy()
+            }
+
             // 2. Blocker #4: SpaceSearchDialog NEVER overwrites user typing / trailing space on `spaceSearchChanged`!
             const sMock = Qt.createQmlObject(`
                 import QtQuick 6.8
@@ -3669,7 +3714,8 @@ Item {
                 sMock.destroy()
             }
 
-            // 3. Blocker #5: Server-supplied HTML in Space name is escaped in ToolTip.text (never rendered as rich text!)
+            // 3. Blocker #5: Server-supplied Space names render in explicit `Text.PlainText` ToolTips
+            // so HTML tags stay inert AND ampersands (`&`) are NOT corrupted into `&amp;`!
             const ttMock = Qt.createQmlObject(`
                 import QtQuick 6.8
                 QtObject {
@@ -3700,13 +3746,15 @@ Item {
             verify(sb !== null)
             try {
                 waitForRendering(sb)
-                const searchBtn = findChild(sb, "spacesLensSearchBtn")
-                const closeSwBtn = findChild(sb, "spacesCloseSwitcherBtn")
-                verify(searchBtn !== null && closeSwBtn !== null)
-                verify(searchBtn.ToolTip.text.indexOf("<img") < 0)
-                verify(searchBtn.ToolTip.text.indexOf("&lt;img") >= 0)
-                verify(closeSwBtn.ToolTip.text.indexOf("<img") < 0)
-                verify(closeSwBtn.ToolTip.text.indexOf("&lt;img") >= 0)
+                const searchTip = findChild(sb, "spacesLensSearchToolTip")
+                const closeTip = findChild(sb, "spacesCloseSwitcherToolTip")
+                verify(searchTip !== null && closeTip !== null)
+                compare(searchTip.contentItem.textFormat, Text.PlainText)
+                compare(closeTip.contentItem.textFormat, Text.PlainText)
+                compare(closeTip.text, "<img src=x> Coastal & Bay")
+                verify(searchTip.text.indexOf("<img src=x> Coastal & Bay") >= 0)
+                verify(searchTip.text.indexOf("&amp;") < 0)
+                verify(closeTip.text.indexOf("&amp;") < 0)
             } finally {
                 sb.destroy()
                 ttMock.destroy()

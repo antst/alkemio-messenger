@@ -98,14 +98,21 @@ Rectangle {
     }
 
     // Blocker #3: NEVER reload fields from `draft` on `onPostComposerChanged` during a failed edit
-    // or active compose — only re-hydrate if a DIFFERENT draft ID was opened while already visible!
+    // or active compose — only re-hydrate if switching from one non-empty draft ID to a DIFFERENT
+    // non-empty draft ID while already visible. When a brand-new composer transitions from `""` to
+    // its newly assigned autosave UUID, only record `hydratedDraftId` so in-flight typing is never clobbered.
     Connections {
         target: root.appController
         ignoreUnknownSignals: true
         function onPostComposerChanged() {
             if (!root.open || root.isEdit) return
             const nextId = (root.draft && root.draft.id) ? String(root.draft.id) : ""
-            if (nextId.length > 0 && nextId !== root.hydratedDraftId) {
+            if (nextId.length === 0) return
+            if (root.hydratedDraftId.length === 0) {
+                root.hydratedDraftId = nextId
+                return
+            }
+            if (nextId !== root.hydratedDraftId) {
                 root.hydratedDraftId = nextId
                 root.hydrateFromDraft()
             }
