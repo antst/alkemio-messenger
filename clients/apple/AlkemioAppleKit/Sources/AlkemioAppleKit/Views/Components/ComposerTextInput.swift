@@ -400,6 +400,7 @@ public struct ComposerTextInput: View {
     let onSend: () -> Void
     #if os(macOS)
     @State private var measuredHeight: CGFloat
+    @Environment(\.alkemioSurfaceVisible) private var isSurfaceVisible
     #endif
 
     public init(
@@ -455,6 +456,7 @@ public struct ComposerTextInput: View {
                 text: $text,
                 measuredHeight: $measuredHeight,
                 contextID: contextID,
+                isSurfaceVisible: isSurfaceVisible,
                 sendKeyBehavior: sendKeyBehavior,
                 maxLines: maxLines,
                 fontSize: fontSize,
@@ -937,6 +939,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
     @Binding var measuredHeight: CGFloat
     let contextID: String
+    let isSurfaceVisible: Bool
     let sendKeyBehavior: SendKeyBehavior
     let maxLines: Int
     let fontSize: CGFloat
@@ -1022,14 +1025,23 @@ private struct MacComposerTextView: NSViewRepresentable {
         textView.string = text
 
         scrollView.documentView = textView
+        scrollView.isHidden = !isSurfaceVisible
         scrollView.syncDocumentWidthAndHeight()
         return scrollView
     }
 
     func updateNSView(_ scrollView: AlkemioComposerScrollView, context: Context) {
         context.coordinator.parent = self
+        scrollView.isHidden = !isSurfaceVisible
         guard let textView = scrollView.documentView as? AlkemioComposerNSTextView else {
             return
+        }
+        if !isSurfaceVisible,
+           let window = scrollView.window,
+           let firstResponder = window.firstResponder as? NSView,
+           firstResponder.isDescendant(of: scrollView)
+        {
+            window.makeFirstResponder(nil)
         }
         scrollView.maxLines = maxLines
         scrollView.fontSize = fontSize
@@ -1409,6 +1421,19 @@ private struct IOSComposerTextView: UIViewRepresentable {
     }
 }
 #endif
+
+// MARK: - Surface Visibility Environment (keeps hidden macOS AppKit views inert)
+
+private struct AlkemioSurfaceVisibleKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+extension EnvironmentValues {
+    public var alkemioSurfaceVisible: Bool {
+        get { self[AlkemioSurfaceVisibleKey.self] }
+        set { self[AlkemioSurfaceVisibleKey.self] = newValue }
+    }
+}
 
 // MARK: - macOS SwiftUI TextEditor / TextField Spell & Grammar Checking Helper
 

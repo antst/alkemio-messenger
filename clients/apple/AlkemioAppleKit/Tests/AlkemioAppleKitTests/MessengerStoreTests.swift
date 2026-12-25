@@ -350,8 +350,13 @@ class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
         throw FfiError.InvalidArgument(message: "pdf reload not mocked")
     }
     func evictSpaceLocalState(spaceUuid: String, spaceRoomUuids: [String]) async throws {}
-    func listMySpaces() async throws -> [FfiSpaceSummary] { [] }
-    func cachedSpaces() throws -> [FfiSpaceSummary] { [] }
+    var mockedSpaces: [FfiSpaceSummary] = []
+    var listMySpacesCallCount: Int = 0
+    func listMySpaces() async throws -> [FfiSpaceSummary] {
+        listMySpacesCallCount += 1
+        return mockedSpaces
+    }
+    func cachedSpaces() throws -> [FfiSpaceSummary] { mockedSpaces }
     func getSpaceDetail(spaceUuid: String) async throws -> FfiSpaceDetail? { nil }
     func listSpacePosts(spaceUuid: String, stageUuid: String?, kinds: [String]?, order: FfiPostOrder, first: UInt32, after: String?) async throws -> FfiPostPage {
         FfiPostPage(items: [], endCursor: nil, hasNextPage: false)

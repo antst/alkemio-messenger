@@ -456,9 +456,10 @@ public enum TimelineViewportPlanner {
 
     public static func canAcknowledgeViewportReadReceipt(
         isAppActive: Bool,
-        isWindowVisible: Bool
+        isWindowVisible: Bool,
+        isSurfaceVisible: Bool = true
     ) -> Bool {
-        isAppActive && isWindowVisible
+        isAppActive && isWindowVisible && isSurfaceVisible
     }
 
     public static func needsWidthRemeasurement(
@@ -510,6 +511,86 @@ private struct LoadEarlierHeaderRowView: View {
 }
 
 #if os(macOS)
+/// Persistent `@MainActor` LRU row-height cache shared across `NativeTimelineListView` lifecycles
+/// so returning from a docked `CallStageView` (where `TimelineView` unmounts) hits cached row heights
+/// instead of synchronously re-measuring every message in the room. Automatically invalidated on
+/// `sessionEpoch` changes (sign-out / account switch).
+@MainActor
+fileprivate final class TimelineHeightCacheStore {
+    struct Bucket {
+        var width: CGFloat
+        var heights: [String: CGFloat]
+        var entries: [String: TimelineListEntry]
+    }
+
+    static let shared = TimelineHeightCacheStore()
+
+    private let maxCachedHeightRooms: Int = 24
+    private let maxCachedHeightEntriesPerRoom: Int = 250
+    private var bucketsByRoom: [String: Bucket] = [:]
+    private var roomOrder: [String] = []
+    private var sessionEpoch: UInt64 = 0
+
+    func save(
+        roomId: String,
+        sessionEpoch: UInt64,
+        width: CGFloat,
+        heights: [String: CGFloat],
+        entries: [String: TimelineListEntry],
+        orderedEntries: [TimelineListEntry]
+    ) {
+        guard !roomId.isEmpty, !heights.isEmpty, width > 1 else { return }
+        if sessionEpoch != self.sessionEpoch {
+            self.sessionEpoch = sessionEpoch
+            bucketsByRoom.removeAll()
+            roomOrder.removeAll()
+        }
+        let boundedHeights: [String: CGFloat]
+        let boundedEntries: [String: TimelineListEntry]
+        if heights.count > maxCachedHeightEntriesPerRoom {
+            let keepIds = Set(orderedEntries.suffix(maxCachedHeightEntriesPerRoom).map(\.id))
+            boundedHeights = heights.filter { keepIds.contains($0.key) }
+            boundedEntries = entries.filter { keepIds.contains($0.key) }
+        } else {
+            boundedHeights = heights
+            boundedEntries = entries
+        }
+        bucketsByRoom[roomId] = Bucket(
+            width: width,
+            heights: boundedHeights,
+            entries: boundedEntries
+        )
+        roomOrder.removeAll(where: { $0 == roomId })
+        roomOrder.append(roomId)
+        while roomOrder.count > maxCachedHeightRooms {
+            let evicted = roomOrder.removeFirst()
+            bucketsByRoom.removeValue(forKey: evicted)
+        }
+    }
+
+    func restore(
+        roomId: String,
+        sessionEpoch: UInt64,
+        expectedWidth: CGFloat
+    ) -> Bucket? {
+        if sessionEpoch != self.sessionEpoch {
+            self.sessionEpoch = sessionEpoch
+            bucketsByRoom.removeAll()
+            roomOrder.removeAll()
+            return nil
+        }
+        guard let bucket = bucketsByRoom[roomId],
+              expectedWidth > 1,
+              abs(bucket.width - expectedWidth) <= 0.5
+        else {
+            return nil
+        }
+        roomOrder.removeAll(where: { $0 == roomId })
+        roomOrder.append(roomId)
+        return bucket
+    }
+}
+
 /// Native macOS timeline container backed by `NSScrollView` + `NSTableView` hosting SwiftUI
 /// `MessageRowView` rows. Captures visible top-edge anchors synchronously right before applying
 /// diffs so older-history prepends, live edits, and upload confirmations preserve exact `0.0pt`
@@ -518,6 +599,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
     let roomId: String
     let roomSelectionEpoch: UInt64
     let sessionEpoch: UInt64
+    let isSurfaceVisible: Bool
     let rows: [TimelineRowModel]
     let unreadCount: UInt32
     let isMarkedUnread: Bool
@@ -602,12 +684,29 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         scrollView.documentView = tableView
 
         context.coordinator.attach(scrollView: scrollView, tableView: tableView)
+        scrollView.isHidden = !isSurfaceVisible
         context.coordinator.applyUpdate(from: self, forceReset: true)
         return scrollView
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
+        let wasVisible = context.coordinator.isParentSurfaceVisible
+        nsView.isHidden = !isSurfaceVisible
+        if !isSurfaceVisible,
+           let window = nsView.window,
+           let firstResponder = window.firstResponder as? NSView,
+           firstResponder.isDescendant(of: nsView)
+        {
+            window.makeFirstResponder(nil)
+        }
         context.coordinator.applyUpdate(from: self, forceReset: false)
+        if !wasVisible && isSurfaceVisible {
+            context.coordinator.flushDeferredReadReceiptIfActive()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.persistActiveRoomHeightCacheOnUnmount()
     }
 
     private final class TimelineNSScrollView: NSScrollView {
@@ -749,6 +848,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             }
         }
 
+        var isParentSurfaceVisible: Bool { parent.isSurfaceVisible }
+
         private func canAcknowledgeReadReceiptNow() -> Bool {
             let isAppActive = NSApp?.isActive ?? false
             let isWindowVisible: Bool
@@ -762,7 +863,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             }
             return TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
                 isAppActive: isAppActive,
-                isWindowVisible: isWindowVisible
+                isWindowVisible: isWindowVisible,
+                isSurfaceVisible: parent.isSurfaceVisible
             )
         }
 
@@ -913,50 +1015,29 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             )
         }
 
-        private struct RoomHeightCacheBucket {
-            var width: CGFloat
-            var heights: [String: CGFloat]
-            var entries: [String: TimelineListEntry]
-        }
-
-        private let maxCachedHeightRooms: Int = 24
-        private let maxCachedHeightEntriesPerRoom: Int = 80
         private var lastMeasuredWidth: CGFloat = 0
         private var lastTableLayoutWidth: CGFloat = 0
         private var lastKnownViewportHeight: CGFloat = 0
         private var isPinnedToBottom: Bool = true
         private var heightCache: [String: CGFloat] = [:]
         private var heightMeasurementEntryById: [String: TimelineListEntry] = [:]
-        private var heightCacheByRoom: [String: RoomHeightCacheBucket] = [:]
-        private var heightCacheRoomOrder: [String] = []
-        private var heightCacheSessionEpoch: UInt64 = 0
         private var sizingController: NSHostingController<AnyView>?
         private var pendingHeightNoteEntryIds: Set<String> = []
         private var isHeightNoteScheduled: Bool = false
 
+        func persistActiveRoomHeightCacheOnUnmount() {
+            saveCurrentRoomHeightCache(forRoomId: lastRoomId)
+        }
+
         private func saveCurrentRoomHeightCache(forRoomId roomId: String) {
-            guard !roomId.isEmpty, !heightCache.isEmpty, lastMeasuredWidth > 1 else { return }
-            let boundedHeights: [String: CGFloat]
-            let boundedEntries: [String: TimelineListEntry]
-            if heightCache.count > maxCachedHeightEntriesPerRoom {
-                let keepIds = Set(entries.suffix(maxCachedHeightEntriesPerRoom).map(\.id))
-                boundedHeights = heightCache.filter { keepIds.contains($0.key) }
-                boundedEntries = heightMeasurementEntryById.filter { keepIds.contains($0.key) }
-            } else {
-                boundedHeights = heightCache
-                boundedEntries = heightMeasurementEntryById
-            }
-            heightCacheByRoom[roomId] = RoomHeightCacheBucket(
+            TimelineHeightCacheStore.shared.save(
+                roomId: roomId,
+                sessionEpoch: lastSessionEpoch,
                 width: lastMeasuredWidth,
-                heights: boundedHeights,
-                entries: boundedEntries
+                heights: heightCache,
+                entries: heightMeasurementEntryById,
+                orderedEntries: entries
             )
-            heightCacheRoomOrder.removeAll(where: { $0 == roomId })
-            heightCacheRoomOrder.append(roomId)
-            while heightCacheRoomOrder.count > maxCachedHeightRooms {
-                let evicted = heightCacheRoomOrder.removeFirst()
-                heightCacheByRoom.removeValue(forKey: evicted)
-            }
         }
 
         private func restoreOrClearHeightCache(
@@ -964,24 +1045,14 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             sessionEpoch: UInt64,
             expectedWidth: CGFloat
         ) {
-            if sessionEpoch != heightCacheSessionEpoch {
-                heightCacheSessionEpoch = sessionEpoch
-                heightCacheByRoom.removeAll()
-                heightCacheRoomOrder.removeAll()
-                heightCache.removeAll()
-                heightMeasurementEntryById.removeAll()
-                lastMeasuredWidth = 0
-                return
-            }
-            if let bucket = heightCacheByRoom[roomId],
-               expectedWidth > 1,
-               abs(bucket.width - expectedWidth) <= 0.5
-            {
+            if let bucket = TimelineHeightCacheStore.shared.restore(
+                roomId: roomId,
+                sessionEpoch: sessionEpoch,
+                expectedWidth: expectedWidth
+            ) {
                 heightCache = bucket.heights
                 heightMeasurementEntryById = bucket.entries
                 lastMeasuredWidth = bucket.width
-                heightCacheRoomOrder.removeAll(where: { $0 == roomId })
-                heightCacheRoomOrder.append(roomId)
             } else {
                 heightCache.removeAll()
                 heightMeasurementEntryById.removeAll()
@@ -2098,6 +2169,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
     let roomId: String
     let roomSelectionEpoch: UInt64
     let sessionEpoch: UInt64
+    let isSurfaceVisible: Bool
     let rows: [TimelineRowModel]
     let unreadCount: UInt32
     let isMarkedUnread: Bool
@@ -2175,7 +2247,11 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UICollectionView, context: Context) {
+        let wasVisible = context.coordinator.isParentSurfaceVisible
         context.coordinator.applyUpdate(from: self, forceReset: false)
+        if !wasVisible && isSurfaceVisible {
+            context.coordinator.flushDeferredReadReceiptIfActive()
+        }
     }
 
     private final class TimelineUICollectionView: UICollectionView {
@@ -2268,12 +2344,15 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             }
         }
 
+        var isParentSurfaceVisible: Bool { parent.isSurfaceVisible }
+
         private func canAcknowledgeReadReceiptNow() -> Bool {
             let sceneActive = collectionView?.window?.windowScene?.activationState == .foregroundActive
             let isWindowVisible = (collectionView?.window != nil) && !(collectionView?.window?.isHidden ?? true)
             return TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
                 isAppActive: sceneActive,
-                isWindowVisible: isWindowVisible
+                isWindowVisible: isWindowVisible,
+                isSurfaceVisible: parent.isSurfaceVisible
             )
         }
 

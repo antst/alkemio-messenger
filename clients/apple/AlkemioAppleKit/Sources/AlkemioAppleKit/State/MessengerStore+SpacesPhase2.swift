@@ -979,5 +979,6 @@ extension MessengerStore {
         selectedForumPostId = nil
         spaceLiveToastMessage = nil
         persistedOpenedActivityItemIds.removeAll()
+        lastSpacesRefreshAt = nil
     }
 }

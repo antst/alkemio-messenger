@@ -266,79 +266,102 @@ public struct MessengerShellView: View {
                                 InCallChatPane(store: store)
                                     .frame(width: inspectorWidth)
                             }
-                        } else if store.isActivitySectionActive {
-                            // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas) —
-                            // switching from Chats to Activity never leaves a stale chat timeline visible.
-                            AlkemioNotificationsFeedView(
-                                store: store,
-                                showCloseButton: false,
-                                isCompactPhone: false,
-                                initialExpandedGroupIds: initialExpandedActivityGroupIds
-                            )
-                            .frame(width: sidebarWidth)
+                        } else {
+                            let isChatsVisible = !store.isActivitySectionActive && !store.isSpacesSectionActive
+                            ZStack(alignment: .topLeading) {
+                                // Keep the Chats workspace mounted while switching to Activity/Spaces so
+                                // returning to Chats is instantaneous (<16ms, zero NSTableView teardown or
+                                // synchronous row-height remeasurement). Hidden AppKit scroll/text views
+                                // are explicitly marked `isHidden`, resign first responder, and block
+                                // auto read-receipt acknowledgement via `isSurfaceVisible: false`.
+                                HStack(spacing: 0) {
+                                    sidebarForCurrentSection
+                                        .frame(width: sidebarWidth)
 
-                            ClarityPaneResizeHandle(
-                                width: $sidebarWidth,
-                                range: 240...360,
-                                direction: 1
-                            )
+                                    ClarityPaneResizeHandle(
+                                        width: $sidebarWidth,
+                                        range: 240...360,
+                                        direction: 1
+                                    )
 
-                            ActivityDetailCanvasView(store: store)
-                                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                                .background(ClarityTokens.Colors.surfaceCanvas)
-                        } else if store.isSpacesSectionActive {
-                            // WP-M7-1e: Spaces Switcher & Scoped Space Lens own Column 2 + Column 3.
-                            // Auto-hides sidebar at `<1640 pt` when a Memo is docked (`§2`).
-                            if !hideSpacesSidebarForDockedMemo {
-                                Group {
-                                    if store.isPlatformForumActive && !store.showSpaceSwitcherSidebar {
-                                        PlatformForumListView(store: store, isCompactPhone: false)
-                                    } else if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
-                                        SpacesSwitcherView(store: store, isCompactPhone: false)
-                                    } else {
-                                        SpaceWorkingListView(store: store, isCompactPhone: false)
+                                    TimelineView(store: store, isSurfaceVisible: isChatsVisible)
+                                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                                        .background(ClarityTokens.Colors.surfaceCanvas)
+
+                                    if store.inspectorMode != .none {
+                                        ClarityPaneResizeHandle(
+                                            width: $inspectorWidth,
+                                            range: 280...400,
+                                            direction: -1
+                                        )
+                                        InspectorView(store: store)
+                                            .frame(width: inspectorWidth)
+                                            .background(ClarityTokens.Colors.surfaceSidebar)
                                     }
                                 }
-                                .frame(width: sidebarWidth)
+                                .opacity(isChatsVisible ? 1 : 0)
+                                .allowsHitTesting(isChatsVisible)
+                                .accessibilityHidden(!isChatsVisible)
+                                .environment(\.alkemioSurfaceVisible, isChatsVisible)
 
-                                ClarityPaneResizeHandle(
-                                    width: $sidebarWidth,
-                                    range: 240...360,
-                                    direction: 1
-                                )
+                                if store.isActivitySectionActive {
+                                    // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas) —
+                                    // switching from Chats to Activity never leaves a stale chat timeline visible.
+                                    HStack(spacing: 0) {
+                                        AlkemioNotificationsFeedView(
+                                            store: store,
+                                            showCloseButton: false,
+                                            isCompactPhone: false,
+                                            initialExpandedGroupIds: initialExpandedActivityGroupIds
+                                        )
+                                        .frame(width: sidebarWidth)
+
+                                        ClarityPaneResizeHandle(
+                                            width: $sidebarWidth,
+                                            range: 240...360,
+                                            direction: 1
+                                        )
+
+                                        ActivityDetailCanvasView(store: store)
+                                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                                            .background(ClarityTokens.Colors.surfaceCanvas)
+                                    }
+                                    .background(ClarityTokens.Colors.surfaceCanvas)
+                                } else if store.isSpacesSectionActive {
+                                    // WP-M7-1e: Spaces Switcher & Scoped Space Lens own Column 2 + Column 3.
+                                    // Auto-hides sidebar at `<1640 pt` when a Memo is docked (`§2`).
+                                    HStack(spacing: 0) {
+                                        if !hideSpacesSidebarForDockedMemo {
+                                            Group {
+                                                if store.isPlatformForumActive && !store.showSpaceSwitcherSidebar {
+                                                    PlatformForumListView(store: store, isCompactPhone: false)
+                                                } else if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
+                                                    SpacesSwitcherView(store: store, isCompactPhone: false)
+                                                } else {
+                                                    SpaceWorkingListView(store: store, isCompactPhone: false)
+                                                }
+                                            }
+                                            .frame(width: sidebarWidth)
+
+                                            ClarityPaneResizeHandle(
+                                                width: $sidebarWidth,
+                                                range: 240...360,
+                                                direction: 1
+                                            )
+                                        }
+
+                                        SpaceDetailReaderView(
+                                            store: store,
+                                            isCompactPhone: false,
+                                            windowWidthLogical: windowWidthLogical
+                                        )
+                                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                                        .background(ClarityTokens.Colors.surfaceCanvas)
+                                    }
+                                    .background(ClarityTokens.Colors.surfaceCanvas)
+                                }
                             }
-
-                            SpaceDetailReaderView(
-                                store: store,
-                                isCompactPhone: false,
-                                windowWidthLogical: windowWidthLogical
-                            )
-                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                            .background(ClarityTokens.Colors.surfaceCanvas)
-                        } else {
-                            sidebarForCurrentSection
-                                .frame(width: sidebarWidth)
-
-                            ClarityPaneResizeHandle(
-                                width: $sidebarWidth,
-                                range: 240...360,
-                                direction: 1
-                            )
-
-                            TimelineView(store: store)
-                                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                                .background(ClarityTokens.Colors.surfaceCanvas)
-
-                            if store.inspectorMode != .none {
-                                ClarityPaneResizeHandle(
-                                    width: $inspectorWidth,
-                                    range: 280...400,
-                                    direction: -1
-                                )
-                                InspectorView(store: store)
-                                    .frame(width: inspectorWidth)
-                                    .background(ClarityTokens.Colors.surfaceSidebar)
-                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }
                 }

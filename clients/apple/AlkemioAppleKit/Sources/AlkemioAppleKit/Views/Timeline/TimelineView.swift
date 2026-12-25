@@ -63,15 +63,18 @@ public struct TimelineView: View {
     }
 
     private let showHeader: Bool
+    private let isSurfaceVisible: Bool
     private let onMobileLongPressMessage: ((FfiTimelineItem) -> Void)?
 
     public init(
         store: MessengerStore,
         showHeader: Bool = true,
+        isSurfaceVisible: Bool = true,
         onMobileLongPressMessage: ((FfiTimelineItem) -> Void)? = nil
     ) {
         self.store = store
         self.showHeader = showHeader
+        self.isSurfaceVisible = isSurfaceVisible
         self.onMobileLongPressMessage = onMobileLongPressMessage
     }
 
@@ -479,6 +482,7 @@ public struct TimelineView: View {
             roomId: room.id,
             roomSelectionEpoch: store.roomSelectionEpoch,
             sessionEpoch: store.sessionEpoch,
+            isSurfaceVisible: isSurfaceVisible,
             rows: rows,
             unreadCount: room.unreadCount,
             isMarkedUnread: room.isMarkedUnread,

@@ -460,7 +460,9 @@ public final class MessengerStore {
     public var topReactionEmojis: [String] = ["👍", "❤️", "😂", "🎉", "👀", "🔥"]
 
     /// Non-chat Alkemio notifications feed (already deduplicated against synced Matrix rooms in Rust).
-    public var alkemioNotifications: [FfiAlkemioNotificationItem] = []
+    public var alkemioNotifications: [FfiAlkemioNotificationItem] = [] {
+        didSet { recomputeActivityNeedsYouBadgeCount() }
+    }
     public var alkemioNotificationsUnreadCount: UInt32 = 0
     public var alkemioNotificationsEndCursor: String?
     public var alkemioNotificationsHasMore: Bool = false
@@ -517,8 +519,12 @@ public final class MessengerStore {
     public var activeSpaceMembersEndCursor: String?
     public var activeSpaceMembersHasMore: Bool = false
     public var isLoadingMoreSpaceMembers: Bool = false
-    public var respondedRequestIds: Set<String> = []
-    public var votedPollPostIds: Set<String> = []
+    public var respondedRequestIds: Set<String> = [] {
+        didSet { recomputeActivityNeedsYouBadgeCount() }
+    }
+    public var votedPollPostIds: Set<String> = [] {
+        didSet { recomputeActivityNeedsYouBadgeCount() }
+    }
 
     /// Collabora Office (`WOPI`) document sessions keyed by document UUID.
     public var wopiSessionsByDocId: [String: FfiWopiDocumentSession] = [:]
@@ -556,7 +562,9 @@ public final class MessengerStore {
     public var showActivityEarlierList: Bool = false
     /// Notification IDs whose attention requirement has been explicitly cleared (acted on, dismissed,
     /// or opened mention) so `summarizeActivityBriefing` drops them from `Needs you` (`§3.4`).
-    public var completedActivityQueueItemIds: Set<String> = []
+    public var completedActivityQueueItemIds: Set<String> = [] {
+        didSet { recomputeActivityNeedsYouBadgeCount() }
+    }
     /// Anchored `Needs you` queue snapshot captured when opening an item from the Activity briefing
     /// so the 1-second dwell mark-read never hides the `Next` / `Done` queue controls (`§3.4`).
     public var activityQueueSnapshotIds: [String] = []
@@ -609,14 +617,31 @@ public final class MessengerStore {
     /// Queued replacement iOS `.fullScreenCover` target flushed deterministically from `onDismiss`.
     public var pendingMobileCover: PendingMobileDocumentCover?
 
-    /// Calm Activity rail/tab badge counting each `Needs you` item once (even inside collapsed groups, `§3.4`).
-    public var activityNeedsYouBadgeCount: UInt32 {
-        summarizeActivityBriefing(
-            items: alkemioNotifications,
-            answeredRequestIds: Array(respondedRequestIds),
-            votedPollPostIds: Array(votedPollPostIds),
-            completedQueueItemIds: Array(completedActivityQueueItemIds)
-        ).needsYouBadgeCount
+    /// Timestamp of the last successful remote `loadSpaces(refreshRemote: true)` refresh.
+    public var lastSpacesRefreshAt: Date? = nil
+    /// Minimum interval before `selectNavSection(.spaces)` fires another background remote refresh.
+    public var spacesRefreshStalenessInterval: TimeInterval = 60
+
+    /// Cached calm Activity rail/tab badge counting each `Needs you` item once (even inside
+    /// collapsed groups, `§3.4`). Recomputed only when `alkemioNotifications`, `respondedRequestIds`,
+    /// `votedPollPostIds`, or `completedActivityQueueItemIds` mutate (zero FFI calls in SwiftUI `body`).
+    public private(set) var activityNeedsYouBadgeCount: UInt32 = 0
+
+    func recomputeActivityNeedsYouBadgeCount() {
+        let next: UInt32
+        if alkemioNotifications.isEmpty {
+            next = 0
+        } else {
+            next = summarizeActivityBriefing(
+                items: alkemioNotifications,
+                answeredRequestIds: Array(respondedRequestIds),
+                votedPollPostIds: Array(votedPollPostIds),
+                completedQueueItemIds: Array(completedActivityQueueItemIds)
+            ).needsYouBadgeCount
+        }
+        if activityNeedsYouBadgeCount != next {
+            activityNeedsYouBadgeCount = next
+        }
     }
     @ObservationIgnored public var onOpenPdfWindow: ((String) -> Void)?
     @ObservationIgnored public var onClosePdfWindow: ((String) -> Void)?
@@ -7888,7 +7913,12 @@ public final class MessengerStore {
             if spaces.isEmpty, let cached = try? client?.cachedSpaces(), !cached.isEmpty {
                 spaces = cached
             }
-            if !isLoadingSpaces {
+            let isSpacesStale: Bool = {
+                if spaces.isEmpty { return true }
+                guard let last = lastSpacesRefreshAt else { return true }
+                return Date().timeIntervalSince(last) >= spacesRefreshStalenessInterval
+            }()
+            if isSpacesStale && !isLoadingSpaces {
                 Task { await loadSpaces(refreshRemote: true) }
             }
         } else if section == .activity {
