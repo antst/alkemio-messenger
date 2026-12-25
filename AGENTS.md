@@ -11,6 +11,8 @@ Read this file before making any code, architecture, or documentation change in 
 2. **Fully native UI shells over UniFFI.**
    - Order: **macOS** -> **iOS/iPadOS** -> **Android** -> **Windows/Linux**.
    - UI shells stay thin: reactive state, layout, animations, OS shims (`FfiSecureStore`, `ASWebAuthenticationSession`/Custom Tabs, APNs/FCM/PushKit, CallKit/TelecomManager, native LiveKit SDK).
+   - **Rust-First DRY:** Whenever logic, state transitions, grouping/classification, formatting, or lifecycle policy is common across ports, implement it once in the Rust core (`alkemio-domain` / `alkemio-core` exposed via `alkemio-ffi` & `alkemio-cpp-bridge`) rather than duplicating it across Swift, Kotlin, and C++/QML.
+   - **Cross-Port Finding Trace:** Whenever a bug, performance issue, or UX finding is discovered on any port (Apple, Android, or Qt Desktop), ALWAYS audit all other ports for the same defect before closing it.
 3. **Telegram-grade UX & Day-1 Hierarchy Readiness.**
    - MVP ships complete **DMs & Group chats** (threads, replies, reactions, edits, redactions, typing, receipts, presence, media, search, LiveKit calls, push).
    - Domain models (`HierarchyNode`, `HierarchyScope`, `NavSection`, `RoomContext`) and UI navigation shells MUST remain ready for **multi-level Alkemio Spaces & Forums**, **Activity log**, and **Calendar** without refactoring. See [`docs/UI-CONCEPT.md`](docs/UI-CONCEPT.md).
