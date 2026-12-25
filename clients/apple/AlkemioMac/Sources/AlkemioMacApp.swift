@@ -22,6 +22,10 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        MacNotificationCoordinator.shared.reapplyDockBadge()
+    }
+
     static func bringMainWindowToFront() {
         let app = NSApplication.shared
         if let minimized = app.windows.first(where: { $0.isMiniaturized && !($0 is NSPanel) }) {
