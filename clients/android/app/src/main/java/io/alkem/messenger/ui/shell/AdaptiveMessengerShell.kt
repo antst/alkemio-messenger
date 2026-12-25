@@ -430,15 +430,18 @@ private fun SignedInAdaptiveWorkspace(
                 enabled = isInPushedChat ||
                     isInPushedSpace ||
                     isInPushedActivityDetail ||
+                    uiState.showActivityEarlierScreen ||
                     uiState.inspectorMode != InspectorMode.None ||
                     uiState.activeCompactTab != MobileRootTab.Chats,
             ) {
                 when {
                     uiState.inspectorMode != InspectorMode.None -> store.setInspectorMode(InspectorMode.None)
+                    isInPushedSpace && uiState.reviewModeActive -> store.setReviewModeActive(false)
                     isInPushedSpace && uiState.activeSpacePost != null -> store.closeSpacePost()
                     isInPushedSpace -> store.clearSpaceLens()
                     isInPushedChat -> store.deselectRoom()
                     isInPushedActivityDetail -> store.clearNotificationSelection()
+                    uiState.showActivityEarlierScreen -> store.setActivityEarlierScreenVisible(false)
                     uiState.activeCompactTab != MobileRootTab.Chats -> store.selectCompactTab(MobileRootTab.Chats)
                 }
             }
@@ -558,11 +561,13 @@ private fun SignedInAdaptiveWorkspace(
                                     SpaceLensWorkspace(
                                         uiState = uiState,
                                         isCompact = true,
+                                        windowWidthDp = totalWidthDp.value.toInt(),
                                         onClearLens = { store.clearSpaceLens() },
                                         onSelectSpaceLens = { store.selectSpaceLens(it) },
                                         onTogglePinSpace = { store.togglePinSpace(it) },
                                         onSelectScope = { store.setSpaceScope(it) },
                                         onSelectStage = { store.selectSpaceStage(it) },
+                                        onExpandNeedsYou = { store.setSpacesNeedsYouExpanded(it) },
                                         onOpenOutline = { store.setSpaceOutlineSheetVisible(it) },
                                         onDismissWelcome = { store.dismissSpaceWelcome() },
                                         onJoinSpace = { store.joinActiveSpace() },
@@ -570,6 +575,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onClosePost = { store.closeSpacePost() },
                                         onSetReviewMode = { store.setReviewModeActive(it) },
                                         onSelectReviewResponse = { store.selectReviewResponse(it) },
+                                        onToggleReviewParentExpanded = { store.toggleReviewParentExpanded(it) },
                                         onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                         onSubmitPollVote = { store.submitPollVote(it) },
                                         onOpenDocument = { doc, roomId, title, postUrl ->
@@ -608,6 +614,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onCloseDiscussion = { store.closeDiscussionRoom() },
                                         onSetPhoneDiscussionSheetVisible = { store.setPhoneDiscussionSheetVisible(it) },
                                         onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
+                                        onClearDiscussionQuote = { store.clearDiscussionQuote() },
                                         onSendDiscussionMessage = { store.sendDiscussionMessage() },
                                         onToggleDiscussionReaction = { item, emoji ->
                                             store.toggleDiscussionReaction(item, emoji)
@@ -671,6 +678,9 @@ private fun SignedInAdaptiveWorkspace(
                                         onRefresh = { store.loadAlkemioNotifications(reset = true) },
                                         onLoadMore = { store.loadAlkemioNotifications(reset = false) },
                                         onSelectFilter = { store.setActivityFilter(it) },
+                                        onSearchQueryChanged = { store.updateActivitySearchQuery(it) },
+                                        onToggleStillOpenExpanded = { store.toggleActivityStillOpenExpanded() },
+                                        onSetEarlierScreenVisible = { store.setActivityEarlierScreenVisible(it) },
                                         onSelectNotification = { store.selectNotification(it) },
                                         onOpenNotification = { openNotificationTarget(it) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
@@ -701,11 +711,11 @@ private fun SignedInAdaptiveWorkspace(
                     }
                 }
 
-                if (!isInPushedChat && !isInPushedSpace && !isInPushedActivityDetail) {
+                if (!isInPushedChat && !isInPushedSpace && !isInPushedActivityDetail && !uiState.showActivityEarlierScreen) {
                     CompactBottomTabBar(
                         selectedTab = uiState.activeCompactTab,
                         chatsUnreadBadge = uiState.effectiveBadgeCount.toInt(),
-                        activityUnreadBadge = uiState.alkemioNotificationsUnreadCount.toInt(),
+                        activityUnreadBadge = uiState.activityBadgeCount.toInt(),
                         onSelectTab = { store.selectCompactTab(it) },
                     )
                 }
@@ -722,6 +732,7 @@ private fun SignedInAdaptiveWorkspace(
                     onDismiss = { store.setPhoneDiscussionSheetVisible(false) },
                     onOpenLink = handleOpenLink,
                     onComposerTextChanged = { store.updateDiscussionComposerText(it) },
+                    onClearQuote = { store.clearDiscussionQuote() },
                     onSend = { store.sendDiscussionMessage() },
                     onToggleReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
                 )
@@ -878,34 +889,37 @@ private fun SignedInAdaptiveWorkspace(
                         VerticalDivider(color = colors.separator)
 
                         if (uiState.showTabletSpaces) {
-                            Box(
-                                modifier = Modifier
-                                    .width(breakpoint.sidebarWidth(totalWidthDp))
-                                    .fillMaxHeight(),
-                            ) {
-                                SpacesSwitcherScreen(
-                                    uiState = uiState,
-                                    onRefresh = { store.loadSpaces(refreshRemote = true) },
-                                    onSelectSpace = { store.selectSpaceLens(it) },
-                                    onTogglePinSpace = { store.togglePinSpace(it) },
-                                    onOpenContinueWorking = { item ->
-                                        store.openContinueWorkingItem(item, isTablet = isTabletDevice)
-                                    },
-                                )
-                            }
-
-                            VerticalDivider(color = colors.separator)
-
                             if (uiState.activeSpaceLensId != null) {
+                                // Tablet Landscape (`docs/SPACES-UX-CONCEPT.md` §3.2, §3.3):
+                                // `Rail + 360 dp Working List + Reader` — Switcher is dismissed once a Space is active,
+                                // and can be toggled in the sidebar only while keeping the current Reader open!
                                 val dockedMemo = uiState.dockedSpaceMemoId?.let { uiState.openMemos[it] }
+                                val activeSpacePost = uiState.activeSpacePost ?: uiState.filteredSpacePosts.firstOrNull()
+                                val openDiscussion = uiState.activeDiscussion?.takeIf {
+                                    it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
+                                }
                                 SpaceLensWorkspace(
                                     uiState = uiState,
                                     isCompact = false,
-                                    onClearLens = { store.clearSpaceLens() },
+                                    windowWidthDp = totalWidthDp.value.toInt(),
+                                    sidebarSwitcherContent = { mod ->
+                                        SpacesSwitcherScreen(
+                                            uiState = uiState,
+                                            onRefresh = { store.loadSpaces(refreshRemote = true) },
+                                            onSelectSpace = { store.selectSpaceLens(it) },
+                                            onTogglePinSpace = { store.togglePinSpace(it) },
+                                            onOpenContinueWorking = { item ->
+                                                store.openContinueWorkingItem(item, isTablet = isTabletDevice)
+                                            },
+                                            modifier = mod,
+                                        )
+                                    },
+                                    onClearLens = { store.setTabletSpacesSwitcherVisible(true) },
                                     onSelectSpaceLens = { store.selectSpaceLens(it) },
                                     onTogglePinSpace = { store.togglePinSpace(it) },
                                     onSelectScope = { store.setSpaceScope(it) },
                                     onSelectStage = { store.selectSpaceStage(it) },
+                                    onExpandNeedsYou = { store.setSpacesNeedsYouExpanded(it) },
                                     onOpenOutline = { store.setSpaceOutlineSheetVisible(it) },
                                     onDismissWelcome = { store.dismissSpaceWelcome() },
                                     onJoinSpace = { store.joinActiveSpace() },
@@ -913,6 +927,7 @@ private fun SignedInAdaptiveWorkspace(
                                     onClosePost = { store.closeSpacePost() },
                                     onSetReviewMode = { store.setReviewModeActive(it) },
                                     onSelectReviewResponse = { store.selectReviewResponse(it) },
+                                    onToggleReviewParentExpanded = { store.toggleReviewParentExpanded(it) },
                                     onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                     onSubmitPollVote = { store.submitPollVote(it) },
                                     onOpenDocument = { doc, roomId, title, postUrl ->
@@ -926,7 +941,7 @@ private fun SignedInAdaptiveWorkspace(
                                         )
                                     },
                                     onDockMemo = { doc ->
-                                        store.dockSpaceMemo(
+                                        store.toggleDockSpaceMemo(
                                             documentId = doc.id,
                                             title = doc.title,
                                             browserUrl = doc.url,
@@ -938,6 +953,28 @@ private fun SignedInAdaptiveWorkspace(
                                                 memo = dockedMemo,
                                                 store = store,
                                                 isTablet = true,
+                                                isDocked = true,
+                                                discussionCount = openDiscussion?.timeline?.size
+                                                    ?: activeSpacePost?.room?.messageCount?.toInt(),
+                                                isDiscussionVisible = openDiscussion != null,
+                                                onToggleDiscussion = {
+                                                    if (openDiscussion != null) {
+                                                        store.closeDiscussionRoom()
+                                                    } else {
+                                                        val room = activeSpacePost?.room
+                                                        if (room != null) {
+                                                            store.openDiscussionRoom(
+                                                                roomId = room.id,
+                                                                kind = room.kind,
+                                                                title = activeSpacePost.title,
+                                                                canSend = room.canCreateMessage,
+                                                                canReact = room.canReact,
+                                                                openPhoneSheet = false,
+                                                                ownerTag = "post",
+                                                            )
+                                                        }
+                                                    }
+                                                },
                                                 onClose = { store.closeDockedSpaceMemo() },
                                                 onPopout = {
                                                     if (uiState.isDemoMode) {
@@ -992,6 +1029,7 @@ private fun SignedInAdaptiveWorkspace(
                                     onCloseDiscussion = { store.closeDiscussionRoom() },
                                     onSetPhoneDiscussionSheetVisible = { store.setPhoneDiscussionSheetVisible(it) },
                                     onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
+                                    onClearDiscussionQuote = { store.clearDiscussionQuote() },
                                     onSendDiscussionMessage = { store.sendDiscussionMessage() },
                                     onToggleDiscussionReaction = { item, emoji ->
                                         store.toggleDiscussionReaction(item, emoji)
@@ -999,6 +1037,25 @@ private fun SignedInAdaptiveWorkspace(
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
                             } else {
+                                // Cold launch with no active Space: Switcher in sidebar + one quiet empty state in canvas (§3.2)
+                                Box(
+                                    modifier = Modifier
+                                        .width(360.dp)
+                                        .fillMaxHeight(),
+                                ) {
+                                    SpacesSwitcherScreen(
+                                        uiState = uiState,
+                                        onRefresh = { store.loadSpaces(refreshRemote = true) },
+                                        onSelectSpace = { store.selectSpaceLens(it) },
+                                        onTogglePinSpace = { store.togglePinSpace(it) },
+                                        onOpenContinueWorking = { item ->
+                                            store.openContinueWorkingItem(item, isTablet = isTabletDevice)
+                                        },
+                                    )
+                                }
+
+                                VerticalDivider(color = colors.separator)
+
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
@@ -1014,7 +1071,7 @@ private fun SignedInAdaptiveWorkspace(
                                         ClarityIconView(
                                             icon = ClarityIcon.NavSpaces,
                                             size = 30.dp,
-                                            tint = colors.accent,
+                                            tint = colors.accentText,
                                         )
                                         Text(
                                             text = ClarityStrings.spacesTitle,
@@ -1046,6 +1103,9 @@ private fun SignedInAdaptiveWorkspace(
                                         onRefresh = { store.loadAlkemioNotifications(reset = true) },
                                         onLoadMore = { store.loadAlkemioNotifications(reset = false) },
                                         onSelectFilter = { store.setActivityFilter(it) },
+                                        onSearchQueryChanged = { store.updateActivitySearchQuery(it) },
+                                        onToggleStillOpenExpanded = { store.toggleActivityStillOpenExpanded() },
+                                        onSetEarlierScreenVisible = { store.setActivityEarlierScreenVisible(it) },
                                         onSelectNotification = { store.selectNotification(it) },
                                         onOpenNotification = { openNotificationTarget(it) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
@@ -1111,6 +1171,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onClose = { store.closeDiscussionRoom() },
                                         onOpenLink = handleOpenLink,
                                         onComposerTextChanged = { store.updateDiscussionComposerText(it) },
+                                        onClearQuote = { store.clearDiscussionQuote() },
                                         onSend = { store.sendDiscussionMessage() },
                                         onToggleReaction = { item, emoji ->
                                             store.toggleDiscussionReaction(item, emoji)
@@ -1131,6 +1192,9 @@ private fun SignedInAdaptiveWorkspace(
                                     onRefresh = { store.loadAlkemioNotifications(reset = true) },
                                     onLoadMore = { store.loadAlkemioNotifications(reset = false) },
                                     onSelectFilter = { store.setActivityFilter(it) },
+                                    onSearchQueryChanged = { store.updateActivitySearchQuery(it) },
+                                    onToggleStillOpenExpanded = { store.toggleActivityStillOpenExpanded() },
+                                    onSetEarlierScreenVisible = { store.setActivityEarlierScreenVisible(it) },
                                     onSelectNotification = { store.selectNotification(it) },
                                     onOpenNotification = { openNotificationTarget(it) },
                                     onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
@@ -1787,7 +1851,7 @@ private fun TabletNavigationRail(
             icon = ClarityIcon.NavActivity,
             label = ClarityStrings.navActivity,
             isSelected = uiState.tabletSection == TabletPrimarySection.Activity,
-            badgeCount = uiState.alkemioNotificationsUnreadCount.toInt(),
+            badgeCount = uiState.activityBadgeCount.toInt(),
             onClick = onSelectActivity,
         )
 

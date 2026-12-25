@@ -67,12 +67,13 @@ import io.alkem.messenger.ui.timeline.LinkifiedText
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiTimelineItem
 
-private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.46f, 0.72f, 0.94f)
+private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.14f, 0.58f, 0.94f)
 
 /**
- * 3-step height Phone Discussion bottom sheet (`Peek` / `Half` / `Full`) with matching
- * `surfaceSidebar` container (zero white handle seam), `imePadding()` + `navigationBarsPadding()`
- * so the composer is never pushed off-screen and highlighted comments never clip.
+ * 3-step height Phone Discussion bottom sheet (`Peek` 72–96 dp without composer / `Half` / `Full`)
+ * with matching `surfaceSidebar` container (zero white handle seam), `imePadding()` +
+ * `navigationBarsPadding()` so the composer grows 1–5 lines cleanly and quotes render as a
+ * removable 1-line chip (`docs/SPACES-UX-CONCEPT.md` §3.1 #9).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,10 +84,12 @@ fun PhoneDiscussionBottomSheet(
     onDismiss: () -> Unit,
     onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
+    onClearQuote: () -> Unit = {},
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
 ) {
     val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
     var detentIndex by remember(discussion.roomId, initialDetentIndex) {
         mutableIntStateOf(initialDetentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex))
     }
@@ -122,7 +125,7 @@ fun PhoneDiscussionBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceSidebar)
-                    .sizeIn(minHeight = 48.dp)
+                    .sizeIn(minHeight = 32.dp)
                     .pointerInput(detentIndex) {
                         var accumulatedY = 0f
                         detectVerticalDragGestures(
@@ -146,30 +149,93 @@ fun PhoneDiscussionBottomSheet(
             }
         },
     ) {
-        DiscussionPanel(
-            discussion = discussion,
-            mediaPathCache = mediaPathCache,
-            showHeader = true,
-            showCloseButton = true,
-            onClose = onDismiss,
-            onOpenLink = onOpenLink,
-            onComposerTextChanged = onComposerTextChanged,
-            onSend = onSend,
-            onToggleReaction = onToggleReaction,
-            headerDragModifier = Modifier.pointerInput(detentIndex) {
-                var accumulatedY = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { accumulatedY = 0f },
-                    onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
-                    onDragEnd = { stepDetentByDrag(accumulatedY) },
+        if (detentIndex == 0) {
+            // Peek height (72–96 dp): discussion subject + latest excerpt with NO composer (§3.1 #9).
+            val latest = discussion.timeline.lastOrNull()
+            val latestExcerpt = if (latest != null) {
+                val author = latest.senderName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson
+                "$author: ${latest.bodyPlain.trim()}"
+            } else if (discussion.isConnecting) {
+                ClarityStrings.spacesUpdatesConnecting
+            } else {
+                ClarityStrings.spacesEmptyList
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(84.dp)
+                    .background(colors.surfaceSidebar)
+                    .clickable { detentIndex = 1 }
+                    .pointerInput(detentIndex) {
+                        var accumulatedY = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { accumulatedY = 0f },
+                            onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                            onDragEnd = { stepDetentByDrag(accumulatedY) },
+                        )
+                    }
+                    .navigationBarsPadding()
+                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 10.dp),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.SpacesDiscussion,
+                    size = 18.dp,
+                    tint = colors.accentText,
                 )
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(heightFraction)
-                .navigationBarsPadding()
-                .imePadding(),
-        )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "${discussion.title} · ${ClarityStrings.spacesComments} (${discussion.timeline.size})",
+                        style = type.rowTitle,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = latestExcerpt,
+                        style = type.secondary,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                ClarityIconView(
+                    icon = ClarityIcon.ActionChevronUp,
+                    size = 16.dp,
+                    tint = colors.textSecondary,
+                )
+            }
+        } else {
+            DiscussionPanel(
+                discussion = discussion,
+                mediaPathCache = mediaPathCache,
+                showHeader = true,
+                showCloseButton = true,
+                onClose = onDismiss,
+                onOpenLink = onOpenLink,
+                onComposerTextChanged = onComposerTextChanged,
+                onClearQuote = onClearQuote,
+                onSend = onSend,
+                onToggleReaction = onToggleReaction,
+                headerDragModifier = Modifier.pointerInput(detentIndex) {
+                    var accumulatedY = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { accumulatedY = 0f },
+                        onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                        onDragEnd = { stepDetentByDrag(accumulatedY) },
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(heightFraction)
+                    .navigationBarsPadding()
+                    .imePadding(),
+            )
+        }
     }
 }
 
@@ -188,6 +254,7 @@ fun DiscussionPanel(
     onClose: () -> Unit,
     onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
+    onClearQuote: () -> Unit = {},
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
     headerDragModifier: Modifier = Modifier,
@@ -361,59 +428,109 @@ fun DiscussionPanel(
 
         if (discussion.canSend) {
             HorizontalDivider(color = colors.separator)
-            Row(
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceCanvas)
-                    .padding(horizontal = ClaritySpace.s12.dp, vertical = 10.dp),
+                    .padding(horizontal = ClaritySpace.s12.dp, vertical = 8.dp),
             ) {
-                OutlinedTextField(
-                    value = discussion.composerText,
-                    onValueChange = onComposerTextChanged,
-                    placeholder = {
+                val quote = discussion.quotedExcerpt?.takeIf { it.isNotBlank() }
+                if (quote != null) {
+                    // Removable 1-line quote chip (never raw `> text` in the input field, §3.1 #9)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                            .background(colors.surfaceRaised)
+                            .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
+                            .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(2.5.dp)
+                                .height(18.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent),
+                        )
                         Text(
-                            text = ClarityStrings.spacesComments,
-                            style = type.bodySmall,
+                            text = quote,
+                            style = type.caption.copy(fontStyle = FontStyle.Italic),
                             color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                    },
-                    textStyle = type.bodySmall.copy(color = colors.textPrimary),
-                    maxLines = 4,
-                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = colors.accent,
-                        unfocusedBorderColor = colors.separator,
-                        focusedContainerColor = colors.surfaceRaised,
-                        unfocusedContainerColor = colors.surfaceRaised,
-                        cursorColor = colors.accent,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-                val canSubmit = discussion.composerText.isNotBlank() && !discussion.isSending
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(if (canSubmit) colors.accent else colors.surfaceRaised)
-                        .border(1.dp, if (canSubmit) colors.accent else colors.separator, CircleShape)
-                        .clickable(enabled = canSubmit, onClick = onSend)
-                        .semantics { contentDescription = ClarityStrings.spacesPollSubmit },
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onClearQuote)
+                                .semantics { contentDescription = ClarityStrings.inspectorClose },
+                        ) {
+                            ClarityIconView(
+                                icon = ClarityIcon.ActionClose,
+                                size = 14.dp,
+                                tint = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    if (discussion.isSending) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.textOnAccent,
-                        )
-                    } else {
-                        ClarityIconView(
-                            icon = ClarityIcon.ComposerSend,
-                            size = 18.dp,
-                            tint = if (canSubmit) colors.textOnAccent else colors.textTertiary,
-                        )
+                    OutlinedTextField(
+                        value = discussion.composerText,
+                        onValueChange = onComposerTextChanged,
+                        placeholder = {
+                            Text(
+                                text = ClarityStrings.spacesComments,
+                                style = type.bodySmall,
+                                color = colors.textSecondary,
+                            )
+                        },
+                        textStyle = type.bodySmall.copy(color = colors.textPrimary),
+                        minLines = 1,
+                        maxLines = 5,
+                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.accent,
+                            unfocusedBorderColor = colors.separator,
+                            focusedContainerColor = colors.surfaceRaised,
+                            unfocusedContainerColor = colors.surfaceRaised,
+                            cursorColor = colors.accent,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    val canSubmit = discussion.composerText.isNotBlank() && !discussion.isSending
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(if (canSubmit) colors.accent else colors.surfaceRaised)
+                            .border(1.dp, if (canSubmit) colors.accent else colors.separator, CircleShape)
+                            .clickable(enabled = canSubmit, onClick = onSend)
+                            .semantics { contentDescription = ClarityStrings.spacesPollSubmit },
+                    ) {
+                        if (discussion.isSending) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.textOnAccent,
+                            )
+                        } else {
+                            ClarityIconView(
+                                icon = ClarityIcon.ComposerSend,
+                                size = 18.dp,
+                                tint = if (canSubmit) colors.textOnAccent else colors.textTertiary,
+                            )
+                        }
                     }
                 }
             }

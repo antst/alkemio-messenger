@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -141,6 +142,10 @@ fun MemoEditorScreen(
     isTablet: Boolean,
     onClose: () -> Unit,
     onPopout: (() -> Unit)? = null,
+    isDocked: Boolean = false,
+    discussionCount: Int? = null,
+    isDiscussionVisible: Boolean = false,
+    onToggleDiscussion: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -160,6 +165,7 @@ fun MemoEditorScreen(
     var activeSegment by remember { mutableIntStateOf(0) }
     var selStart by remember { mutableIntStateOf(0) }
     var selEnd by remember { mutableIntStateOf(0) }
+    var isEditorFocused by remember(memo.documentId) { mutableStateOf(false) }
 
     fun handleBackOrClose() {
         if (memo.closingBlocked) {
@@ -303,35 +309,37 @@ fun MemoEditorScreen(
             .imePadding()
             .then(keyModifier),
     ) {
-        // ---- Clarity Header (52 dp tablet / compact mobile) ----
+        // ---- Clarity Header (1-row docked header per §2, or 52 dp full-screen header) ----
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(ClarityLayout.headerHeight.dp)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 10.dp),
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = ::handleBackOrClose),
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.ActionChevronLeft,
-                    size = 18.dp,
-                    tint = colors.textPrimary,
-                    contentDescription = ClarityStrings.inspectorClose,
-                )
+            if (!isDocked) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = ::handleBackOrClose),
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionChevronLeft,
+                        size = 18.dp,
+                        tint = colors.textPrimary,
+                        contentDescription = ClarityStrings.inspectorClose,
+                    )
+                }
             }
 
             if (isTablet) {
                 ClarityIconView(
                     icon = ClarityIcon.DocMemo,
                     size = 16.dp,
-                    tint = colors.accent,
+                    tint = colors.accentText,
                 )
             }
 
@@ -341,7 +349,7 @@ fun MemoEditorScreen(
                         value = renameInput,
                         onValueChange = { renameInput = it },
                         singleLine = true,
-                        textStyle = type.title.copy(color = colors.textPrimary),
+                        textStyle = type.rowTitle.copy(color = colors.textPrimary),
                         cursorBrush = SolidColor(colors.accent),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -352,7 +360,7 @@ fun MemoEditorScreen(
                 } else {
                     Text(
                         text = memo.title,
-                        style = type.title,
+                        style = if (isDocked) type.rowTitle else type.title,
                         color = colors.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -366,7 +374,7 @@ fun MemoEditorScreen(
                         },
                     )
                 }
-                if (isTablet) {
+                if (isTablet && !isDocked) {
                     Text(
                         text = memo.contextLine,
                         style = type.secondary,
@@ -384,7 +392,92 @@ fun MemoEditorScreen(
                         renamingTitle = false
                     },
                 ) {
-                    Text(ClarityStrings.mediaSave, color = colors.accent)
+                    Text(ClarityStrings.mediaSave, color = colors.accentText)
+                }
+            }
+
+            // Presence Stack (up to 3 avatars in docked header & phone, up to 5 in full-screen tablet)
+            val maxAvatars = if (isTablet && !isDocked) 5 else 3
+            val collaborators = memo.snapshot.collaborators
+            if (collaborators.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
+                    collaborators.take(maxAvatars).forEach { col ->
+                        val colColor = parseHexColorOrDefault(col.color, colors.accent)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(colColor)
+                                .border(2.dp, colors.surfaceCanvas, CircleShape),
+                        ) {
+                            Text(
+                                text = collaboratorInitials(col.name),
+                                style = type.badge,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                    if (collaborators.size > maxAvatars) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(colors.surfaceRaised)
+                                .border(2.dp, colors.surfaceCanvas, CircleShape),
+                        ) {
+                            Text(
+                                text = "+${collaborators.size - maxAvatars}",
+                                style = type.badge,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Status Pill (ADR-0014)
+            MemoStatusPill(memo = memo, showLabel = isTablet)
+
+            // Attached Discussion (n) toggle stays in the Memo header at every width (§2)
+            if (onToggleDiscussion != null) {
+                val discLabel = if (discussionCount != null && discussionCount > 0) {
+                    "${ClarityStrings.spacesDiscussion} ($discussionCount)"
+                } else {
+                    ClarityStrings.spacesDiscussion
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(onClick = onToggleDiscussion),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (isDiscussionVisible) colors.surfaceSelected else colors.surfaceRaised)
+                            .border(
+                                1.dp,
+                                if (isDiscussionVisible) colors.accent else colors.separator,
+                                CircleShape,
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.SpacesDiscussion,
+                            size = 14.dp,
+                            tint = if (isDiscussionVisible) colors.accentText else colors.textSecondary,
+                        )
+                        Text(
+                            text = discLabel,
+                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isDiscussionVisible) colors.accentText else colors.textPrimary,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 
@@ -405,55 +498,11 @@ fun MemoEditorScreen(
                 }
             }
 
-            // Presence Stack (3 max on phone, 5 max on tablet)
-            val maxAvatars = if (isTablet) 5 else 3
-            val collaborators = memo.snapshot.collaborators
-            if (collaborators.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
-                    collaborators.take(maxAvatars).forEach { col ->
-                        val colColor = parseHexColorOrDefault(col.color, colors.accent)
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(colColor)
-                                .border(2.dp, colors.surfaceCanvas, CircleShape),
-                        ) {
-                            Text(
-                                text = collaboratorInitials(col.name),
-                                style = type.badge,
-                                color = Color.White,
-                            )
-                        }
-                    }
-                    if (collaborators.size > maxAvatars) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(colors.surfaceRaised)
-                                .border(2.dp, colors.surfaceCanvas, CircleShape),
-                        ) {
-                            Text(
-                                text = "+${collaborators.size - maxAvatars}",
-                                style = type.badge,
-                                color = colors.textSecondary,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Status Pill (icon + label on tablet, icon-only on phone; textSecondary >= 4.5:1)
-            MemoStatusPill(memo = memo, showLabel = isTablet)
-
             Box {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable { showOverflowMenu = true },
                 ) {
@@ -514,6 +563,23 @@ fun MemoEditorScreen(
                             showOverflowMenu = false
                             showFindBar = !showFindBar
                         },
+                    )
+                }
+            }
+
+            if (isDocked) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = ::handleBackOrClose),
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionClose,
+                        size = 17.dp,
+                        tint = colors.textSecondary,
+                        contentDescription = ClarityStrings.inspectorClose,
                     )
                 }
             }
@@ -644,10 +710,10 @@ fun MemoEditorScreen(
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
                     .padding(
-                        top = if (isTablet && memo.status.editable) 64.dp else 16.dp,
+                        top = if (isTablet && memo.status.editable && isEditorFocused) 64.dp else 16.dp,
                         bottom = 40.dp,
-                        start = if (isTablet) 32.dp else 16.dp,
-                        end = if (isTablet) 32.dp else 16.dp,
+                        start = if (isTablet) 24.dp else 16.dp,
+                        end = if (isTablet) 24.dp else 16.dp,
                     ),
             ) {
                 Column(
@@ -705,6 +771,7 @@ fun MemoEditorScreen(
                                             clientEditSeq = editSeq,
                                         )
                                     },
+                                    onFocusChanged = { focused -> isEditorFocused = focused },
                                 )
                             }
                             is MemoSegment.Table -> {
@@ -735,8 +802,8 @@ fun MemoEditorScreen(
                 }
             }
 
-            // Tablet Floating Formatting Palette (Clarity single-bar rule, 8 dp below header)
-            if (isTablet && memo.status.editable) {
+            // Tablet Floating Formatting Palette appears ONLY while editor has focus (§2)
+            if (isTablet && memo.status.editable && isEditorFocused) {
                 Surface(
                     shape = RoundedCornerShape(ClarityRadius.r14.dp),
                     color = colors.surfaceOverlay,
@@ -1270,6 +1337,7 @@ private fun NativeFlowMirrorEditText(
     collaborators: List<Collaborator>,
     onSelectionChanged: (Int, Int) -> Unit,
     onTextEdit: (Int, Int, String, ULong, String, Long) -> Unit,
+    onFocusChanged: (Boolean) -> Unit = {},
 ) {
     val density = LocalDensity.current.density
     val displayText = remember(flow.text) { stripTrailingNewlineForDisplay(flow.text) }
@@ -1295,6 +1363,7 @@ private fun NativeFlowMirrorEditText(
                 isFocusable = editable
                 isFocusableInTouchMode = editable
                 isCursorVisible = editable
+                setOnFocusChangeListener { _, hasFocus -> onFocusChanged(hasFocus) }
                 applyAuthoritativeSnapshot(styled, displayText, revision, resyncNonce)
                 bridge.appliedPalette = palette
             }

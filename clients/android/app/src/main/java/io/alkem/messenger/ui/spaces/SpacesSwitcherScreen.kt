@@ -202,33 +202,46 @@ fun SpacesSwitcherScreen(
                         item(key = "spacer-after-pinned") { Spacer(Modifier.height(6.dp)) }
                     }
 
-                    // Section 3: All my Spaces
-                    item(key = "section-all-spaces") {
-                        SwitcherSectionHeader(title = ClarityStrings.spacesAllMySpaces)
+                    // Section 3: Other Spaces (deduplicated against Pinned) or All my Spaces when there are no pins (§3.5)
+                    val remainingSpaces = if (pinned.isNotEmpty()) {
+                        uiState.spaces.filterNot { it.isPinnedLocal }
+                    } else {
+                        uiState.spaces
                     }
-                    if (uiState.spaces.isEmpty()) {
-                        item(key = "spaces-empty") {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 28.dp),
-                            ) {
-                                Text(
-                                    text = ClarityStrings.spacesEmptyList,
-                                    style = type.secondary,
-                                    color = colors.textSecondary,
+                    if (remainingSpaces.isNotEmpty() || pinned.isEmpty()) {
+                        item(key = "section-all-spaces") {
+                            SwitcherSectionHeader(
+                                title = if (pinned.isNotEmpty()) {
+                                    ClarityStrings.spacesOtherSpaces
+                                } else {
+                                    ClarityStrings.spacesAllMySpaces
+                                },
+                            )
+                        }
+                        if (remainingSpaces.isEmpty()) {
+                            item(key = "spaces-empty") {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 28.dp),
+                                ) {
+                                    Text(
+                                        text = ClarityStrings.spacesEmptyList,
+                                        style = type.secondary,
+                                        color = colors.textSecondary,
+                                    )
+                                }
+                            }
+                        } else {
+                            items(items = remainingSpaces, key = { "all-${it.id}" }) { space ->
+                                SpaceSwitcherRow(
+                                    space = space,
+                                    isSelected = uiState.activeSpaceLensId == space.id,
+                                    onClick = { onSelectSpace(space.id) },
+                                    onTogglePin = { onTogglePinSpace(space.id) },
                                 )
                             }
-                        }
-                    } else {
-                        items(items = uiState.spaces, key = { "all-${it.id}" }) { space ->
-                            SpaceSwitcherRow(
-                                space = space,
-                                isSelected = uiState.activeSpaceLensId == space.id,
-                                onClick = { onSelectSpace(space.id) },
-                                onTogglePin = { onTogglePinSpace(space.id) },
-                            )
                         }
                     }
                 }

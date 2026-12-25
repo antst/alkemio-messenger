@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -25,6 +26,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -48,8 +51,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
+import io.alkem.messenger.core.formatOpenInSpaceLabel
 import io.alkem.messenger.design.ClarityAvatar
-import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityLayout
@@ -59,19 +62,23 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatDatePill
 import io.alkem.messenger.design.formatMessageTime
+import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.ui.timeline.LinkifiedText
 import kotlinx.coroutines.delay
-import java.net.URI
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 import uniffi.alkemio_ffi.FfiPostItem
+import java.net.URI
 
 /**
- * ADR-0016 Activity Detail Canvas:
- * - Wide Tablet (`>= 840 dp`): owns Column 3 (centered `680 dp` max reading measure).
- * - Medium (`600–839 dp`): slides over the Activity list with a Back/Close button.
- * - Phone (`< 600 dp`): full-screen pushed Activity Detail with a Back button.
+ * Activity Detail Canvas & Queue Reader (`docs/SPACES-UX-CONCEPT.md` §3.4, `WP-M7-1e`):
+ * - Queue Reader shows `Needs you · 2 / 3` + ONE button (`Next`, becoming `Done` on the last item).
+ *   On Phone (`showBackButton = true`), that single button lives in the bottom thumb bar!
+ * - Detail CTA hierarchy:
+ *   1. Item action first (`Accept`/`Decline`, Poll `Submit`, `Comments`, or native Document/Chat).
+ *   2. `Open in <Space>` primary navigation (filled when no item action applies, tonal otherwise).
+ *   3. `Open in browser ↗` strictly inside `⋯` overflow menu (NEVER a filled primary button!).
  */
 @Composable
 fun ActivityDetailCanvas(
@@ -99,6 +106,12 @@ fun ActivityDetailCanvas(
     val type = ClarityTheme.typography
     val selected = uiState.selectedNotification
     val queueItems = uiState.activityBriefing.needsYouQueue
+    val inQueue = uiState.activityQueueActive && queueItems.isNotEmpty()
+    val queuePos = (uiState.activityQueueIndex + 1).coerceIn(1, queueItems.size.coerceAtLeast(1))
+    val isLastQueueItem = uiState.activityQueueIndex >= queueItems.lastIndex
+    val queueHeaderLabel = ClarityStrings.activityQueueHeader
+        .replace("{current}", queuePos.toString())
+        .replace("{total}", queueItems.size.toString())
 
     Column(
         modifier = modifier
@@ -120,17 +133,20 @@ fun ActivityDetailCanvas(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable(onClick = onBack)
+                        .clickable {
+                            if (inQueue) onExitQueue()
+                            onBack()
+                        }
                         .semantics { contentDescription = "Back" },
                 ) {
                     ClarityIconView(
                         icon = ClarityIcon.ActionChevronLeft,
                         size = 20.dp,
-                        tint = colors.accent,
+                        tint = colors.accentText,
                     )
                 }
                 Text(
-                    text = ClarityStrings.navActivity,
+                    text = if (inQueue) queueHeaderLabel else ClarityStrings.navActivity,
                     style = type.rowTitle,
                     color = colors.textPrimary,
                     maxLines = 1,
@@ -139,65 +155,37 @@ fun ActivityDetailCanvas(
                 )
             }
             HorizontalDivider(color = colors.separator)
-        }
-
-        if (uiState.activityQueueActive && queueItems.isNotEmpty()) {
+        } else if (inQueue) {
+            // Tablet/Desktop Queue Reader Header: `Needs you · 2 / 3` + ONE button (`Next` -> `Done`, §3.4)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceSidebar)
                     .padding(horizontal = ClaritySpace.s16.dp, vertical = 4.dp),
             ) {
                 Text(
-                    text = "${ClarityStrings.activityNeedsYou} · ${(uiState.activityQueueIndex + 1).coerceAtMost(queueItems.size)}/${queueItems.size}",
+                    text = queueHeaderLabel,
                     style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.accent,
+                    color = colors.accentText,
                     modifier = Modifier.weight(1f),
                 )
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable(onClick = onQueueDone),
+                        .clickable { if (isLastQueueItem) onQueueDone() else onQueueNext() },
                 ) {
                     Text(
-                        text = ClarityStrings.activityQueueDone,
+                        text = if (isLastQueueItem) ClarityStrings.activityQueueDone else ClarityStrings.activityQueueNext,
                         style = type.caption.copy(fontWeight = FontWeight.SemiBold),
                         color = colors.textOnAccent,
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(colors.accent)
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
                     )
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable(onClick = onQueueNext),
-                ) {
-                    Text(
-                        text = ClarityStrings.activityQueueNext,
-                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.textPrimary,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceRaised)
-                            .border(1.dp, colors.separator, CircleShape)
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                    )
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onExitQueue)
-                        .semantics { contentDescription = ClarityStrings.inspectorClose },
-                ) {
-                    ClarityIconView(icon = ClarityIcon.ActionClose, size = 15.dp, tint = colors.textSecondary)
                 }
             }
             HorizontalDivider(color = colors.separator)
@@ -206,7 +194,7 @@ fun ActivityDetailCanvas(
         if (selected == null) {
             ActivityEmptyDetailState(
                 hasAnyNotifications = uiState.alkemioNotifications.isNotEmpty(),
-                unreadCount = uiState.alkemioNotificationsUnreadCount.toInt(),
+                unreadCount = uiState.activityBadgeCount.toInt(),
                 onMarkAllRead = onMarkAllRead,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
@@ -267,6 +255,34 @@ fun ActivityDetailCanvas(
                 )
             }
         }
+
+        // Phone Queue Reader bottom thumb bar: ONE button (`Next` -> `Done`, §3.1 #2, §3.4)
+        if (showBackButton && inQueue) {
+            HorizontalDivider(color = colors.separator)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceCanvas)
+                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
+            ) {
+                Button(
+                    onClick = { if (isLastQueueItem) onQueueDone() else onQueueNext() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.textOnAccent,
+                    ),
+                    shape = CircleShape,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = if (isLastQueueItem) ClarityStrings.activityQueueDone else ClarityStrings.activityQueueNext,
+                        style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -297,11 +313,7 @@ private fun ActivityEmptyDetailState(
                     .background(colors.surfaceRaised)
                     .border(1.dp, colors.separator, CircleShape),
             ) {
-                ClarityIconView(
-                    icon = ClarityIcon.NavActivity,
-                    size = 24.dp,
-                    tint = colors.accent,
-                )
+                ClarityIconView(icon = ClarityIcon.NavActivity, size = 24.dp, tint = colors.accentText)
             }
 
             Text(
@@ -350,7 +362,7 @@ private fun ActivityEmptyDetailState(
                     Text(
                         text = ClarityStrings.feedMarkAllRead,
                         style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.accent,
+                        color = colors.accentText,
                     )
                 }
             }
@@ -388,6 +400,7 @@ private fun ActivityDetailCard(
     val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
 
     var copiedLink by remember(item.id) { mutableStateOf(false) }
+    var showOverflowMenu by remember(item.id) { mutableStateOf(false) }
     LaunchedEffect(copiedLink) {
         if (copiedLink) {
             delay(1800L)
@@ -399,7 +412,16 @@ private fun ActivityDetailCard(
     val externalUrl = (docTarget?.url ?: item.browserUrl)
         ?.trim()
         ?.takeIf { isSafeHttpUrl(it) }
-    val kindLabel = notificationKindLabel(item)
+    val commentRoomId = item.targetRoomId?.takeIf { it.isNotBlank() }
+    val commentMsgId = item.targetMessageId?.takeIf { it.isNotBlank() }
+    val targetSpaceId = item.targetSpaceId?.takeIf { it.isNotBlank() }
+    val openInSpaceLabel = formatOpenInSpaceLabel(item.targetSpaceName)
+
+    val hasItemAction = showSpaceInviteActions ||
+        inlinePollPost?.poll != null ||
+        (commentRoomId != null && commentMsgId != null) ||
+        docTarget != null ||
+        chatRoomId != null
 
     Column(
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -409,7 +431,7 @@ private fun ActivityDetailCard(
             .border(1.dp, colors.separator, cardShape)
             .padding(ClaritySpace.s20.dp),
     ) {
-        // Actor header + Read/Unread & Kind pills
+        // Actor header + Status + `⋯` overflow menu (hosts `Open in browser ↗`, `Copy link`, `Mark read/unread`)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -433,52 +455,101 @@ private fun ActivityDetailCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val subtitle = listOfNotNull(
+                    item.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() && !it.equals("Spaces", ignoreCase = true) },
+                    "${formatDatePill(item.createdAtMs)} · ${formatMessageTime(item.createdAtMs)}",
+                ).joinToString(" · ")
                 Text(
-                    text = "${formatDatePill(item.createdAtMs)} · ${formatMessageTime(item.createdAtMs)}",
+                    text = subtitle,
                     style = type.caption,
                     color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = kindLabel,
-                    style = type.badge,
-                    color = colors.textSecondary,
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(colors.surfaceCanvas)
-                        .border(1.dp, colors.separator, CircleShape)
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(if (item.isRead) colors.surfaceCanvas else colors.surfaceSelected)
-                        .border(
-                            width = 1.dp,
-                            color = if (item.isRead) colors.separator else colors.accent.copy(alpha = 0.55f),
-                            shape = CircleShape,
-                        )
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                        .clickable { showOverflowMenu = true }
+                        .semantics { contentDescription = ClarityStrings.timelineMoreActions },
                 ) {
-                    if (!item.isRead) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(colors.accent),
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionMore,
+                        size = 18.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false },
+                    containerColor = colors.surfaceOverlay,
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (item.isRead) ClarityStrings.feedMarkUnread else ClarityStrings.feedMarkRead,
+                                style = type.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            ClarityIconView(
+                                icon = if (item.isRead) ClarityIcon.NavActivity else ClarityIcon.ActionCheck,
+                                size = 15.dp,
+                                tint = colors.textSecondary,
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onToggleRead()
+                        },
+                    )
+                    if (externalUrl != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "${ClarityStrings.feedOpenInBrowserAction} ↗",
+                                    style = type.bodySmall,
+                                    color = colors.textPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                ClarityIconView(
+                                    icon = ClarityIcon.MessageExternalLink,
+                                    size = 15.dp,
+                                    tint = colors.textSecondary,
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenInBrowser(externalUrl)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (copiedLink) "Copied" else ClarityStrings.feedCopyLink,
+                                    style = type.bodySmall,
+                                    color = colors.textPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                ClarityIconView(
+                                    icon = if (copiedLink) ClarityIcon.ActionCheck else ClarityIcon.MessageLink,
+                                    size = 15.dp,
+                                    tint = colors.textSecondary,
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                clipboard.setText(AnnotatedString(externalUrl))
+                                copiedLink = true
+                            },
                         )
                     }
-                    Text(
-                        text = if (item.isRead) ClarityStrings.feedStatusRead else ClarityStrings.feedStatusUnread,
-                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (item.isRead) colors.textSecondary else colors.textPrimary,
-                    )
                 }
             }
         }
@@ -504,44 +575,7 @@ private fun ActivityDetailCard(
             }
         }
 
-        val commentRoomId = item.targetRoomId?.takeIf { it.isNotBlank() }
-        val commentMsgId = item.targetMessageId?.takeIf { it.isNotBlank() }
-        val targetSpaceId = item.targetSpaceId?.takeIf { it.isNotBlank() }
-
-        // Contextual hint ONLY when no native Space/Comment/Document/Chat target is available
-        val hintText = when {
-            docTarget == null &&
-                chatRoomId == null &&
-                commentRoomId == null &&
-                targetSpaceId == null &&
-                externalUrl != null -> ClarityStrings.feedSpaceBrowserHint
-            else -> null
-        }
-        if (hintText != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                    .background(colors.surfaceCanvas)
-                    .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.MessageInfo,
-                    size = 16.dp,
-                    tint = colors.accent,
-                )
-                Text(
-                    text = hintText,
-                    style = type.secondary,
-                    color = colors.textSecondary,
-                )
-            }
-        }
-
-        // Inline Poll card when notification targets an open Poll
+        // Live Poll Ballot (on Tablet, ONLY rendered here in the detail pane — zero duplicate Submit!)
         if (inlinePollPost?.poll != null) {
             PollCardModule(
                 poll = inlinePollPost.poll!!,
@@ -553,7 +587,10 @@ private fun ActivityDetailCard(
             )
         }
 
-        // Primary & Secondary Target Actions
+        // Strict Detail CTA Order (§3.4):
+        // 1. Item action first (`Accept`/`Decline`, `Comments`, or native Document/Chat)
+        // 2. `Open in <Space>` primary navigation (filled when no item action applies, tonal otherwise)
+        // 3. `Open in browser ↗` lives strictly in `⋯` overflow above — NEVER filled!
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -594,21 +631,11 @@ private fun ActivityDetailCard(
                         contentColor = colors.textOnAccent,
                     ),
                     shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     ClarityIconView(icon = ClarityIcon.SpacesDiscussion, size = 16.dp, tint = colors.textOnAccent)
                     Spacer(Modifier.width(8.dp))
                     Text(text = ClarityStrings.spacesComments, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                }
-            }
-
-            if (targetSpaceId != null && docTarget == null) {
-                OutlinedButton(
-                    onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
-                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                ) {
-                    ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.accent)
-                    Spacer(Modifier.width(6.dp))
-                    Text(text = ClarityStrings.spacesOpenInSpace, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
             }
 
@@ -621,20 +648,11 @@ private fun ActivityDetailCard(
                             contentColor = colors.textOnAccent,
                         ),
                         shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         ClarityIconView(icon = ClarityIcon.DocPopOut, size = 16.dp, tint = colors.textOnAccent)
                         Spacer(Modifier.width(8.dp))
                         Text(text = ClarityStrings.feedOpenMemo, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
-                    if (externalUrl != null) {
-                        OutlinedButton(
-                            onClick = { onOpenInBrowser(externalUrl) },
-                            shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        ) {
-                            ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.textPrimary)
-                            Spacer(Modifier.width(6.dp))
-                            Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall, color = colors.textPrimary)
-                        }
                     }
                 }
                 docTarget != null && docTarget.kind == DocumentKind.WHITEBOARD -> {
@@ -645,20 +663,11 @@ private fun ActivityDetailCard(
                             contentColor = colors.textOnAccent,
                         ),
                         shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         ClarityIconView(icon = ClarityIcon.DocWhiteboard, size = 16.dp, tint = colors.textOnAccent)
                         Spacer(Modifier.width(8.dp))
                         Text(text = ClarityStrings.feedOpenWhiteboard, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
-                    if (externalUrl != null) {
-                        OutlinedButton(
-                            onClick = { onOpenInBrowser(externalUrl) },
-                            shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        ) {
-                            ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.textPrimary)
-                            Spacer(Modifier.width(6.dp))
-                            Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall, color = colors.textPrimary)
-                        }
                     }
                 }
                 docTarget != null && docTarget.kind in setOf(
@@ -680,20 +689,11 @@ private fun ActivityDetailCard(
                             contentColor = colors.textOnAccent,
                         ),
                         shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         ClarityIconView(icon = officeIcon, size = 16.dp, tint = colors.textOnAccent)
                         Spacer(Modifier.width(8.dp))
                         Text(text = ClarityStrings.officeOpenDocument, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
-                    if (externalUrl != null) {
-                        OutlinedButton(
-                            onClick = { onOpenInBrowser(externalUrl) },
-                            shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        ) {
-                            ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.textPrimary)
-                            Spacer(Modifier.width(6.dp))
-                            Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall, color = colors.textPrimary)
-                        }
                     }
                 }
                 docTarget != null && docTarget.kind == DocumentKind.PDF -> {
@@ -704,20 +704,11 @@ private fun ActivityDetailCard(
                             contentColor = colors.textOnAccent,
                         ),
                         shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         ClarityIconView(icon = ClarityIcon.ComposerFile, size = 16.dp, tint = colors.textOnAccent)
                         Spacer(Modifier.width(8.dp))
                         Text(text = ClarityStrings.pdfOpenDocument, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
-                    if (externalUrl != null) {
-                        OutlinedButton(
-                            onClick = { onOpenInBrowser(externalUrl) },
-                            shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        ) {
-                            ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.textPrimary)
-                            Spacer(Modifier.width(6.dp))
-                            Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall, color = colors.textPrimary)
-                        }
                     }
                 }
                 chatRoomId != null -> {
@@ -728,114 +719,73 @@ private fun ActivityDetailCard(
                             contentColor = colors.textOnAccent,
                         ),
                         shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         ClarityIconView(icon = ClarityIcon.NavChats, size = 16.dp, tint = colors.textOnAccent)
                         Spacer(Modifier.width(8.dp))
                         Text(text = ClarityStrings.feedOpenChat, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
                     }
                 }
-                externalUrl != null -> {
+            }
+
+            // Primary Space Navigation: `Open in <Space>` — filled when no item action applies, tonal otherwise!
+            if (targetSpaceId != null) {
+                if (!hasItemAction) {
                     Button(
-                        onClick = {
-                            onOpenInBrowser(externalUrl)
-                            // Note: onOpenInBrowser handles mark-read + Custom Tabs launch
-                        },
+                        onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accent,
                             contentColor = colors.textOnAccent,
                         ),
                         shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 16.dp, tint = colors.textOnAccent)
-                        Spacer(Modifier.width(8.dp))
-                        Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                        ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.textOnAccent)
+                        Spacer(Modifier.width(6.dp))
+                        Text(text = openInSpaceLabel, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                    }
+                } else {
+                    Button(
+                        onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.surfaceSelected,
+                            contentColor = colors.accentText,
+                        ),
+                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(ClarityRadius.r10.dp)),
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.accentText)
+                        Spacer(Modifier.width(6.dp))
+                        Text(text = openInSpaceLabel, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
                     }
                 }
             }
         }
-
-        HorizontalDivider(color = colors.separator)
-
-        // Utility Row: Mark as unread/read + Copy link (48 dp minimum touch targets)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                    .clickable(onClick = onToggleRead)
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-            ) {
-                ClarityIconView(
-                    icon = if (item.isRead) ClarityIcon.NavActivity else ClarityIcon.ActionCheck,
-                    size = 16.dp,
-                    tint = colors.accent,
-                )
-                Text(
-                    text = if (item.isRead) ClarityStrings.feedMarkUnread else ClarityStrings.feedMarkRead,
-                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.accent,
-                )
-            }
-
-            if (externalUrl != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                        .clickable {
-                            clipboard.setText(AnnotatedString(externalUrl))
-                            copiedLink = true
-                        }
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
-                ) {
-                    ClarityIconView(
-                        icon = if (copiedLink) ClarityIcon.ActionCheck else ClarityIcon.MessageLink,
-                        size = 16.dp,
-                        tint = if (copiedLink) colors.success else colors.textSecondary,
-                    )
-                    Text(
-                        text = if (copiedLink) "Copied" else ClarityStrings.feedCopyLink,
-                        style = type.caption.copy(fontWeight = FontWeight.Medium),
-                        color = if (copiedLink) colors.success else colors.textSecondary,
-                    )
-                }
-            }
-        }
     }
 }
 
-internal fun notificationKindLabel(item: FfiAlkemioNotificationItem): String {
-    val docTarget = item.documentTarget
-    return when {
-        docTarget?.kind == DocumentKind.MEMO -> ClarityStrings.feedKindMemo
-        docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
-        docTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
-        docTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
-        docTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
-        docTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityStrings.officeTypeText
-        docTarget?.kind == DocumentKind.PDF -> ClarityStrings.pdfKindLabel
-        item.kind.contains("invit", ignoreCase = true) || item.category.contains("invit", ignoreCase = true) ->
-            ClarityStrings.feedKindInvitation
-        item.kind.contains("mention", ignoreCase = true) || item.category.contains("mention", ignoreCase = true) ->
-            ClarityStrings.feedKindMention
-        item.category.contains("space", ignoreCase = true) || item.category.contains("post", ignoreCase = true) ->
-            ClarityStrings.feedKindSpace
-        else -> ClarityStrings.feedKindUpdate
-    }
+internal fun notificationKindLabel(item: FfiAlkemioNotificationItem): String = when {
+    item.documentTarget?.kind == DocumentKind.MEMO -> ClarityStrings.feedKindMemo
+    item.documentTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
+    item.documentTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
+    item.documentTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
+    item.documentTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
+    item.documentTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityStrings.officeTypeText
+    item.documentTarget?.kind == DocumentKind.PDF -> ClarityStrings.pdfKindLabel
+    item.kind.contains("mention", ignoreCase = true) -> ClarityStrings.feedKindMention
+    item.kind.contains("invit", ignoreCase = true) -> ClarityStrings.feedKindInvitation
+    item.kind.contains("comment", ignoreCase = true) -> ClarityStrings.spacesComments
+    item.kind.contains("reply", ignoreCase = true) -> ClarityStrings.spacesComments
+    item.kind.contains("post", ignoreCase = true) -> ClarityStrings.spacesScopePosts
+    else -> ClarityStrings.feedKindUpdate
 }
 
-/** Validates that a notification URL is a safe `http://` or `https://` URL before offering Copy Link or Browser open. */
-internal fun isSafeHttpUrl(rawUrl: String?): Boolean {
-    val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
-    val scheme = uri.scheme?.lowercase() ?: return false
-    return (scheme == "https" || scheme == "http") && !uri.host.isNullOrBlank()
+internal fun isSafeHttpUrl(raw: String?): Boolean {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return false
+    val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return false
+    val scheme = parsed.scheme?.lowercase() ?: return false
+    return (scheme == "https" || scheme == "http") && !parsed.host.isNullOrBlank()
 }

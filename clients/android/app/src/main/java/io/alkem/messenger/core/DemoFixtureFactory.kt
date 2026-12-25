@@ -1010,6 +1010,8 @@ object DemoFixtureFactory {
                 title = "Climate Lab Policy Sprint",
                 url = "https://example.org/climate-lab/collaboration/policy-sprint",
             ),
+            targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
         FfiAlkemioNotificationItem(
@@ -1031,6 +1033,8 @@ object DemoFixtureFactory {
                 title = "Clarity Mobile System Map",
                 url = "https://example.org/design-systems/collaboration/system-map",
             ),
+            targetSpaceId = "space-cities-hub",
+            targetSpaceName = "European Cities Hub",
             briefingSection = FfiActivityBriefingSection.MOVED,
         ),
         FfiAlkemioNotificationItem(
@@ -1050,6 +1054,7 @@ object DemoFixtureFactory {
             targetRoomId = "room-post-comments",
             targetMessageId = "disc-m2",
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             targetPostId = DEMO_POST_CALLOUT_1_ID,
             briefingSection = FfiActivityBriefingSection.EARLIER,
         ),
@@ -1068,6 +1073,7 @@ object DemoFixtureFactory {
             browserUrl = "https://example.org/spaces/open-energy",
             documentTarget = null,
             targetSpaceId = "space-open-energy",
+            targetSpaceName = "Open Energy Transition",
             targetRequestId = DEMO_REQ_OPEN_ENERGY_1_ID,
             invitationAction = FfiInvitationAction(
                 requestId = DEMO_REQ_OPEN_ENERGY_1_ID,
@@ -1100,6 +1106,7 @@ object DemoFixtureFactory {
             browserUrl = "https://example.org/spaces/climate-lab/posts/q2-workshop-slot",
             documentTarget = null,
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             targetPostId = DEMO_POST_POLL_1_ID,
             briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
@@ -1127,6 +1134,7 @@ object DemoFixtureFactory {
             targetRoomId = "room-post-comments",
             targetMessageId = "disc-m1",
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             targetPostId = DEMO_POST_CALLOUT_1_ID,
             briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
@@ -1147,6 +1155,7 @@ object DemoFixtureFactory {
             targetRoomId = "room-post-comments",
             targetMessageId = "disc-m2",
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             targetPostId = DEMO_POST_CALLOUT_1_ID,
             briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
@@ -1167,6 +1176,7 @@ object DemoFixtureFactory {
             targetRoomId = "room-post-comments",
             targetMessageId = "disc-m2",
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             targetPostId = DEMO_POST_CALLOUT_1_ID,
             briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
@@ -1187,6 +1197,7 @@ object DemoFixtureFactory {
             targetRoomId = "room-doc-discussion",
             targetMessageId = "disc-m1",
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             targetPostId = DEMO_POST_DOC_OFFICE_1_ID,
             briefingSection = FfiActivityBriefingSection.MOVED,
         ),
@@ -1207,6 +1218,7 @@ object DemoFixtureFactory {
             targetRoomId = "room-doc-discussion",
             targetMessageId = "disc-m2",
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             targetPostId = DEMO_POST_DOC_OFFICE_1_ID,
             briefingSection = FfiActivityBriefingSection.MOVED,
         ),
@@ -1225,6 +1237,7 @@ object DemoFixtureFactory {
             browserUrl = "https://example.org/spaces/european-cities-hub",
             documentTarget = null,
             targetSpaceId = "space-cities-hub",
+            targetSpaceName = "European Cities Hub",
             targetRequestId = DEMO_REQ_STILL_OPEN_ID,
             invitationAction = FfiInvitationAction(
                 requestId = DEMO_REQ_STILL_OPEN_ID,
@@ -1261,6 +1274,7 @@ object DemoFixtureFactory {
                 discussionRoomId = "room-doc-discussion",
             ),
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
         ),
         FfiAlkemioNotificationItem(
@@ -1284,6 +1298,7 @@ object DemoFixtureFactory {
                 discussionRoomId = "room-doc-discussion",
             ),
             targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
             briefingSection = FfiActivityBriefingSection.MOVED,
         ),
     ) + notifications()
@@ -1319,9 +1334,9 @@ object DemoFixtureFactory {
         val p6 = "Validate adaptive reading measure on phone and tablet"
         val p7 = "Verify hardware Ctrl chords and IME composition sync"
         val p8 = "Confirm Light and Dark Visual QA screenshots"
-        val p9 = "Notes & commands"
+        val p9 = "Shared telemetry & checkpoints"
         val p10 = "Shared decisions stay grounded in real community workflows."
-        val p11 = "./gradlew testDebugUnitTest --warning-mode all"
+        val p11 = "Open telemetry schema v1.4 published for Rotterdam, Utrecht, and Ghent depots."
         // Include trailing `\n` matching Rust `alkemio-collab::memo::flow::append` (`flow.rs:243`).
         val flowText = listOf(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11).joinToString("\n") + "\n"
         var pos = 0u
@@ -1613,6 +1628,7 @@ object DemoFixtureFactory {
             "phone-activity-docs",
             "phone-activity-grouped",
             "phone-activity-grouped-expanded",
+            "phone-activity-earlier",
             -> MobileRootTab.Activity
             "phone-settings" -> MobileRootTab.Settings
             else -> MobileRootTab.Chats
@@ -1660,12 +1676,26 @@ object DemoFixtureFactory {
         val activeSpaceDetail = activeSpaceId?.let { spaceDetail(it) }
         val activeSpacePosts = activeSpaceId?.let { spacePosts(it) } ?: emptyList()
         val activeSpaceMembers = activeSpaceId?.let { spaceMembers(it) } ?: emptyList()
+        val activeSpacePost = when (scene) {
+            "phone-space-review-comments",
+            "phone-space-review-comments-peek",
+            "phone-space-review-comments-full",
+            "tablet-space-review-comments",
+            "tablet-space-lens",
+            -> activeSpacePosts.firstOrNull { it.id == DEMO_POST_CALLOUT_1_ID }
+            "phone-space-poll-selected",
+            "tablet-space-poll-selected",
+            -> activeSpacePosts.firstOrNull { it.id == DEMO_POST_POLL_1_ID }
+            "tablet-space-docked-memo",
+            -> activeSpacePosts.firstOrNull { it.id == "post-doc-memo-1" }
+            else -> null
+        }
         val reviewPost = if (scene == "phone-space-review-comments" ||
             scene == "phone-space-review-comments-peek" ||
             scene == "phone-space-review-comments-full" ||
             scene == "tablet-space-review-comments"
         ) {
-            activeSpacePosts.firstOrNull { it.id == DEMO_POST_CALLOUT_1_ID }
+            activeSpacePost
         } else {
             null
         }
@@ -1691,7 +1721,22 @@ object DemoFixtureFactory {
                 isConnecting = false,
                 timeline = discussionTimeline("room-post-comments"),
                 highlightedMessageId = "disc-m2",
-                composerText = "> Prioritise e-bus charging corridors before winter.\n\n",
+                composerText = "",
+                quotedExcerpt = "Prioritise e-bus charging corridors before winter.",
+                canSend = true,
+                canReact = true,
+                ownerTag = "post",
+            )
+            "tablet-space-docked-memo",
+            -> ActiveDiscussionState(
+                slot = ROOM_INTEREST_SLOT_MAIN,
+                roomId = "room-doc-discussion",
+                kind = FfiRoomKind.COMMENTS,
+                title = "Climate Lab Policy Sprint",
+                isConnecting = false,
+                timeline = discussionTimeline("room-doc-discussion"),
+                highlightedMessageId = null,
+                composerText = "",
                 canSend = true,
                 canReact = true,
                 ownerTag = "post",
@@ -1882,6 +1927,7 @@ object DemoFixtureFactory {
             -> briefingNotifications()
             "phone-activity-grouped",
             "phone-activity-grouped-expanded",
+            "phone-activity-earlier",
             "tablet-activity-grouped",
             -> groupedActivityNotifications()
             "phone-activity-docs",
@@ -1974,6 +2020,7 @@ object DemoFixtureFactory {
             activeCompactTab = selectedTab,
             showTabletActivityFeed = showTabletActivity,
             showTabletSpaces = showTabletSpaces,
+            showTabletSpacesSwitcher = scene == "tablet-spaces-switcher",
             inspectorMode = inspectorMode,
             spaces = demoSpaces,
             continueWorkingItems = demoContinueWorking,
@@ -1982,9 +2029,9 @@ object DemoFixtureFactory {
             activeSpaceMembers = activeSpaceMembers,
             spacePosts = activeSpacePosts,
             showSpaceOutlineSheet = scene == "phone-space-outline" || scene == "tablet-space-outline",
-            activeSpacePost = reviewPost,
+            activeSpacePost = activeSpacePost,
             reviewModeActive = reviewPost != null,
-            reviewModeResponses = reviewPost?.let { postResponses(it.id) } ?: emptyList(),
+            reviewModeResponses = activeSpacePost?.let { postResponses(it.id) } ?: emptyList(),
             pollDraftSelections = pollDrafts,
             activeDiscussion = demoDiscussion,
             showPhoneDiscussionSheet = scene == "phone-space-review-comments" ||
@@ -1998,6 +2045,7 @@ object DemoFixtureFactory {
                 else -> 1
             },
             activityQueueActive = scene == "tablet-activity-briefing",
+            showActivityEarlierScreen = scene == "phone-activity-earlier",
             activityPollsByPostId = activityPolls,
             expandedActivityGroupIds = when (scene) {
                 "phone-activity-grouped-expanded",
@@ -2403,7 +2451,14 @@ object DemoFixtureFactory {
                 updatedAtMs = BASE_TS_MS - 5_400_000L,
                 reactionTotal = 5u,
                 myReactionEmoji = null,
-                room = null,
+                room = FfiPostRoomRef(
+                    id = "room-doc-discussion",
+                    kind = FfiRoomKind.COMMENTS,
+                    messageCount = 2u,
+                    lastMessageAtMs = BASE_TS_MS - 1_500_000L,
+                    canCreateMessage = true,
+                    canReact = true,
+                ),
                 can = defaultCan,
                 document = FfiSpaceDocumentSummary(
                     id = "doc-memo-policy",
@@ -2419,6 +2474,102 @@ object DemoFixtureFactory {
                 poll = null,
                 event = null,
                 link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+            FfiPostItem(
+                id = "post-doc-pdf-1",
+                spaceId = spaceId,
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "climate-lab-charter-2026",
+                url = "https://example.org/spaces/climate-lab/posts/charter-pdf",
+                title = "Climate Lab Charter 2026",
+                tagline = "Signed municipal decarbonisation milestones and shared technical annexes.",
+                description = "Read the 2026 Charter PDF and leave review notes in attached Discussion.",
+                tags = listOf("Charter", "PDF"),
+                sortOrder = 5,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.DOCUMENT,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = true,
+                author = lead,
+                createdAtMs = BASE_TS_MS - 38_000_000L,
+                updatedAtMs = BASE_TS_MS - 7_200_000L,
+                reactionTotal = 7u,
+                myReactionEmoji = null,
+                room = FfiPostRoomRef(
+                    id = "room-doc-discussion",
+                    kind = FfiRoomKind.COMMENTS,
+                    messageCount = 2u,
+                    lastMessageAtMs = BASE_TS_MS - 3_600_000L,
+                    canCreateMessage = true,
+                    canReact = true,
+                ),
+                can = defaultCan,
+                document = FfiSpaceDocumentSummary(
+                    id = "doc-pdf-charter",
+                    docType = DocumentKind.PDF,
+                    engine = "pdf",
+                    title = "Climate Lab Charter 2026.pdf",
+                    url = "https://example.org/spaces/climate-lab/posts/charter-pdf",
+                    previewUrl = null,
+                    canRead = true,
+                    canEdit = false,
+                    updatedAtMs = BASE_TS_MS - 7_200_000L,
+                ),
+                poll = null,
+                event = null,
+                link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+            FfiPostItem(
+                id = "post-grid-criteria-1",
+                spaceId = spaceId,
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "depot-grid-interconnect-criteria",
+                url = "https://example.org/spaces/climate-lab/posts/depot-grid-interconnect-criteria",
+                title = "Depot Grid-Interconnect Criteria",
+                tagline = "Technical checklist for sub-station capacity and off-peak tariff alignment.",
+                description = "Shared criteria across 18 articulated e-bus corridors ahead of Stage 3 procurement.",
+                tags = listOf("Grid", "Criteria"),
+                sortOrder = 6,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.TEXT,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = true,
+                author = sofia,
+                createdAtMs = BASE_TS_MS - 44_000_000L,
+                updatedAtMs = BASE_TS_MS - 9_600_000L,
+                reactionTotal = 4u,
+                myReactionEmoji = null,
+                room = FfiPostRoomRef(
+                    id = "room-post-comments",
+                    kind = FfiRoomKind.COMMENTS,
+                    messageCount = 1u,
+                    lastMessageAtMs = BASE_TS_MS - 4_800_000L,
+                    canCreateMessage = true,
+                    canReact = true,
+                ),
+                can = defaultCan,
+                document = null,
+                poll = null,
+                event = null,
+                link = FfiLinkContentView(
+                    url = "https://example.org/climate-lab/grid-interconnect",
+                    title = "Municipal Grid-Interconnect Technical Standard",
+                    description = "EUPL-1.2 reference annex for partner transit authorities.",
+                ),
                 gallery = emptyList(),
                 curatedContributors = emptyList(),
                 curatedSpaces = emptyList(),

@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -232,25 +234,6 @@ fun CollaboraOfficeScreen(
                 }
             }
 
-            // Reload button (48 dp target)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = {
-                        webLoadError = null
-                        onReload()
-                    })
-                    .semantics { contentDescription = ClarityStrings.officeReload },
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.StatusRefresh,
-                    size = 17.dp,
-                    tint = colors.textSecondary,
-                )
-            }
-
             // Open in browser button: ONLY shown when canonical web URL is present (NEVER session.editorUrl!)
             if (safeBrowserUrl != null) {
                 Box(
@@ -265,6 +248,40 @@ fun CollaboraOfficeScreen(
                         icon = ClarityIcon.MessageExternalLink,
                         size = 17.dp,
                         tint = colors.textSecondary,
+                    )
+                }
+            }
+
+            // Overflow menu (`⋯`): manual Reload lives inside `⋯` (§3.5)
+            var showOfficeMoreMenu by remember { mutableStateOf(false) }
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { showOfficeMoreMenu = true }
+                        .semantics { contentDescription = ClarityStrings.timelineMoreActions },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionMore,
+                        size = 18.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+                DropdownMenu(
+                    expanded = showOfficeMoreMenu,
+                    onDismissRequest = { showOfficeMoreMenu = false },
+                    containerColor = colors.surfaceOverlay,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(ClarityStrings.officeReload, style = type.bodySmall, color = colors.textPrimary) },
+                        leadingIcon = { ClarityIconView(icon = ClarityIcon.StatusRefresh, size = 16.dp, tint = colors.textSecondary) },
+                        onClick = {
+                            showOfficeMoreMenu = false
+                            webLoadError = null
+                            onReload()
+                        },
                     )
                 }
             }
@@ -356,11 +373,19 @@ fun CollaboraOfficeScreen(
                                 color = colors.textPrimary,
                             )
                             Text(
-                                text = effectiveError,
-                                style = type.caption,
+                                text = ClarityStrings.officeFallbackUnavailable,
+                                style = type.secondary,
                                 color = colors.textSecondary,
                                 textAlign = TextAlign.Center,
                             )
+                            if (effectiveError != ClarityStrings.officeLoadFailed && effectiveError != ClarityStrings.officeFallbackUnavailable) {
+                                Text(
+                                    text = effectiveError,
+                                    style = type.caption,
+                                    color = colors.textSecondary,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Button(
                                     onClick = {
