@@ -1,18 +1,92 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alkemio_domain::{
-    AlkemioLinkTarget, CachedPdfDocument, ChatFilter, ContinueWorkingItem, DocumentId,
-    DocumentKind, DomainError, DomainResult, LocalUrlClassification, MediaVariant, MessageId,
-    PostItem, PostOrder, PostPage, ResolvedDocumentTarget, RoomId, RoomKind,
-    RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage, SpaceDetail, SpaceLensState,
-    SpaceMemberPage, SpaceSummary, WopiDocumentSession, WorkObjectKind, classify_local_alkemio_url,
-    merge_continue_working_items,
+    AlkemioLinkTarget, AlkemioSearchBucket, AlkemioSearchQuery, CachedPdfDocument, ChatFilter,
+    ContinueWorkingItem, CreateStandaloneDocumentRequest, CreatedPostResult, DocumentId,
+    DocumentKind, DomainError, DomainResult, ForumView, LocalUrlClassification, MediaVariant,
+    MessageId, PostDraftPublishState, PostItem, PostOrder, PostPage, PostReactionSummary,
+    ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage, SpaceActivityItem,
+    SpaceActivityPage, SpaceApplicationAnswer, SpaceApplicationResult, SpaceDetail,
+    SpaceDocumentSummary, SpaceLensState, SpaceLiveContext, SpaceMemberPage, SpacePostDraft,
+    SpaceSummary, UpdatePostRequest, WatchedSpaceRoom, WopiDocumentSession, WorkObjectKind,
+    classify_local_alkemio_url, merge_continue_working_items,
 };
 use uuid::Uuid;
 
-use crate::MessengerEngine;
+use crate::{ActiveRuntime, CoreEvent, CoreEventBus, MessengerEngine};
+
+/// Restores local-only Spaces state on session activation (zero network I/O):
+/// 1. Recovers any post drafts interrupted mid-publish across a crash (`Publishing` -> `Failed`,
+///    never auto-retrying).
+/// 2. Re-acquires persisted `Watch` room interests into named `watch:<roomId>` slots.
+pub(crate) fn restore_local_space_state(
+    rt: &Arc<ActiveRuntime>,
+    next_room_interest_lease: &Arc<AtomicU64>,
+) {
+    let _ = rt.store.recover_interrupted_post_drafts();
+
+    if let Ok(watched) = rt.store.list_watched_space_rooms(None) {
+        let mut slots = rt
+            .room_interest_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut leases = rt
+            .room_interest_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for w in watched {
+            if w.kind.is_conversation() {
+                continue;
+            }
+            let slot_key = format!("watch:{}", w.room_id.0);
+            if slots.contains_key(&slot_key) {
+                continue;
+            }
+            let lease_id = next_room_interest_lease.fetch_add(1, Ordering::Relaxed);
+            rt.matrix.acquire_room_interest(w.room_id, w.kind);
+            leases.insert(lease_id, w.room_id);
+            slots.insert(slot_key, (w.room_id, lease_id));
+        }
+    }
+}
+
+/// Starts targeted visible-context `graphql-transport-ws` live subscriptions alongside Sliding
+/// Sync (`start_sync`). Automatically tears down when `sync_stop_rx` OR `rt.cancel_tx` fires.
+pub(crate) fn start_live_subscriptions(
+    rt: &Arc<ActiveRuntime>,
+    mut sync_stop_rx: tokio::sync::watch::Receiver<bool>,
+    events: CoreEventBus,
+) {
+    let sub_client = rt.graphql.subscription_client();
+    let ctx_rx = rt.live_context_tx.subscribe();
+    let mut rt_cancel_rx = rt.cancel_tx.subscribe();
+    let (merged_stop_tx, merged_stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = sync_stop_rx.wait_for(|&v| v) => {}
+            _ = rt_cancel_rx.wait_for(|&v| v) => {}
+        }
+        let _ = merged_stop_tx.send(true);
+    });
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let rt_weak = Arc::downgrade(rt);
+    let session_epoch = rt.session_epoch;
+    tokio::spawn(async move {
+        sub_client.run(ctx_rx, merged_stop_rx, ev_tx).await;
+    });
+    tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            if rt_weak.upgrade().is_none() {
+                break;
+            }
+            events.send_for_session(session_epoch, CoreEvent::SpaceLiveUpdate(Box::new(ev)));
+        }
+    });
+}
 
 fn activity_to_continue_working(entry: SpaceActivityItem) -> Option<ContinueWorkingItem> {
     let object_id = entry.subject_id?;
@@ -266,6 +340,17 @@ impl MessengerEngine {
         };
         let (evicted_rooms, staged_paths) =
             rt.store.evict_space_local_state(space_id, space_room_ids)?;
+        // Unsubscribe live GraphQL context if it was pinned to the departed Space.
+        {
+            let cur = rt.live_context_tx.borrow().clone();
+            if cur.space_id == Some(space_id) {
+                let _ = rt.live_context_tx.send(SpaceLiveContext {
+                    space_id: None,
+                    post_id: None,
+                    forum_id: cur.forum_id,
+                });
+            }
+        }
         let rooms_evicted = !evicted_rooms.is_empty();
         let rooms_to_release: std::collections::HashSet<RoomId> = evicted_rooms
             .into_iter()
@@ -481,6 +566,31 @@ impl MessengerEngine {
     ) -> DomainResult<Vec<ContinueWorkingItem>> {
         let rt = self.require_runtime().await?;
         let local = rt.store.list_recent_work_items(limit.max(20))?;
+        let spaces_by_id: std::collections::HashMap<Uuid, String> = rt
+            .store
+            .list_cached_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.id, s.display_name))
+            .collect();
+        let post_draft_items: Vec<ContinueWorkingItem> = rt
+            .store
+            .list_post_drafts(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| {
+                !d.title.trim().is_empty() && d.publish_state != PostDraftPublishState::Publishing
+            })
+            .map(|d| ContinueWorkingItem {
+                object_id: d.id,
+                kind: d.kind.to_work_object_kind(d.parent_is_post),
+                title: d.title,
+                space_id: Some(d.space_id),
+                space_title: spaces_by_id.get(&d.space_id).cloned(),
+                is_local_draft: true,
+                touched_at_ms: d.updated_at_ms,
+            })
+            .collect();
         let remote = match rt.graphql.list_activity(None, true, 20, None).await {
             Ok(page) => page
                 .items
@@ -489,8 +599,9 @@ impl MessengerEngine {
                 .collect(),
             Err(_) => Vec::new(),
         };
-        let (drafts, recents): (Vec<_>, Vec<_>) =
+        let (mut drafts, recents): (Vec<_>, Vec<_>) =
             local.into_iter().partition(|item| item.is_local_draft);
+        drafts.extend(post_draft_items);
         Ok(merge_continue_working_items(drafts, recents, remote, limit))
     }
 
@@ -638,6 +749,318 @@ impl MessengerEngine {
             url: target.url,
             discussion_room_id: target.discussion_room_id,
         })
+    }
+
+    // =========================================================================
+    // WP-M7-2: Spaces Phase 2 — Durable Drafts, Confirmed Publish, React,
+    // Watch, Scoped Search, Membership Apply, Platform Forum, Live Context
+    // =========================================================================
+
+    pub fn save_post_draft(&self, mut draft: SpacePostDraft) -> DomainResult<SpacePostDraft> {
+        if draft.id.is_nil() {
+            draft.id = Uuid::new_v4();
+        }
+        // Refuse late autosaves for any draft currently publishing or already confirmed published
+        // so a stale autosave can NEVER overwrite `Publishing` or resurrect a published draft.
+        // Note: `save_post_draft` is synchronous, so it reads the in-memory sets via `try_read()`
+        // (briefly bypassed only during an active session switch write-lock; the SQLite `Publishing`
+        // guard in `upsert_post_draft` still protects live publishes).
+        if let Ok(guard) = self.runtime.try_read()
+            && let Some(rt) = guard.as_ref()
+        {
+            if rt
+                .publishing_draft_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&draft.id)
+            {
+                return Err(DomainError::InvalidConfig(
+                    "cannot save a draft while it is being published".into(),
+                ));
+            }
+            if rt
+                .published_draft_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&draft.id)
+            {
+                return Err(DomainError::InvalidConfig(
+                    "this draft was already published".into(),
+                ));
+            }
+        }
+        // Core owns `publish_state` and `last_error` (`upsert_post_draft` enforces this under lock).
+        draft.publish_state = PostDraftPublishState::Draft;
+        draft.last_error = None;
+        self.require_store()?.upsert_post_draft(&draft)
+    }
+
+    pub fn list_post_drafts(&self, space_id: Option<Uuid>) -> DomainResult<Vec<SpacePostDraft>> {
+        self.require_store()?.list_post_drafts(space_id)
+    }
+
+    pub fn delete_post_draft(&self, draft_id: Uuid) -> DomainResult<bool> {
+        self.require_store()?.delete_post_draft(draft_id)
+    }
+
+    /// Explicitly publishes a durable local post/response draft ONCE on user confirmation.
+    /// - Takes the per-`draft_id` single-flight guard FIRST, then atomically claims the row in
+    ///   SQLite (`Draft | Failed -> Publishing`), eliminating concurrent double-publish races.
+    /// - Tombstones `draft_id` in `published_draft_ids` and deletes the local draft ONLY after
+    ///   confirmed server `BlueprintResult`.
+    /// - On any failure or mid-flight cancellation, transitions the row to `Failed` with an
+    ///   explicit user-review message and NEVER retries automatically in the background.
+    pub async fn publish_post_draft(&self, draft_id: Uuid) -> DomainResult<CreatedPostResult> {
+        let rt = self.require_runtime().await?;
+        {
+            let mut inflight = rt
+                .publishing_draft_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if rt
+                .published_draft_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&draft_id)
+            {
+                return Err(DomainError::InvalidConfig(
+                    "this draft was already published".into(),
+                ));
+            }
+            if !inflight.insert(draft_id) {
+                return Err(DomainError::InvalidConfig(
+                    "this draft is already being published".into(),
+                ));
+            }
+        }
+        struct PublishGuard {
+            set: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+            store: Arc<alkemio_store::LocalStore>,
+            id: Uuid,
+            settled: bool,
+        }
+        impl Drop for PublishGuard {
+            fn drop(&mut self) {
+                if !self.settled {
+                    // Future was cancelled mid-flight before settling: mark Failed with explicit
+                    // warning so user verifies the Space before retrying (never stuck Publishing).
+                    let _ = self.store.set_post_draft_publish_state(
+                        self.id,
+                        PostDraftPublishState::Failed,
+                        Some(
+                            "Publishing was cancelled before confirmation. Check the Space before retrying."
+                                .into(),
+                        ),
+                    );
+                }
+                self.set
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.id);
+            }
+        }
+        let mut guard = PublishGuard {
+            set: Arc::clone(&rt.publishing_draft_ids),
+            store: Arc::clone(&rt.store),
+            id: draft_id,
+            // Start settled so pre-claim read/validation errors NEVER overwrite the draft as
+            // `Failed("Publishing was cancelled...")`. Flip to `false` only after SQLite claim.
+            settled: true,
+        };
+
+        // Validate draft before claiming `Publishing` so invalid inputs fail cleanly in `Draft`.
+        let preview = rt
+            .store
+            .get_post_draft(draft_id)?
+            .ok_or_else(|| DomainError::NotFound("post draft not found".into()))?;
+        alkemio_graphql::AlkemioGraphqlClient::validate_post_draft(&preview)?;
+
+        // Atomically claim the existing non-Publishing row in SQLite.
+        let Some(draft) = rt.store.try_claim_post_draft_for_publish(draft_id)? else {
+            return Err(DomainError::InvalidConfig(
+                "draft is missing or already publishing".into(),
+            ));
+        };
+        guard.settled = false;
+
+        match rt.graphql.create_post(&draft).await {
+            Ok(created) => {
+                rt.published_draft_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(draft_id);
+                let _ = rt.store.delete_post_draft(draft_id);
+                guard.settled = true;
+                if let (Some(sid), Some(room)) = (created.post.space_id, created.post.room.as_ref())
+                {
+                    let _ = rt.store.record_space_rooms(sid, &[room.id]);
+                }
+                let _ = rt.store.record_recent_work_item(&ContinueWorkingItem {
+                    object_id: created.post.id,
+                    kind: draft.kind.to_work_object_kind(draft.parent_is_post),
+                    title: created.post.title.clone(),
+                    space_id: created.post.space_id.or(Some(draft.space_id)),
+                    space_title: created.post.space_title.clone(),
+                    is_local_draft: false,
+                    touched_at_ms: created.post.updated_at_ms.max(draft.updated_at_ms),
+                });
+                Ok(created)
+            }
+            Err(err) => {
+                let msg = match &err {
+                    DomainError::Unavailable(_) | DomainError::Network(_) => {
+                        format!(
+                            "{err}. The server may have already saved this post—check the Space before retrying."
+                        )
+                    }
+                    _ => err.to_string(),
+                };
+                let _ = rt.store.set_post_draft_publish_state(
+                    draft_id,
+                    PostDraftPublishState::Failed,
+                    Some(msg),
+                );
+                guard.settled = true;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn create_standalone_document(
+        &self,
+        req: CreateStandaloneDocumentRequest,
+    ) -> DomainResult<SpaceDocumentSummary> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.create_standalone_document(&req).await
+    }
+
+    pub async fn update_post(&self, req: UpdatePostRequest) -> DomainResult<PostItem> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.update_post(&req).await
+    }
+
+    pub async fn delete_post(&self, post_id: Uuid) -> DomainResult<Uuid> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.delete_post(post_id).await
+    }
+
+    pub async fn set_post_status(
+        &self,
+        post_id: Uuid,
+        event: &str,
+        notify: Option<bool>,
+    ) -> DomainResult<PostItem> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.set_post_status(post_id, event, notify).await
+    }
+
+    pub async fn react_to_post(
+        &self,
+        post_id: Uuid,
+        emoji: Option<&str>,
+    ) -> DomainResult<PostReactionSummary> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.react_to_post(post_id, emoji).await
+    }
+
+    pub async fn search_alkemio(
+        &self,
+        query: AlkemioSearchQuery,
+    ) -> DomainResult<Vec<AlkemioSearchBucket>> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.search_alkemio(&query).await
+    }
+
+    pub async fn apply_to_space(
+        &self,
+        space_id: Uuid,
+        answers: Vec<SpaceApplicationAnswer>,
+    ) -> DomainResult<SpaceApplicationResult> {
+        let rt = self.require_runtime().await?;
+        rt.graphql
+            .apply_to_space(rt.actor_id.0, space_id, &answers)
+            .await
+    }
+
+    pub fn mark_activity_item_opened(
+        &self,
+        notification_id: Uuid,
+        opened: bool,
+    ) -> DomainResult<()> {
+        self.require_store()?
+            .mark_activity_item_opened(notification_id, opened)
+    }
+
+    pub fn list_opened_activity_item_ids(&self) -> DomainResult<Vec<Uuid>> {
+        let mut ids: Vec<Uuid> = self
+            .require_store()?
+            .list_opened_activity_item_ids()?
+            .into_iter()
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Loads the platform Forum (discovering `forumSpace` via `Query.config.pointers`).
+    pub async fn get_platform_forum(&self) -> DomainResult<Option<ForumView>> {
+        let rt = self.require_runtime().await?;
+        let ptrs = rt.graphql.get_platform_config_pointers().await?;
+        let Some(forum_id) = ptrs.forum_space_id else {
+            return Ok(None);
+        };
+        rt.graphql.get_forum(forum_id).await
+    }
+
+    /// Toggles persistent `Watch` on a Space Updates or Post Comments room: persists locally,
+    /// registers under `space_rooms` for Space-leave cleanup, and acquires/releases a dedicated
+    /// `"watch:<roomId>"` Sliding Sync `RoomInterest` slot.
+    pub async fn set_room_watched(
+        &self,
+        room_id: RoomId,
+        space_id: Uuid,
+        kind: RoomKind,
+        title: &str,
+        watched: bool,
+    ) -> DomainResult<()> {
+        if kind.is_conversation() {
+            return Err(DomainError::InvalidConfig(
+                "room Watch is reserved for Space Updates and Post Discussion rooms".into(),
+            ));
+        }
+        let rt = self.require_runtime().await?;
+        rt.store
+            .set_room_watched(room_id, space_id, kind, title, watched)?;
+        if watched {
+            let _ = rt.store.record_space_rooms(space_id, &[room_id]);
+        }
+        let slot_key = format!("watch:{}", room_id.0);
+        self.set_room_interest_slot(&slot_key, watched.then_some(room_id), kind)
+            .await
+    }
+
+    pub fn is_room_watched(&self, room_id: RoomId) -> DomainResult<bool> {
+        self.require_store()?.is_room_watched(room_id)
+    }
+
+    pub fn list_watched_space_rooms(
+        &self,
+        space_id: Option<Uuid>,
+    ) -> DomainResult<Vec<WatchedSpaceRoom>> {
+        self.require_store()?.list_watched_space_rooms(space_id)
+    }
+
+    /// Updates the active visible Space / Post / Forum context for targeted `graphql-transport-ws`
+    /// subscriptions without reconnecting. Pass `SpaceLiveContext::default()` when leaving Spaces.
+    pub async fn set_live_context(&self, context: SpaceLiveContext) -> DomainResult<()> {
+        let rt_opt = if let Ok(guard) = self.runtime.try_read() {
+            guard.clone()
+        } else {
+            self.runtime.read().await.clone()
+        };
+        if let Some(rt) = rt_opt {
+            let _ = rt.live_context_tx.send(context);
+        }
+        Ok(())
     }
 }
 
@@ -1484,5 +1907,144 @@ mod tests {
         file_phase.store(2, Ordering::SeqCst);
         let v2 = engine.reload_document_pdf(doc_id).await.unwrap();
         assert_eq!(std::fs::read(&v2.local_path).unwrap(), b"%PDF-1.7-v2-fresh");
+    }
+
+    #[tokio::test]
+    async fn phase2_confirmed_draft_publish_and_room_watch_lifecycle() {
+        use alkemio_domain::{ActorId, AuthSession, DeviceId, MatrixIdCodec, PostDraftKind};
+        use std::sync::atomic::AtomicUsize;
+
+        let space_id = Uuid::new_v4();
+        let created_post_id = Uuid::new_v4();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_srv = Arc::clone(&attempt);
+
+        let base = spawn_spaces_http_mock(move |_method, path, body| {
+            if path == "/graphql" && body.contains("NativeCreatePost") {
+                let n = attempt_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return (
+                        500,
+                        "application/json",
+                        b"{\"errors\":[{\"message\":\"temporary backend error\"}]}".to_vec(),
+                    );
+                }
+                let payload = serde_json::json!({
+                    "data": {
+                        "createPost": {
+                            "node": {
+                                "__typename": "Post",
+                                "id": created_post_id,
+                                "handle": "confirmed-post",
+                                "status": "PUBLISHED",
+                                "availableEvents": ["ARCHIVE"],
+                                "contentKind": "text",
+                                "responseCount": 0,
+                                "commentsEnabled": true,
+                                "about": { "displayName": "Confirmed Post" },
+                                "space": { "id": space_id, "about": { "displayName": "Coastal" } }
+                            },
+                            "omissions": []
+                        }
+                    }
+                });
+                (200, "application/json", payload.to_string().into_bytes())
+            } else {
+                (200, "application/json", b"{\"data\":{}}".to_vec())
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+
+        let me = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-p2".into()),
+                access_token: "tok-p2".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        // 1. Save durable draft; failed publish marks Failed and retains draft (no auto-retry).
+        let saved = engine
+            .save_post_draft(SpacePostDraft {
+                space_id,
+                parent_id: space_id,
+                kind: PostDraftKind::Text,
+                title: "Confirmed Post".into(),
+                description: Some("Draft body".into()),
+                ..SpacePostDraft::default()
+            })
+            .unwrap();
+        assert!(engine.publish_post_draft(saved.id).await.is_err());
+        let after_fail = engine.list_post_drafts(Some(space_id)).unwrap();
+        assert_eq!(after_fail.len(), 1);
+        assert_eq!(after_fail[0].publish_state, PostDraftPublishState::Failed);
+        assert!(after_fail[0].last_error.is_some());
+
+        // 2. Explicit second publish succeeds -> draft deleted, tombstoned against late autosave,
+        //    and server called exactly twice total.
+        let created = engine.publish_post_draft(saved.id).await.unwrap();
+        assert_eq!(created.post.id, created_post_id);
+        assert!(engine.list_post_drafts(Some(space_id)).unwrap().is_empty());
+        assert_eq!(attempt.load(Ordering::SeqCst), 2);
+        // Late autosave for the already-published draft ID MUST be refused (no duplicate resurrection).
+        assert!(engine.save_post_draft(saved.clone()).is_err());
+        assert!(engine.list_post_drafts(Some(space_id)).unwrap().is_empty());
+
+        // Persisted opened-activity items roundtrip cleanly without affecting bulk is_read.
+        let notif_id = Uuid::new_v4();
+        engine.mark_activity_item_opened(notif_id, true).unwrap();
+        assert_eq!(
+            engine.list_opened_activity_item_ids().unwrap(),
+            vec![notif_id]
+        );
+        engine.mark_activity_item_opened(notif_id, false).unwrap();
+        assert!(engine.list_opened_activity_item_ids().unwrap().is_empty());
+
+        // 3. Watch room acquires `watch:<roomId>` slot; evicting Space releases it cleanly.
+        let updates_room = RoomId(Uuid::new_v4());
+        engine
+            .set_room_watched(updates_room, space_id, RoomKind::Updates, "Updates", true)
+            .await
+            .unwrap();
+        assert!(engine.is_room_watched(updates_room).unwrap());
+        let rt = engine.require_runtime().await.unwrap();
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(updates_room, RoomKind::Updates)]
+        );
+        engine
+            .set_live_context(SpaceLiveContext {
+                space_id: Some(space_id),
+                post_id: Some(created_post_id),
+                forum_id: None,
+            })
+            .await
+            .unwrap();
+        engine.evict_space_local_state(space_id, &[]).await.unwrap();
+        assert!(!engine.is_room_watched(updates_room).unwrap());
+        assert!(rt.matrix.subscribed_room_interests().is_empty());
+        assert_eq!(rt.live_context_tx.borrow().space_id, None);
     }
 }

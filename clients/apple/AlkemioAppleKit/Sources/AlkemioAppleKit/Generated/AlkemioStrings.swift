@@ -638,6 +638,51 @@ public enum ClarityStrings {
     public static let spacesMemoFromReference = "From: {title}"
     public static let spacesPollResultsHidden = "Vote to see results"
     public static let officeFallbackUnavailable = "Open in browser to view; the discussion stays here."
+    public static let spacesWriteCommentPlaceholder = "Write a comment…"
+    public static let activityGroupNewSuffix = "{count} new"
+    public static let spacesReviewTitlePrefix = "Review · {title}"
+    public static let spacesNewPost = "New post"
+    public static let spacesQuickCreate = "Create"
+    public static let spacesCreateTextPost = "Text post"
+    public static let spacesCreateLinkPost = "Link"
+    public static let spacesCreateMemo = "Memo"
+    public static let spacesCreateWhiteboard = "Whiteboard"
+    public static let spacesCreateOfficeDoc = "Document"
+    public static let spacesCreateOfficeSheet = "Spreadsheet"
+    public static let spacesCreateOfficeSlides = "Presentation"
+    public static let spacesDraftBadge = "Draft"
+    public static let spacesDraftsSection = "Drafts ({count})"
+    public static let spacesDraftSave = "Save draft"
+    public static let spacesDraftSaved = "Draft saved"
+    public static let spacesDraftDiscard = "Discard draft"
+    public static let spacesDraftPublish = "Publish"
+    public static let spacesDraftPublishing = "Publishing…"
+    public static let spacesDraftPublishFailed = "Couldn't publish. Review and try again."
+    public static let spacesDraftRetryPublish = "Retry publish"
+    public static let spacesDraftTitlePlaceholder = "Title"
+    public static let spacesDraftTaglinePlaceholder = "Short summary (optional)"
+    public static let spacesDraftBodyPlaceholder = "Write your post or notes…"
+    public static let spacesDraftLinkPlaceholder = "https://…"
+    public static let spacesDraftNotifyMembers = "Notify Space members"
+    public static let spacesPostEdit = "Edit post"
+    public static let spacesPostDelete = "Delete post"
+    public static let spacesPostDeleteConfirm = "Delete this post permanently?"
+    public static let spacesPostArchive = "Archive"
+    public static let spacesPostPublish = "Publish now"
+    public static let spacesPostReact = "React"
+    public static let spacesRoomWatch = "Watch"
+    public static let spacesRoomWatching = "Watching"
+    public static let spacesSearchPlaceholder = "Search {space}…"
+    public static let spacesSearchAllPlaceholder = "Search Spaces, posts, and documents…"
+    public static let spacesSearchNoResults = "No matching results"
+    public static let spacesApplyToJoin = "Apply to join"
+    public static let spacesApplyMessagePlaceholder = "Tell Space leads why you'd like to join (optional)…"
+    public static let spacesApplySubmit = "Submit application"
+    public static let spacesApplyPending = "Application pending"
+    public static let spacesForumTitle = "Forum"
+    public static let spacesForumEmpty = "No discussions yet"
+    public static let spacesForumNewDiscussion = "New discussion"
+    public static let spacesLiveUpdated = "Updated just now"
 
     public static let allByKey: [String: String] = [
         "app.name": "Alkemio",
@@ -1272,6 +1317,51 @@ public enum ClarityStrings {
         "spaces.memo_from_reference": "From: {title}",
         "spaces.poll_results_hidden": "Vote to see results",
         "office.fallback_unavailable": "Open in browser to view; the discussion stays here.",
+        "spaces.write_comment_placeholder": "Write a comment…",
+        "activity.group_new_suffix": "{count} new",
+        "spaces.review_title_prefix": "Review · {title}",
+        "spaces.new_post": "New post",
+        "spaces.quick_create": "Create",
+        "spaces.create_text_post": "Text post",
+        "spaces.create_link_post": "Link",
+        "spaces.create_memo": "Memo",
+        "spaces.create_whiteboard": "Whiteboard",
+        "spaces.create_office_doc": "Document",
+        "spaces.create_office_sheet": "Spreadsheet",
+        "spaces.create_office_slides": "Presentation",
+        "spaces.draft_badge": "Draft",
+        "spaces.drafts_section": "Drafts ({count})",
+        "spaces.draft_save": "Save draft",
+        "spaces.draft_saved": "Draft saved",
+        "spaces.draft_discard": "Discard draft",
+        "spaces.draft_publish": "Publish",
+        "spaces.draft_publishing": "Publishing…",
+        "spaces.draft_publish_failed": "Couldn't publish. Review and try again.",
+        "spaces.draft_retry_publish": "Retry publish",
+        "spaces.draft_title_placeholder": "Title",
+        "spaces.draft_tagline_placeholder": "Short summary (optional)",
+        "spaces.draft_body_placeholder": "Write your post or notes…",
+        "spaces.draft_link_placeholder": "https://…",
+        "spaces.draft_notify_members": "Notify Space members",
+        "spaces.post_edit": "Edit post",
+        "spaces.post_delete": "Delete post",
+        "spaces.post_delete_confirm": "Delete this post permanently?",
+        "spaces.post_archive": "Archive",
+        "spaces.post_publish": "Publish now",
+        "spaces.post_react": "React",
+        "spaces.room_watch": "Watch",
+        "spaces.room_watching": "Watching",
+        "spaces.search_placeholder": "Search {space}…",
+        "spaces.search_all_placeholder": "Search Spaces, posts, and documents…",
+        "spaces.search_no_results": "No matching results",
+        "spaces.apply_to_join": "Apply to join",
+        "spaces.apply_message_placeholder": "Tell Space leads why you'd like to join (optional)…",
+        "spaces.apply_submit": "Submit application",
+        "spaces.apply_pending": "Application pending",
+        "spaces.forum_title": "Forum",
+        "spaces.forum_empty": "No discussions yet",
+        "spaces.forum_new_discussion": "New discussion",
+        "spaces.live_updated": "Updated just now",
     ]
 
     public static func format(_ template: String, _ values: [String: String]) -> String {

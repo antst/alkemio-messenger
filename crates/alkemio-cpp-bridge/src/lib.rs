@@ -1431,6 +1431,13 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    pub struct CppSpaceLiveEvent {
+        pub event_json: CppOptionalString,
+        pub refresh_all: bool,
+        pub closed: bool,
+    }
+
+    #[derive(Debug, Clone)]
     pub struct CppDocumentInfo {
         pub found: bool,
         pub id: String,
@@ -1446,6 +1453,11 @@ pub mod ffi {
 
     pub struct CppDocumentEventsResult {
         pub events: Box<CppDocumentEvents>,
+        pub error: CppError,
+    }
+
+    pub struct CppSpaceLiveEventsResult {
+        pub events: Box<CppSpaceLiveEvents>,
         pub error: CppError,
     }
 
@@ -2493,6 +2505,67 @@ pub mod ffi {
             space_id: &str,
             space_room_ids: &[String],
         ) -> CppUnitResult;
+        // WP-M7-2: Spaces Phase 2 — Contribute, React, Watch, Search, Apply, Forum, Live Context
+        fn save_post_draft_json(self: &CppAlkemioClient, draft_json: &str) -> CppStringResult;
+        fn list_post_drafts_json(self: &CppAlkemioClient, space_id: &str) -> CppStringResult;
+        fn delete_post_draft(self: &CppAlkemioClient, draft_id: &str) -> CppBoolResult;
+        fn publish_post_draft_json(self: &CppAlkemioClient, draft_id: &str) -> CppStringResult;
+        fn create_standalone_document_json(
+            self: &CppAlkemioClient,
+            req_json: &str,
+        ) -> CppStringResult;
+        fn update_post_json(self: &CppAlkemioClient, req_json: &str) -> CppStringResult;
+        fn delete_post(self: &CppAlkemioClient, post_id: &str) -> CppStringResult;
+        fn set_post_status_json(
+            self: &CppAlkemioClient,
+            post_id: &str,
+            event: &str,
+            notify_mode: i32,
+        ) -> CppStringResult;
+        fn react_to_post_json(
+            self: &CppAlkemioClient,
+            post_id: &str,
+            emoji: &str,
+        ) -> CppStringResult;
+        fn search_alkemio_json(self: &CppAlkemioClient, query_json: &str) -> CppStringResult;
+        fn apply_to_space_json(
+            self: &CppAlkemioClient,
+            space_id: &str,
+            answers_json: &str,
+        ) -> CppStringResult;
+        fn mark_activity_item_opened(
+            self: &CppAlkemioClient,
+            notification_id: &str,
+            opened: bool,
+        ) -> CppUnitResult;
+        fn list_opened_activity_item_ids_json(self: &CppAlkemioClient) -> CppStringResult;
+        type CppSpaceLiveEvents;
+        fn subscribe_space_live_events(self: &CppAlkemioClient) -> CppSpaceLiveEventsResult;
+        fn wait_space_live_event(
+            self: &CppAlkemioClient,
+            events: &CppSpaceLiveEvents,
+            timeout_ms: u32,
+        ) -> CppSpaceLiveEvent;
+        fn get_platform_forum_json(self: &CppAlkemioClient) -> CppStringResult;
+        fn set_room_watched(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            space_id: &str,
+            kind: CppRoomKind,
+            title: &str,
+            watched: bool,
+        ) -> CppUnitResult;
+        fn is_room_watched(self: &CppAlkemioClient, room_id: &str) -> CppBoolResult;
+        fn list_watched_space_rooms_json(
+            self: &CppAlkemioClient,
+            space_id: &str,
+        ) -> CppStringResult;
+        fn set_live_context(
+            self: &CppAlkemioClient,
+            space_id: &str,
+            post_id: &str,
+            forum_id: &str,
+        ) -> CppUnitResult;
 
         // WP-M6: MatrixRTC call signaling
         fn join_call(self: &CppAlkemioClient, room_id: &str, call_id: &str)
@@ -2651,6 +2724,8 @@ pub mod ffi {
         fn compute_wopi_refresh_delay_ms(expires_at_ms: i64, now_ms: i64) -> i64;
         fn compute_wopi_retry_delay_ms(expires_at_ms: i64, now_ms: i64) -> i64;
         fn safe_wopi_browser_url(canonical_web_url: &str, editor_url: &str) -> String;
+        fn is_personal_mention_notification(kind: &str) -> bool;
+        fn post_needs_user_attention_json(post_json: &str) -> bool;
     }
 }
 
@@ -2739,6 +2814,8 @@ struct PendingLoopbackLogin {
     expected_state: String,
     cancel_rx: watch::Receiver<bool>,
 }
+
+pub struct CppSpaceLiveEvents(Option<tokio::sync::Mutex<CoreEventReceiver>>);
 
 pub struct CppAlkemioClient {
     // Declare `engine`, `call_media`, and async channels BEFORE `rt` so Rust's declaration drop
@@ -4471,6 +4548,16 @@ pub fn safe_wopi_browser_url(canonical_web_url: &str, editor_url: &str) -> Strin
     domain_safe_wopi_browser_url(opt, editor_url).unwrap_or_default()
 }
 
+pub fn is_personal_mention_notification(kind: &str) -> bool {
+    alkemio_domain::is_personal_mention_notification(kind)
+}
+
+pub fn post_needs_user_attention_json(post_json: &str) -> bool {
+    serde_json::from_str::<alkemio_domain::PostItem>(post_json)
+        .map(|p| alkemio_domain::post_needs_user_attention(&p))
+        .unwrap_or(false)
+}
+
 fn base_cpp_core_event(kind: ffi::CppCoreEventKind) -> ffi::CppCoreEvent {
     ffi::CppCoreEvent {
         kind,
@@ -4574,6 +4661,7 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
             ..base
         }),
         CoreEvent::DocumentChanged { .. } => None,
+        CoreEvent::SpaceLiveUpdate(_) => None,
         CoreEvent::Error { message } => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::Error,
             message,
@@ -7233,6 +7321,442 @@ impl CppAlkemioClient {
             .rt
             .block_on(self.engine.evict_space_local_state(sid, &rooms))
         {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn save_post_draft_json(&self, draft_json: &str) -> ffi::CppStringResult {
+        let draft: alkemio_domain::SpacePostDraft = match serde_json::from_str(draft_json) {
+            Ok(d) => d,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(DomainError::InvalidConfig(format!(
+                        "invalid draft_json: {err}"
+                    ))),
+                };
+            }
+        };
+        json_string_result(self.engine.save_post_draft(draft))
+    }
+
+    pub fn list_post_drafts_json(&self, space_id: &str) -> ffi::CppStringResult {
+        let sid = if space_id.trim().is_empty() {
+            None
+        } else {
+            match parse_uuid(space_id, "space_id") {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(err),
+                    };
+                }
+            }
+        };
+        json_string_result(self.engine.list_post_drafts(sid))
+    }
+
+    pub fn delete_post_draft(&self, draft_id: &str) -> ffi::CppBoolResult {
+        let id = match parse_uuid(draft_id, "draft_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppBoolResult {
+                    value: false,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.delete_post_draft(id) {
+            Ok(v) => ffi::CppBoolResult {
+                value: v,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppBoolResult {
+                value: false,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn publish_post_draft_json(&self, draft_id: &str) -> ffi::CppStringResult {
+        let id = match parse_uuid(draft_id, "draft_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.publish_post_draft(id)))
+    }
+
+    pub fn create_standalone_document_json(&self, req_json: &str) -> ffi::CppStringResult {
+        let req: alkemio_domain::CreateStandaloneDocumentRequest =
+            match serde_json::from_str(req_json) {
+                Ok(r) => r,
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(DomainError::InvalidConfig(format!(
+                            "invalid create_standalone_document req_json: {err}"
+                        ))),
+                    };
+                }
+            };
+        json_string_result(
+            self.rt
+                .block_on(self.engine.create_standalone_document(req)),
+        )
+    }
+
+    pub fn update_post_json(&self, req_json: &str) -> ffi::CppStringResult {
+        let req: alkemio_domain::UpdatePostRequest = match serde_json::from_str(req_json) {
+            Ok(r) => r,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(DomainError::InvalidConfig(format!(
+                        "invalid update_post req_json: {err}"
+                    ))),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.update_post(req)))
+    }
+
+    pub fn delete_post(&self, post_id: &str) -> ffi::CppStringResult {
+        let id = match parse_uuid(post_id, "post_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.delete_post(id)) {
+            Ok(deleted) => ffi::CppStringResult {
+                value: deleted.to_string(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn set_post_status_json(
+        &self,
+        post_id: &str,
+        event: &str,
+        notify_mode: i32,
+    ) -> ffi::CppStringResult {
+        let id = match parse_uuid(post_id, "post_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let notify = if notify_mode < 0 {
+            None
+        } else {
+            Some(notify_mode != 0)
+        };
+        json_string_result(
+            self.rt
+                .block_on(self.engine.set_post_status(id, event, notify)),
+        )
+    }
+
+    pub fn react_to_post_json(&self, post_id: &str, emoji: &str) -> ffi::CppStringResult {
+        let id = match parse_uuid(post_id, "post_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let opt = (!emoji.trim().is_empty()).then_some(emoji);
+        json_string_result(self.rt.block_on(self.engine.react_to_post(id, opt)))
+    }
+
+    pub fn search_alkemio_json(&self, query_json: &str) -> ffi::CppStringResult {
+        let query: alkemio_domain::AlkemioSearchQuery = match serde_json::from_str(query_json) {
+            Ok(q) => q,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(DomainError::InvalidConfig(format!(
+                        "invalid search_alkemio query_json: {err}"
+                    ))),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.search_alkemio(query)))
+    }
+
+    pub fn apply_to_space_json(&self, space_id: &str, answers_json: &str) -> ffi::CppStringResult {
+        let id = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let answers: Vec<alkemio_domain::SpaceApplicationAnswer> = if answers_json.trim().is_empty()
+        {
+            Vec::new()
+        } else {
+            match serde_json::from_str(answers_json) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(DomainError::InvalidConfig(format!(
+                            "invalid apply_to_space answers_json: {err}"
+                        ))),
+                    };
+                }
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.apply_to_space(id, answers)))
+    }
+
+    pub fn mark_activity_item_opened(
+        &self,
+        notification_id: &str,
+        opened: bool,
+    ) -> ffi::CppUnitResult {
+        let nid = match parse_uuid(notification_id, "notification_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.mark_activity_item_opened(nid, opened) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_opened_activity_item_ids_json(&self) -> ffi::CppStringResult {
+        json_string_result(self.engine.list_opened_activity_item_ids())
+    }
+
+    pub fn subscribe_space_live_events(&self) -> ffi::CppSpaceLiveEventsResult {
+        let (receiver, error) = match self.engine.try_subscribe() {
+            Ok(rx) => (Some(rx), no_error()),
+            Err(err) => (None, map_error(err)),
+        };
+        ffi::CppSpaceLiveEventsResult {
+            events: Box::new(CppSpaceLiveEvents(receiver.map(tokio::sync::Mutex::new))),
+            error,
+        }
+    }
+
+    pub fn wait_space_live_event(
+        &self,
+        events: &CppSpaceLiveEvents,
+        timeout_ms: u32,
+    ) -> ffi::CppSpaceLiveEvent {
+        use tokio::sync::broadcast::error::RecvError;
+        let closed = || ffi::CppSpaceLiveEvent {
+            event_json: None.into(),
+            refresh_all: false,
+            closed: true,
+        };
+        let Some(events) = &events.0 else {
+            return closed();
+        };
+        let mut shutdown = self.shutdown_tx.subscribe();
+        self.rt.block_on(async {
+            let read = async {
+                let mut events = events.lock().await;
+                loop {
+                    match events.recv().await {
+                        Ok(CoreEvent::SpaceLiveUpdate(ev)) => {
+                            let serialized = serde_json::to_string(ev.as_ref()).ok();
+                            return ffi::CppSpaceLiveEvent {
+                                event_json: serialized.into(),
+                                refresh_all: false,
+                                closed: false,
+                            };
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            return ffi::CppSpaceLiveEvent {
+                                event_json: None.into(),
+                                refresh_all: true,
+                                closed: false,
+                            };
+                        }
+                        Err(RecvError::Closed) => return closed(),
+                        _ => {}
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&stop| stop) => closed(),
+                result = tokio::time::timeout(
+                    std::time::Duration::from_millis(u64::from(timeout_ms)),
+                    read,
+                ) => result.unwrap_or_else(|_| ffi::CppSpaceLiveEvent {
+                    event_json: None.into(),
+                    refresh_all: false,
+                    closed: false,
+                }),
+            }
+        })
+    }
+
+    pub fn get_platform_forum_json(&self) -> ffi::CppStringResult {
+        json_string_result(self.rt.block_on(self.engine.get_platform_forum()))
+    }
+
+    pub fn set_room_watched(
+        &self,
+        room_id: &str,
+        space_id: &str,
+        kind: ffi::CppRoomKind,
+        title: &str,
+        watched: bool,
+    ) -> ffi::CppUnitResult {
+        let rid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let domain_kind = match try_unmap_room_kind(kind) {
+            Ok(k) => k,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(
+            self.engine
+                .set_room_watched(rid, sid, domain_kind, title, watched),
+        ) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn is_room_watched(&self, room_id: &str) -> ffi::CppBoolResult {
+        let rid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppBoolResult {
+                    value: false,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.is_room_watched(rid) {
+            Ok(v) => ffi::CppBoolResult {
+                value: v,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppBoolResult {
+                value: false,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_watched_space_rooms_json(&self, space_id: &str) -> ffi::CppStringResult {
+        let sid = if space_id.trim().is_empty() {
+            None
+        } else {
+            match parse_uuid(space_id, "space_id") {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(err),
+                    };
+                }
+            }
+        };
+        json_string_result(self.engine.list_watched_space_rooms(sid))
+    }
+
+    pub fn set_live_context(
+        &self,
+        space_id: &str,
+        post_id: &str,
+        forum_id: &str,
+    ) -> ffi::CppUnitResult {
+        let parse_opt = |raw: &str, field: &str| -> Result<Option<Uuid>, DomainError> {
+            if raw.trim().is_empty() {
+                Ok(None)
+            } else {
+                parse_uuid(raw, field).map(Some)
+            }
+        };
+        let sid = match parse_opt(space_id, "space_id") {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let pid = match parse_opt(post_id, "post_id") {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let fid = match parse_opt(forum_id, "forum_id") {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(
+            self.engine
+                .set_live_context(alkemio_domain::SpaceLiveContext {
+                    space_id: sid,
+                    post_id: pid,
+                    forum_id: fid,
+                }),
+        ) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_error(err),

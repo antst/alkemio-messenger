@@ -3,14 +3,17 @@
 use std::collections::{HashMap, HashSet};
 
 use alkemio_domain::{
-    DocumentId, DocumentKind, DomainError, DomainResult, EventContentView, GalleryImageView,
-    JoiningSpacePreview, LinkContentView, PollContentView, PollOptionItem, PollResultsVisibility,
-    PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus,
-    RoomId, RoomKind, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience,
-    SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind, SpaceMemberItem, SpaceMemberPage,
-    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
-    WopiDocumentSession, compute_avatar_color_index, compute_avatar_monogram,
-    resolve_same_origin_url,
+    AlkemioSearchBucket, AlkemioSearchHit, AlkemioSearchQuery, CreateStandaloneDocumentRequest,
+    CreatedPostResult, DocumentId, DocumentKind, DomainError, DomainResult, EventContentView,
+    ForumCategoryView, ForumView, GalleryImageView, JoiningSpacePreview, LinkContentView,
+    PlatformConfigPointers, PollContentView, PollOptionItem, PollResultsVisibility, PollStatus,
+    PostCan, PostContentKind, PostDraftKind, PostItem, PostOrder, PostPage, PostReactionSummary,
+    PostRoomRef, PostStatus, RoomId, RoomKind, SpaceActivityItem, SpaceActivityPage,
+    SpaceActorSummary, SpaceApplicationAnswer, SpaceApplicationForm, SpaceApplicationQuestion,
+    SpaceApplicationResult, SpaceAudience, SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind,
+    SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus, SpaceMembershipSummary,
+    SpacePostDraft, SpaceStage, SpaceStatus, SpaceSummary, UpdatePostRequest, WopiDocumentSession,
+    compute_avatar_color_index, compute_avatar_monogram, resolve_same_origin_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,7 +22,7 @@ use uuid::Uuid;
 
 use crate::AlkemioGraphqlClient;
 
-const SPACE_SUMMARY_FIELDS: &str = r#"
+pub(crate) const SPACE_SUMMARY_FIELDS: &str = r#"
 fragment SpaceSummaryFields on Space {
     id
     handle
@@ -35,7 +38,7 @@ fragment SpaceSummaryFields on Space {
 }
 "#;
 
-const SPACE_ACTOR_FIELDS: &str = r#"
+pub(crate) const SPACE_ACTOR_FIELDS: &str = r#"
 fragment SpaceActorFields on Actor {
     id
     actorType
@@ -45,13 +48,31 @@ fragment SpaceActorFields on Actor {
 }
 "#;
 
-const POST_ITEM_FIELDS: &str = r#"
+pub(crate) const ACTIVITY_NODE_FIELDS: &str = r#"
+fragment ActivityNodeFields on Activity {
+    id
+    type
+    createdAt
+    actor { ...SpaceActorFields }
+    space { id about { displayName } }
+    subject {
+        id
+        entityType
+        ... on Post { about { displayName } }
+        ... on Space { about { displayName } }
+        ... on Document { docType documentAbout: about { displayName } }
+    }
+}
+"#;
+
+pub(crate) const POST_ITEM_FIELDS: &str = r#"
 fragment PostItemFields on Post {
     id
     handle
     url
     sortOrder
     status
+    availableEvents
     contentKind
     responseKind
     responseCount
@@ -64,7 +85,7 @@ fragment PostItemFields on Post {
     parentPost { id }
     stage { id name }
     author { ...SpaceActorFields }
-    reactions { total myReactionEmoji }
+    reactions { total emojis myReactionEmoji allowed }
     room {
         id
         kind
@@ -72,7 +93,7 @@ fragment PostItemFields on Post {
         lastMessageAt
         can { createMessage react }
     }
-    can { read update delete respond readAllResponses comment react vote }
+    can { read update delete respond readAllResponses comment react vote publish }
     content {
         __typename
         ... on DocumentContent {
@@ -228,6 +249,74 @@ fn validate_post_link_url(raw: &str, endpoint: &Url) -> Option<String> {
         "https" | "http" | "mailto" => Some(parsed.to_string()),
         _ => None,
     }
+}
+
+fn parse_application_form(raw: &Value) -> Option<SpaceApplicationForm> {
+    let obj = raw.as_object()?;
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let message_max_length = obj
+        .get("message_max_length")
+        .or_else(|| obj.get("messageMaxLength"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let mut questions = Vec::new();
+    if let Some(arr) = obj.get("questions").and_then(Value::as_array) {
+        for (idx, entry) in arr.iter().enumerate() {
+            let Some(qobj) = entry.as_object() else {
+                continue;
+            };
+            // Preserve the verbatim `question` string because `server-go` matches submitted
+            // answers on the exact `(question, sort_order)` pair (`membership_apply.go:172`).
+            let Some(question) = qobj
+                .get("question")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let explanation = qobj
+                .get("explanation")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let required = qobj
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_length = qobj
+                .get("max_length")
+                .or_else(|| qobj.get("maxLength"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let sort_order = qobj
+                .get("sort_order")
+                .or_else(|| qobj.get("sortOrder"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(idx as f64);
+            questions.push(SpaceApplicationQuestion {
+                question: question.to_string(),
+                explanation,
+                required,
+                max_length,
+                sort_order,
+            });
+        }
+    }
+    questions.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
+    Some(SpaceApplicationForm {
+        description,
+        questions,
+        message_max_length,
+    })
 }
 
 fn parse_space_kind(raw: &str) -> SpaceKind {
@@ -494,6 +583,7 @@ struct WireSpaceDetailNode {
     leads: Option<Vec<WireActor>>,
     host: Option<WireActor>,
     video_call_url: Option<String>,
+    application_form: Option<Value>,
     membership: Option<WireSpaceMembership>,
     can: Option<WireSpaceCan>,
 }
@@ -517,6 +607,8 @@ struct WirePostCan {
     react: bool,
     #[serde(default)]
     vote: bool,
+    #[serde(default)]
+    publish: bool,
 }
 
 #[derive(Deserialize)]
@@ -544,7 +636,11 @@ struct WirePostRoom {
 struct WireReactionsSummary {
     #[serde(default)]
     total: i64,
+    #[serde(default)]
+    emojis: Vec<String>,
     my_reaction_emoji: Option<String>,
+    #[serde(default)]
+    allowed: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -658,7 +754,7 @@ enum WirePostContent {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WirePost {
+pub(crate) struct WirePost {
     id: Uuid,
     #[serde(default)]
     handle: String,
@@ -667,6 +763,8 @@ struct WirePost {
     sort_order: i32,
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    available_events: Vec<String>,
     #[serde(default)]
     content_kind: String,
     response_kind: Option<String>,
@@ -703,7 +801,7 @@ struct WirePageInfo {
 }
 
 impl WirePost {
-    fn into_domain(self, endpoint: &Url) -> PostItem {
+    pub(crate) fn into_domain(self, endpoint: &Url) -> PostItem {
         let title = self
             .about
             .as_ref()
@@ -913,8 +1011,20 @@ impl WirePost {
                 comment: c.comment,
                 react: c.react,
                 vote: c.vote,
+                publish: c.publish,
             })
             .unwrap_or_default();
+
+        let (reaction_total, my_reaction_emoji, reaction_emojis, allowed_reaction_emojis) =
+            match self.reactions {
+                Some(r) => (
+                    u32::try_from(r.total.max(0)).unwrap_or(0),
+                    r.my_reaction_emoji,
+                    r.emojis,
+                    r.allowed,
+                ),
+                None => (0, None, Vec::new(), Vec::new()),
+            };
 
         PostItem {
             id: self.id,
@@ -941,12 +1051,11 @@ impl WirePost {
             author: self.author.map(WireActor::into_summary),
             created_at_ms: parse_rfc3339_ms(self.created_at.as_deref()).unwrap_or(0),
             updated_at_ms: parse_rfc3339_ms(self.updated_at.as_deref()).unwrap_or(0),
-            reaction_total: self
-                .reactions
-                .as_ref()
-                .and_then(|r| u32::try_from(r.total.max(0)).ok())
-                .unwrap_or(0),
-            my_reaction_emoji: self.reactions.and_then(|r| r.my_reaction_emoji),
+            reaction_total,
+            my_reaction_emoji,
+            reaction_emojis,
+            allowed_reaction_emojis,
+            available_events: self.available_events,
             room,
             can,
             document,
@@ -956,6 +1065,69 @@ impl WirePost {
             gallery,
             curated_contributors,
             curated_spaces,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireActivitySubject {
+    id: Uuid,
+    entity_type: String,
+    about: Option<WireAbout>,
+    document_about: Option<WireAbout>,
+    doc_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireActivity {
+    id: Uuid,
+    #[serde(rename = "type")]
+    kind: String,
+    actor: Option<WireActor>,
+    subject: Option<WireActivitySubject>,
+    space: Option<WireParentSpace>,
+    created_at: Option<String>,
+}
+
+impl WireActivity {
+    pub(crate) fn into_domain(self) -> SpaceActivityItem {
+        let space_id = self.space.as_ref().map(|s| s.id);
+        let space_title = self
+            .space
+            .and_then(|s| s.about)
+            .and_then(|a| a.display_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (subject_id, subject_type, subject_doc_type, subject_title) = match self.subject {
+            Some(subj) => {
+                let title = subj
+                    .document_about
+                    .or(subj.about)
+                    .and_then(|a| a.display_name)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                (
+                    Some(subj.id),
+                    Some(subj.entity_type),
+                    subj.doc_type.as_deref().map(DocumentKind::from_wire),
+                    title,
+                )
+            }
+            None => (None, None, None, None),
+        };
+        SpaceActivityItem {
+            id: self.id,
+            kind: self.kind,
+            actor: self.actor.map(WireActor::into_summary),
+            space_id,
+            space_title,
+            subject_id,
+            subject_type,
+            subject_doc_type,
+            subject_title,
+            created_at_ms: parse_rfc3339_ms(self.created_at.as_deref()).unwrap_or(0),
         }
     }
 }
@@ -1080,6 +1252,7 @@ impl AlkemioGraphqlClient {
                         ...SpaceSummaryFields
                         tags
                         videoCallUrl
+                        applicationForm
                         stages {{ id name description sortOrder settings }}
                         subspaces(first: 60) {{ ...SpaceSummaryFields }}
                         leads {{ ...SpaceActorFields }}
@@ -1218,6 +1391,11 @@ impl AlkemioGraphqlClient {
             })
             .unwrap_or_default();
 
+        let application_form = wire
+            .application_form
+            .as_ref()
+            .and_then(parse_application_form);
+
         Ok(Some(SpaceDetail {
             summary,
             description,
@@ -1231,6 +1409,7 @@ impl AlkemioGraphqlClient {
             updates_room_id,
             membership,
             can,
+            application_form,
         }))
     }
 
@@ -1785,6 +1964,926 @@ impl AlkemioGraphqlClient {
             edit_denied_reason: sess.edit_denied_reason,
         })
     }
+
+    // =========================================================================
+    // WP-M7-2: Spaces Phase 2 — Contribute, React, Search, Apply, Platform Forum
+    // =========================================================================
+
+    /// Validates a post/response draft against `server-go` creation rules without exposing
+    /// internal blueprint JSON across crate boundaries.
+    pub fn validate_post_draft(draft: &SpacePostDraft) -> DomainResult<()> {
+        Self::build_post_blueprint(draft).map(|_| ())
+    }
+
+    /// Builds a `server-go`-validated v1 `CreatePostInput.blueprint` envelope matching
+    /// `internal/app/content_create.go::postBlueprintEnvelope`.
+    pub(crate) fn build_post_blueprint(draft: &SpacePostDraft) -> DomainResult<Value> {
+        let title = draft.title.trim();
+        if title.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "post title cannot be empty".into(),
+            ));
+        }
+
+        let mut profile = serde_json::Map::new();
+        profile.insert("display_name".into(), json!(title));
+        if let Some(tagline) = draft
+            .tagline
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            profile.insert("tagline".into(), json!(tagline));
+        }
+        if let Some(description) = draft
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            profile.insert("description".into(), json!(description));
+        }
+
+        let content_kind = match draft.kind {
+            PostDraftKind::Text => "text",
+            PostDraftKind::Link => "link",
+            PostDraftKind::Memo
+            | PostDraftKind::Whiteboard
+            | PostDraftKind::OfficeText
+            | PostDraftKind::OfficeSheet
+            | PostDraftKind::OfficeSlides
+            | PostDraftKind::OfficeDrawing => "document",
+        };
+
+        let mut data = serde_json::Map::new();
+        data.insert("content_kind".into(), json!(content_kind));
+        data.insert("settings".into(), json!({}));
+        data.insert("response_policy".into(), json!({}));
+        data.insert("comments_enabled".into(), json!(draft.comments_enabled));
+
+        let mut nodes = vec![json!({
+            "key": "post",
+            "type": "post",
+            "parent": null,
+            "profile": Value::Object(profile),
+            "attributes": [],
+            "data": Value::Object(data),
+        })];
+
+        let mut links: Vec<Value> = Vec::new();
+        if draft.kind == PostDraftKind::Link {
+            let raw_url = draft
+                .link_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DomainError::InvalidConfig("link post requires a valid URL".into())
+                })?;
+            let parsed = Url::parse(raw_url)
+                .map_err(|_| DomainError::InvalidConfig("link post URL is invalid".into()))?;
+            if !matches!(parsed.scheme(), "https" | "http")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(DomainError::InvalidConfig(
+                    "link post URL must be an uncredentialed http(s) URL".into(),
+                ));
+            }
+            let mut link_obj = serde_json::Map::new();
+            link_obj.insert("owner".into(), json!("post"));
+            link_obj.insert("role".into(), json!("item"));
+            link_obj.insert("uri".into(), json!(parsed.as_str()));
+            link_obj.insert("title".into(), json!(title));
+            if let Some(desc) = draft
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                link_obj.insert("description".into(), json!(desc));
+            }
+            links.push(Value::Object(link_obj));
+        } else if let Some((doc_type, engine)) = match draft.kind {
+            PostDraftKind::Memo => Some(("richtext", "yjs")),
+            PostDraftKind::Whiteboard => Some(("excalidraw", "yjs")),
+            PostDraftKind::OfficeText => Some(("office_text", "wopi")),
+            PostDraftKind::OfficeSheet => Some(("office_sheet", "wopi")),
+            PostDraftKind::OfficeSlides => Some(("office_slides", "wopi")),
+            PostDraftKind::OfficeDrawing => Some(("office_drawing", "wopi")),
+            PostDraftKind::Text | PostDraftKind::Link => None,
+        } {
+            nodes.push(json!({
+                "key": "doc",
+                "type": "document",
+                "parent": "post",
+                "profile": { "display_name": title },
+                "attributes": [],
+                "data": {
+                    "doc_type": doc_type,
+                    "engine": engine,
+                    "role": "content",
+                    "has_content": false,
+                }
+            }));
+        }
+
+        Ok(json!({
+            "v": 1,
+            "root": "post",
+            "nodes": nodes,
+            "choiceSets": [],
+            "labels": [],
+            "references": [],
+            "links": links,
+            "defaults": [],
+            "files": [],
+            "assets": {},
+            "artifacts": {},
+            "bindings": { "assets": {}, "documents": {} },
+        }))
+    }
+
+    /// Creates a new Space Post, structured Response, or Forum discussion (`Mutation.createPost`).
+    /// Never automatically retried on error — callers invoke this strictly on explicit publish.
+    pub async fn create_post(&self, draft: &SpacePostDraft) -> DomainResult<CreatedPostResult> {
+        let blueprint = Self::build_post_blueprint(draft)?;
+        let query = format!(
+            "mutation NativeCreatePost($input: CreatePostInput!) {{
+                createPost(input: $input) {{
+                    node {{
+                        __typename
+                        ... on Post {{ ...PostItemFields }}
+                    }}
+                    omissions {{ path code }}
+                }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum CreatedNode {
+            Post(Box<WirePost>),
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct WireOmission {
+            path: String,
+            code: String,
+        }
+        #[derive(Deserialize)]
+        struct WireBlueprintResult {
+            node: CreatedNode,
+            #[serde(default)]
+            omissions: Vec<WireOmission>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            create_post: WireBlueprintResult,
+        }
+
+        let mut input = serde_json::Map::new();
+        input.insert("parent".into(), json!(draft.parent_id));
+        if let Some(stage_id) = draft.stage_id {
+            input.insert("stage".into(), json!(stage_id));
+        }
+        input.insert("blueprint".into(), blueprint);
+        input.insert("publish".into(), json!(draft.publish_immediately));
+        input.insert("notify".into(), json!(draft.notify_members));
+
+        let data: Data = self
+            .execute(&query, json!({ "input": Value::Object(input) }))
+            .await?;
+
+        let CreatedNode::Post(wire_post) = data.create_post.node else {
+            return Err(DomainError::Protocol(
+                "createPost did not return a Post node".into(),
+            ));
+        };
+        let post = wire_post.into_domain(&self.endpoint);
+        let created_document_id = post.document.as_ref().map(|d| d.id);
+        let omissions = data
+            .create_post
+            .omissions
+            .into_iter()
+            .map(|o| format!("{}: {}", o.code, o.path))
+            .collect();
+        Ok(CreatedPostResult {
+            post,
+            created_document_id,
+            omissions,
+        })
+    }
+
+    /// Creates a standalone Document (Memo with optional `initialMarkdown`, Whiteboard, or blank
+    /// Collabora Office document) under a Space or Post (`Mutation.createDocument`).
+    pub async fn create_standalone_document(
+        &self,
+        req: &CreateStandaloneDocumentRequest,
+    ) -> DomainResult<SpaceDocumentSummary> {
+        let name = req.display_name.trim();
+        if name.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "document name cannot be empty".into(),
+            ));
+        }
+        let doc_type_wire = match req.doc_type {
+            DocumentKind::Memo => "RICHTEXT",
+            DocumentKind::Whiteboard => "EXCALIDRAW",
+            DocumentKind::OfficeText => "OFFICE_TEXT",
+            DocumentKind::OfficeSheet => "OFFICE_SHEET",
+            DocumentKind::OfficeSlides => "OFFICE_SLIDES",
+            DocumentKind::OfficeDrawing => "OFFICE_DRAWING",
+            DocumentKind::Pdf | DocumentKind::Other => {
+                return Err(DomainError::InvalidConfig(
+                    "cannot create an empty PDF or unknown document kind".into(),
+                ));
+            }
+        };
+        let query = "mutation NativeCreateDocument($input: CreateDocumentInput!) {
+            createDocument(input: $input) {
+                node {
+                    __typename
+                    ... on Document {
+                        id docType engine url updatedAt
+                        about { displayName }
+                        preview { url }
+                        can { read edit }
+                    }
+                }
+                omissions { path code }
+            }
+        }";
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum DocNode {
+            Document(Box<WireSpaceDocument>),
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct WireResult {
+            node: DocNode,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            create_document: WireResult,
+        }
+
+        let mut input = serde_json::Map::new();
+        input.insert("parent".into(), json!(req.parent_id));
+        input.insert("displayName".into(), json!(name));
+        input.insert("docType".into(), json!(doc_type_wire));
+        input.insert("role".into(), json!("STANDALONE"));
+        if req.doc_type == DocumentKind::Memo
+            && let Some(md) = req
+                .initial_markdown
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        {
+            input.insert("initialMarkdown".into(), json!(md));
+        }
+
+        let data: Data = self
+            .execute(query, json!({ "input": Value::Object(input) }))
+            .await?;
+        let DocNode::Document(doc) = data.create_document.node else {
+            return Err(DomainError::Protocol(
+                "createDocument did not return a Document node".into(),
+            ));
+        };
+        let title = doc
+            .about
+            .and_then(|a| a.display_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.to_string());
+        Ok(SpaceDocumentSummary {
+            id: DocumentId(doc.id),
+            doc_type: DocumentKind::from_wire(&doc.doc_type),
+            engine: doc.engine,
+            title,
+            url: doc
+                .url
+                .as_deref()
+                .and_then(|u| resolve_same_origin_url(u, self.endpoint.as_str())),
+            preview_url: doc
+                .preview
+                .as_ref()
+                .and_then(|p| resolve_same_origin_url(&p.url, self.endpoint.as_str())),
+            can_read: doc.can.read,
+            can_edit: doc.can.edit,
+            updated_at_ms: parse_rfc3339_ms(doc.updated_at.as_deref()).unwrap_or(0),
+        })
+    }
+
+    /// Updates an existing Post/Response's title, tagline, description, tags, or comments setting
+    /// (`Mutation.updatePost`).
+    pub async fn update_post(&self, req: &UpdatePostRequest) -> DomainResult<PostItem> {
+        let query = format!(
+            "mutation NativeUpdatePost($id: UUID!, $about: UpdateAboutInput, $tags: [String!], $commentsEnabled: Boolean) {{
+                updatePost(id: $id, about: $about, tags: $tags, commentsEnabled: $commentsEnabled) {{
+                    node {{
+                        __typename
+                        ... on Post {{ ...PostItemFields }}
+                    }}
+                }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum UpdatedNode {
+            Post(Box<WirePost>),
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct WireResult {
+            node: UpdatedNode,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            update_post: WireResult,
+        }
+
+        let mut about = serde_json::Map::new();
+        if let Some(dn) = req.display_name.as_deref().map(str::trim) {
+            if dn.is_empty() {
+                return Err(DomainError::InvalidConfig(
+                    "post title cannot be empty".into(),
+                ));
+            }
+            about.insert("displayName".into(), json!(dn));
+        }
+        if let Some(tl) = req.tagline.as_deref() {
+            about.insert("tagline".into(), json!(tl.trim()));
+        }
+        if let Some(desc) = req.description.as_deref() {
+            about.insert("description".into(), json!(desc.trim()));
+        }
+
+        let about_var = if about.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(about)
+        };
+        let data: Data = self
+            .execute(
+                &query,
+                json!({
+                    "id": req.post_id,
+                    "about": about_var,
+                    "tags": req.tags,
+                    "commentsEnabled": req.comments_enabled,
+                }),
+            )
+            .await?;
+        let UpdatedNode::Post(wire) = data.update_post.node else {
+            return Err(DomainError::Protocol(
+                "updatePost did not return a Post node".into(),
+            ));
+        };
+        Ok(wire.into_domain(&self.endpoint))
+    }
+
+    /// Deletes a Post or Response (`Mutation.deletePost`).
+    pub async fn delete_post(&self, post_id: Uuid) -> DomainResult<Uuid> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireDelete {
+            deleted_id: Uuid,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            delete_post: WireDelete,
+        }
+        let data: Data = self
+            .execute(
+                "mutation NativeDeletePost($id: UUID!) { deletePost(id: $id) { deletedId } }",
+                json!({ "id": post_id }),
+            )
+            .await?;
+        Ok(data.delete_post.deleted_id)
+    }
+
+    /// Transitions a Post lifecycle status using one of `Post.availableEvents`
+    /// (`Mutation.setPostStatus`).
+    pub async fn set_post_status(
+        &self,
+        post_id: Uuid,
+        event: &str,
+        notify: Option<bool>,
+    ) -> DomainResult<PostItem> {
+        let trimmed = event.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "post status event cannot be empty".into(),
+            ));
+        }
+        let query = format!(
+            "mutation NativeSetPostStatus($id: UUID!, $event: String!, $notify: Boolean) {{
+                setPostStatus(id: $id, event: $event, notify: $notify) {{ ...PostItemFields }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            set_post_status: WirePost,
+        }
+        let data: Data = self
+            .execute(
+                &query,
+                json!({ "id": post_id, "event": trimmed, "notify": notify }),
+            )
+            .await?;
+        Ok(data.set_post_status.into_domain(&self.endpoint))
+    }
+
+    /// Sets or clears (`emoji: None`) the viewer's reaction on a Post/Response (`Mutation.react`).
+    pub async fn react_to_post(
+        &self,
+        post_id: Uuid,
+        emoji: Option<&str>,
+    ) -> DomainResult<PostReactionSummary> {
+        let normalized = emoji.map(str::trim).filter(|s| !s.is_empty());
+        let query = "mutation NativeReactToPost($post: UUID!, $emoji: String) {
+            react(post: $post, emoji: $emoji) {
+                id
+                reactions { total emojis myReactionEmoji allowed }
+            }
+        }";
+        #[derive(Deserialize)]
+        struct WireReactedPost {
+            id: Uuid,
+            reactions: WireReactionsSummary,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            react: WireReactedPost,
+        }
+        let data: Data = self
+            .execute(query, json!({ "post": post_id, "emoji": normalized }))
+            .await?;
+        Ok(PostReactionSummary {
+            post_id: data.react.id,
+            total: u32::try_from(data.react.reactions.total.max(0)).unwrap_or(0),
+            emojis: data.react.reactions.emojis,
+            my_reaction_emoji: data.react.reactions.my_reaction_emoji,
+            allowed: data.react.reactions.allowed,
+        })
+    }
+
+    /// Executes server-backed scoped search across Spaces, Posts, Documents, and Actors
+    /// (`Query.search` in `search.graphql`).
+    pub async fn search_alkemio(
+        &self,
+        query_input: &AlkemioSearchQuery,
+    ) -> DomainResult<Vec<AlkemioSearchBucket>> {
+        let terms: Vec<String> = query_input
+            .terms
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Mirror `server-go` `internal/app/search.go`: at most 5 terms, each <= 128 chars.
+        if terms.len() > 5 {
+            return Err(DomainError::InvalidConfig(
+                "search accepts at most 5 terms".into(),
+            ));
+        }
+        if terms.iter().any(|t| t.chars().count() > 128) {
+            return Err(DomainError::InvalidConfig(
+                "each search term must be at most 128 characters".into(),
+            ));
+        }
+        let gql = "query NativeSearch($input: SearchInput!) {
+            search(input: $input) {
+                category
+                total
+                cursor
+                hits {
+                    score
+                    matched
+                    snippet
+                    room { id }
+                    space { id about { displayName } }
+                    parentPost { id about { displayName } }
+                    node {
+                        id
+                        entityType
+                        ... on Space { url about { displayName } }
+                        ... on Post { url about { displayName } }
+                        ... on Document { docType url documentAbout: about { displayName } }
+                        ... on Actor { actorAbout: about { displayName } }
+                    }
+                }
+            }
+        }";
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireSearchNode {
+            id: Uuid,
+            entity_type: String,
+            url: Option<String>,
+            about: Option<WireAbout>,
+            document_about: Option<WireAbout>,
+            actor_about: Option<WireAbout>,
+            doc_type: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireSearchHit {
+            #[serde(default)]
+            score: f64,
+            #[serde(default)]
+            matched: Vec<String>,
+            snippet: Option<String>,
+            room: Option<WireIdOnly>,
+            space: Option<WireParentSpace>,
+            parent_post: Option<WireParentSpace>,
+            node: Option<WireSearchNode>,
+        }
+        #[derive(Deserialize)]
+        struct WireSearchBucket {
+            category: String,
+            total: Option<i64>,
+            cursor: Option<String>,
+            #[serde(default)]
+            hits: Vec<WireSearchHit>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            #[serde(default)]
+            search: Vec<WireSearchBucket>,
+        }
+
+        let mut input = serde_json::Map::new();
+        input.insert("terms".into(), json!(terms));
+        if let Some(scope) = query_input.scope_id {
+            input.insert("scope".into(), json!(scope));
+        }
+        if let Some(stage) = query_input.stage_id {
+            input.insert("stage".into(), json!(stage));
+        }
+        // Validate, normalize, and deduplicate search categories against the 5 seeded `server-go`
+        // categories (`SPACES`, `COLLABORATION_TOOLS`, `FRAMINGS`, `CONTRIBUTIONS`, `CONTRIBUTORS`)
+        // so unknown or duplicate values are rejected cleanly and the `size` budget is exact.
+        const VALID_SEARCH_CATEGORIES: &[&str] = &[
+            "SPACES",
+            "COLLABORATION_TOOLS",
+            "FRAMINGS",
+            "CONTRIBUTIONS",
+            "CONTRIBUTORS",
+        ];
+        let mut categories: Vec<String> = Vec::new();
+        for raw in &query_input.categories {
+            let normalized = raw.trim().to_ascii_uppercase();
+            if normalized.is_empty() {
+                continue;
+            }
+            if !VALID_SEARCH_CATEGORIES.contains(&normalized.as_str()) {
+                return Err(DomainError::InvalidConfig(format!(
+                    "unknown search category `{normalized}`; expected one of: {}",
+                    VALID_SEARCH_CATEGORIES.join(", ")
+                )));
+            }
+            if !categories.contains(&normalized) {
+                categories.push(normalized);
+            }
+        }
+        if !categories.is_empty() {
+            input.insert("categories".into(), json!(categories));
+        }
+        if !query_input.types.is_empty() {
+            let wire_types: Vec<&str> = query_input.types.iter().map(|t| t.to_wire()).collect();
+            input.insert("types".into(), json!(wire_types));
+        }
+        // `server-go` (`internal/app/search.go:24,245`) enforces `size * categories <= 40` with
+        // 5 seeded categories when `categories` is omitted (server default `size` is 4).
+        // Omit `size` when unset (`0`) so the server applies its canonical default, and cap
+        // explicit sizes to the server's budget for the requested category count.
+        if query_input.size > 0 {
+            let cat_count = if categories.is_empty() {
+                5u32
+            } else {
+                u32::try_from(categories.len()).unwrap_or(5).max(1)
+            };
+            let max_size = (40 / cat_count).max(1);
+            input.insert("size".into(), json!(query_input.size.clamp(1, max_size)));
+        }
+        if let Some(raw_cursors) = query_input
+            .cursors_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed_cursors: Value = serde_json::from_str(raw_cursors).map_err(|e| {
+                DomainError::InvalidConfig(format!("invalid search cursors JSON: {e}"))
+            })?;
+            input.insert("cursors".into(), parsed_cursors);
+        }
+
+        let data: Data = self
+            .execute(gql, json!({ "input": Value::Object(input) }))
+            .await?;
+
+        let buckets = data
+            .search
+            .into_iter()
+            .map(|b| {
+                let hits = b
+                    .hits
+                    .into_iter()
+                    .filter_map(|h| {
+                        let node = h.node?;
+                        let title = node
+                            .document_about
+                            .or(node.about)
+                            .or(node.actor_about)
+                            .and_then(|a| a.display_name)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| node.entity_type.clone());
+                        let url = node
+                            .url
+                            .as_deref()
+                            .and_then(|u| resolve_same_origin_url(u, self.endpoint.as_str()));
+                        let score_millis =
+                            (h.score.clamp(0.0, 1_000_000.0) * 1000.0).round() as u32;
+                        let space_id = h.space.as_ref().map(|s| s.id);
+                        let space_title = h
+                            .space
+                            .and_then(|s| s.about)
+                            .and_then(|a| a.display_name)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let parent_post_id = h.parent_post.as_ref().map(|p| p.id);
+                        let parent_post_title = h
+                            .parent_post
+                            .and_then(|p| p.about)
+                            .and_then(|a| a.display_name)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        Some(AlkemioSearchHit {
+                            id: node.id,
+                            entity_type: node.entity_type,
+                            title,
+                            snippet: h
+                                .snippet
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty()),
+                            url,
+                            score_millis,
+                            matched_fields: h.matched,
+                            space_id,
+                            space_title,
+                            parent_post_id,
+                            parent_post_title,
+                            document_kind: node.doc_type.as_deref().map(DocumentKind::from_wire),
+                            room_id: h.room.map(|r| RoomId(r.id)),
+                        })
+                    })
+                    .collect();
+                AlkemioSearchBucket {
+                    category: b.category,
+                    total: b.total.and_then(|v| u32::try_from(v).ok()),
+                    cursor: b.cursor,
+                    hits,
+                }
+            })
+            .collect();
+        Ok(buckets)
+    }
+
+    /// Submits a Space membership application (`Mutation.apply(actor, target, answers)`).
+    /// `answers` MUST be a JSON array matching `membership.graphql:51` and
+    /// `internal/app/membership_apply.go` (`[{question, value, sort_order}]`).
+    pub async fn apply_to_space(
+        &self,
+        actor_id: Uuid,
+        space_id: Uuid,
+        answers: &[SpaceApplicationAnswer],
+    ) -> DomainResult<SpaceApplicationResult> {
+        let answers_json: Vec<Value> = answers
+            .iter()
+            .map(|a| {
+                json!({
+                    "question": a.question,
+                    "value": a.value,
+                    "sort_order": a.sort_order,
+                })
+            })
+            .collect();
+        let query = "mutation NativeApplyToSpace($actor: UUID!, $target: UUID!, $answers: JSON!) {
+            apply(actor: $actor, target: $target, answers: $answers) {
+                request { id state }
+                node {
+                    __typename
+                    ... on Space { id membership { status } }
+                }
+            }
+        }";
+        #[derive(Deserialize)]
+        struct WireReq {
+            id: Uuid,
+        }
+        #[derive(Deserialize)]
+        struct WireMemberStatus {
+            status: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum AppliedNode {
+            Space {
+                membership: Option<WireMemberStatus>,
+            },
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct WireApply {
+            request: Option<WireReq>,
+            node: Option<AppliedNode>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            apply: WireApply,
+        }
+        let data: Data = self
+            .execute(
+                query,
+                json!({
+                    "actor": actor_id,
+                    "target": space_id,
+                    "answers": answers_json,
+                }),
+            )
+            .await?;
+        let status = match data.apply.node {
+            Some(AppliedNode::Space { membership }) => membership
+                .and_then(|m| parse_membership_status(m.status.as_deref()))
+                .unwrap_or(SpaceMembershipStatus::Applied),
+            _ => SpaceMembershipStatus::Applied,
+        };
+        Ok(SpaceApplicationResult {
+            space_id,
+            status,
+            request_id: data.apply.request.map(|r| r.id),
+        })
+    }
+
+    /// Fetches platform singleton pointers (`Query.config.pointers` in `public.graphql`).
+    pub async fn get_platform_config_pointers(&self) -> DomainResult<PlatformConfigPointers> {
+        let query = "query NativePlatformConfigPointers {
+            config {
+                pointers {
+                    forumSpace
+                    releasesCategory
+                    guidanceVirtualContributor
+                }
+            }
+        }";
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WirePointers {
+            forum_space: Option<Uuid>,
+            releases_category: Option<Uuid>,
+            guidance_virtual_contributor: Option<Uuid>,
+        }
+        #[derive(Deserialize)]
+        struct WireConfig {
+            pointers: WirePointers,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            config: WireConfig,
+        }
+        let data: Data = self.execute(query, json!({})).await?;
+        Ok(PlatformConfigPointers {
+            forum_space_id: data.config.pointers.forum_space,
+            releases_category_id: data.config.pointers.releases_category,
+            guidance_virtual_contributor_id: data.config.pointers.guidance_virtual_contributor,
+        })
+    }
+
+    /// Loads the platform Forum, its categories, and each readable category's discussions
+    /// (`forums.graphql` `node(id: forumSpace)`).
+    pub async fn get_forum(&self, forum_id: Uuid) -> DomainResult<Option<ForumView>> {
+        let query = format!(
+            "query NativeForum($id: UUID!) {{
+                node(id: $id) {{
+                    __typename
+                    ... on Forum {{
+                        id
+                        can {{ privileges }}
+                        categories {{
+                            id
+                            handle
+                            archived
+                            can {{ privileges }}
+                            posts {{ ...PostItemFields }}
+                        }}
+                    }}
+                }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        struct WireForumCan {
+            #[serde(default)]
+            privileges: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct WireForumCategory {
+            id: Uuid,
+            handle: String,
+            archived: Option<bool>,
+            can: WireForumCan,
+            posts: Option<Vec<WirePost>>,
+        }
+        #[derive(Deserialize)]
+        struct WireForum {
+            id: Uuid,
+            can: WireForumCan,
+            categories: Option<Vec<WireForumCategory>>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum ForumNode {
+            Forum(WireForum),
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            node: Option<ForumNode>,
+        }
+        let data: Data = self.execute(&query, json!({ "id": forum_id })).await?;
+        let Some(ForumNode::Forum(forum)) = data.node else {
+            return Ok(None);
+        };
+        let can_read = forum
+            .can
+            .privileges
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("READ"))
+            || forum.categories.is_some();
+        let categories = forum
+            .categories
+            .unwrap_or_default()
+            .into_iter()
+            .map(|cat| {
+                let can_create_post = cat.can.privileges.iter().any(|p| {
+                    p.eq_ignore_ascii_case("CREATE_POST")
+                        || p.eq_ignore_ascii_case("CONTRIBUTE")
+                        || p.eq_ignore_ascii_case("CREATE")
+                });
+                let title = cat
+                    .handle
+                    .split(['-', '_'])
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| {
+                        let mut chars = seg.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                format!("{}{}", first.to_uppercase(), chars.as_str())
+                            }
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                ForumCategoryView {
+                    id: cat.id,
+                    title: if title.is_empty() {
+                        cat.handle.clone()
+                    } else {
+                        title
+                    },
+                    handle: cat.handle,
+                    archived: cat.archived.unwrap_or(false),
+                    can_create_post,
+                    posts: cat
+                        .posts
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| p.into_domain(&self.endpoint))
+                        .collect(),
+                }
+            })
+            .collect();
+        Ok(Some(ForumView {
+            id: forum.id,
+            can_read,
+            categories,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -2270,5 +3369,278 @@ mod tests {
         );
         let err = loop_client.list_my_spaces().await.unwrap_err();
         assert!(matches!(err, DomainError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn phase2_contribute_mutations_search_apply_and_forum_contract_roundtrip() {
+        let space_id = Uuid::new_v4();
+        let post_id = Uuid::new_v4();
+        let doc_id = Uuid::new_v4();
+        let forum_id = Uuid::new_v4();
+        let cat_id = Uuid::new_v4();
+        let req_id = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+
+        let endpoint = spawn_gql_mock(move |auth, body| {
+            assert_eq!(auth, "Bearer tok-p2");
+            let q = body["query"].as_str().unwrap_or("");
+            if q.contains("mutation NativeCreatePost") {
+                let input = &body["variables"]["input"];
+                assert_eq!(input["parent"], json!(space_id));
+                assert_eq!(input["blueprint"]["v"], json!(1));
+                assert_eq!(input["blueprint"]["root"], json!("post"));
+                assert_eq!(input["blueprint"]["nodes"][0]["data"]["content_kind"], json!("document"));
+                assert_eq!(input["blueprint"]["nodes"][1]["data"]["doc_type"], json!("richtext"));
+                assert_eq!(input["blueprint"]["nodes"][1]["data"]["engine"], json!("yjs"));
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "createPost": {
+                                "node": {
+                                    "__typename": "Post",
+                                    "id": post_id,
+                                    "handle": "memo-post",
+                                    "status": "PUBLISHED",
+                                    "availableEvents": ["ARCHIVE"],
+                                    "contentKind": "document",
+                                    "responseCount": 0,
+                                    "commentsEnabled": true,
+                                    "about": { "displayName": "Flood Memo" },
+                                    "reactions": { "total": 0, "emojis": [], "myReactionEmoji": null, "allowed": ["👍", "❤️"] },
+                                    "can": { "read": true, "update": true, "delete": true, "respond": false, "readAllResponses": false, "comment": true, "react": true, "vote": false, "publish": true },
+                                    "content": {
+                                        "__typename": "DocumentContent",
+                                        "document": {
+                                            "id": doc_id,
+                                            "docType": "RICHTEXT",
+                                            "engine": "yjs",
+                                            "about": { "displayName": "Flood Memo" },
+                                            "can": { "read": true, "edit": true }
+                                        }
+                                    }
+                                },
+                                "omissions": []
+                            }
+                        }
+                    }),
+                )
+            } else if q.contains("mutation NativeCreateDocument") {
+                assert_eq!(body["variables"]["input"]["docType"], json!("RICHTEXT"));
+                assert_eq!(body["variables"]["input"]["initialMarkdown"], json!("# Hello"));
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "createDocument": {
+                                "node": {
+                                    "__typename": "Document",
+                                    "id": doc_id,
+                                    "docType": "RICHTEXT",
+                                    "engine": "yjs",
+                                    "about": { "displayName": "Standalone Memo" },
+                                    "can": { "read": true, "edit": true }
+                                },
+                                "omissions": []
+                            }
+                        }
+                    }),
+                )
+            } else if q.contains("mutation NativeReactToPost") {
+                assert_eq!(body["variables"]["post"], json!(post_id));
+                assert_eq!(body["variables"]["emoji"], json!("👍"));
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "react": {
+                                "id": post_id,
+                                "reactions": { "total": 1, "emojis": ["👍"], "myReactionEmoji": "👍", "allowed": ["👍", "🔥"] }
+                            }
+                        }
+                    }),
+                )
+            } else if q.contains("query NativeSearch") {
+                assert_eq!(body["variables"]["input"]["scope"], json!(space_id));
+                assert_eq!(body["variables"]["input"]["terms"], json!(["flood"]));
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "search": [{
+                                "category": "FRAMINGS",
+                                "total": 1,
+                                "cursor": "cur-1",
+                                "hits": [{
+                                    "score": 0.912,
+                                    "matched": ["displayName"],
+                                    "snippet": "Coastal flood mitigation",
+                                    "space": { "id": space_id, "about": { "displayName": "Coastal" } },
+                                    "node": { "id": post_id, "entityType": "post", "url": "/coastal/posts/flood", "about": { "displayName": "Flood Memo" } }
+                                }]
+                            }]
+                        }
+                    }),
+                )
+            } else if q.contains("mutation NativeApplyToSpace") {
+                assert_eq!(body["variables"]["actor"], json!(actor_id));
+                assert_eq!(body["variables"]["target"], json!(space_id));
+                assert!(body["variables"]["answers"].is_array());
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "apply": {
+                                "request": { "id": req_id, "state": "NEW" },
+                                "node": { "__typename": "Space", "id": space_id, "membership": { "status": "APPLIED" } }
+                            }
+                        }
+                    }),
+                )
+            } else if q.contains("query NativePlatformConfigPointers") {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "config": {
+                                "pointers": {
+                                    "forumSpace": forum_id,
+                                    "releasesCategory": cat_id,
+                                    "guidanceVirtualContributor": null
+                                }
+                            }
+                        }
+                    }),
+                )
+            } else if q.contains("query NativeForum") {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "node": {
+                                "__typename": "Forum",
+                                "id": forum_id,
+                                "can": { "privileges": ["READ"] },
+                                "categories": [{
+                                    "id": cat_id,
+                                    "handle": "release-notes",
+                                    "archived": false,
+                                    "can": { "privileges": ["READ", "CREATE_POST"] },
+                                    "posts": [{
+                                        "id": post_id,
+                                        "handle": "v1",
+                                        "status": "PUBLISHED",
+                                        "contentKind": "text",
+                                        "responseCount": 0,
+                                        "commentsEnabled": true,
+                                        "about": { "displayName": "Welcome Discussion" }
+                                    }]
+                                }]
+                            }
+                        }
+                    }),
+                )
+            } else if q.contains("mutation NativeDeletePost") {
+                (200, json!({ "data": { "deletePost": { "deletedId": post_id } } }))
+            } else {
+                panic!("unexpected query: {q}");
+            }
+        })
+        .await;
+
+        let client = AlkemioGraphqlClient::new(
+            reqwest::Client::new(),
+            endpoint,
+            Arc::new(StaticToken("tok-p2")),
+        );
+
+        // Verify link blueprint uses declared role `"item"` and rejects credentialed URLs.
+        let bad_link = SpacePostDraft {
+            kind: PostDraftKind::Link,
+            title: "Bad".into(),
+            link_url: Some("https://user:pass@example.org".into()),
+            ..SpacePostDraft::default()
+        };
+        assert!(AlkemioGraphqlClient::build_post_blueprint(&bad_link).is_err());
+
+        let good_link = SpacePostDraft {
+            kind: PostDraftKind::Link,
+            title: "Report".into(),
+            link_url: Some("https://example.org/report".into()),
+            ..SpacePostDraft::default()
+        };
+        let link_bp = AlkemioGraphqlClient::build_post_blueprint(&good_link).unwrap();
+        assert_eq!(link_bp["links"][0]["role"], json!("item"));
+        assert_eq!(
+            link_bp["links"][0]["uri"],
+            json!("https://example.org/report")
+        );
+
+        let memo_draft = SpacePostDraft {
+            id: Uuid::new_v4(),
+            space_id,
+            parent_id: space_id,
+            kind: PostDraftKind::Memo,
+            title: "Flood Memo".into(),
+            ..SpacePostDraft::default()
+        };
+        let created = client.create_post(&memo_draft).await.unwrap();
+        assert_eq!(created.post.id, post_id);
+        assert_eq!(created.created_document_id, Some(DocumentId(doc_id)));
+        assert_eq!(created.post.allowed_reaction_emojis, vec!["👍", "❤️"]);
+
+        let standalone = client
+            .create_standalone_document(&CreateStandaloneDocumentRequest {
+                parent_id: space_id,
+                display_name: "Standalone Memo".into(),
+                doc_type: DocumentKind::Memo,
+                initial_markdown: Some("# Hello".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(standalone.id, DocumentId(doc_id));
+
+        let reacted = client.react_to_post(post_id, Some("👍")).await.unwrap();
+        assert_eq!(reacted.total, 1);
+        assert_eq!(reacted.my_reaction_emoji.as_deref(), Some("👍"));
+
+        let buckets = client
+            .search_alkemio(&AlkemioSearchQuery {
+                terms: vec!["flood".into()],
+                scope_id: Some(space_id),
+                size: 0,
+                ..AlkemioSearchQuery::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].hits[0].id, post_id);
+        assert_eq!(buckets[0].hits[0].score_millis, 912);
+
+        let applied = client
+            .apply_to_space(
+                actor_id,
+                space_id,
+                &[SpaceApplicationAnswer {
+                    question: "Why would you like to join?".into(),
+                    value: "Happy to contribute".into(),
+                    sort_order: 0.0,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.status, SpaceMembershipStatus::Applied);
+        assert_eq!(applied.request_id, Some(req_id));
+
+        let ptrs = client.get_platform_config_pointers().await.unwrap();
+        assert_eq!(ptrs.forum_space_id, Some(forum_id));
+
+        let forum = client.get_forum(forum_id).await.unwrap().unwrap();
+        assert_eq!(forum.categories.len(), 1);
+        assert_eq!(forum.categories[0].title, "Release Notes");
+        assert!(forum.categories[0].can_create_post);
+        assert_eq!(forum.categories[0].posts[0].title, "Welcome Discussion");
+
+        assert_eq!(client.delete_post(post_id).await.unwrap(), post_id);
     }
 }

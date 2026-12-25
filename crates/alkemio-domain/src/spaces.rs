@@ -150,7 +150,7 @@ impl Default for SpaceSummary {
 }
 
 /// Full Space orientation & capability payload (`Outline` sheet + one-time `Welcome` sheet + lens header).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpaceDetail {
     pub summary: SpaceSummary,
     pub description: Option<String>,
@@ -166,6 +166,8 @@ pub struct SpaceDetail {
     pub updates_room_id: Option<RoomId>,
     pub membership: SpaceMembershipSummary,
     pub can: SpaceCan,
+    #[serde(default)]
+    pub application_form: Option<SpaceApplicationForm>,
 }
 
 /// Post lifecycle status (`posts.graphql` `enum PostStatus`).
@@ -198,6 +200,8 @@ pub struct PostCan {
     pub comment: bool,
     pub react: bool,
     pub vote: bool,
+    #[serde(default)]
+    pub publish: bool,
 }
 
 /// Typed `Post.contentKind` (`posts.graphql`).
@@ -470,6 +474,12 @@ pub struct PostItem {
     pub updated_at_ms: i64,
     pub reaction_total: u32,
     pub my_reaction_emoji: Option<String>,
+    #[serde(default)]
+    pub reaction_emojis: Vec<String>,
+    #[serde(default)]
+    pub allowed_reaction_emojis: Vec<String>,
+    #[serde(default)]
+    pub available_events: Vec<String>,
     pub room: Option<PostRoomRef>,
     pub can: PostCan,
     pub document: Option<SpaceDocumentSummary>,
@@ -767,6 +777,351 @@ pub struct SpaceLensState {
     pub active_response_id: Option<Uuid>,
     pub welcomed_at_ms: Option<i64>,
     pub updated_at_ms: i64,
+}
+
+/// Shared Rust rule for whether a Space Post surfaces in the lens `Needs you` band
+/// (`docs/SPACES-UX-CONCEPT.md` §3.1): currently covers open unvoted polls the viewer can vote in
+/// (avoiding flooding `Needs you` with open callouts until a per-viewer responded signal exists).
+pub fn post_needs_user_attention(post: &PostItem) -> bool {
+    post.poll.as_ref().is_some_and(|poll| {
+        poll.status == PollStatus::Open && poll.my_votes.is_empty() && post.can.vote
+    })
+}
+
+/// Authored content kind for creating a Post or structured Response (`WP-M7-2`, `posts.graphql`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostDraftKind {
+    Text,
+    Link,
+    Memo,
+    Whiteboard,
+    OfficeText,
+    OfficeSheet,
+    OfficeSlides,
+    OfficeDrawing,
+}
+
+impl PostDraftKind {
+    pub fn to_work_object_kind(self, is_response: bool) -> WorkObjectKind {
+        match self {
+            Self::Memo => WorkObjectKind::Memo,
+            Self::Whiteboard => WorkObjectKind::Whiteboard,
+            Self::OfficeText | Self::OfficeSheet | Self::OfficeSlides | Self::OfficeDrawing => {
+                WorkObjectKind::OfficeDoc
+            }
+            Self::Text | Self::Link => {
+                if is_response {
+                    WorkObjectKind::Response
+                } else {
+                    WorkObjectKind::Post
+                }
+            }
+        }
+    }
+
+    pub fn document_kind(self) -> Option<DocumentKind> {
+        match self {
+            Self::Memo => Some(DocumentKind::Memo),
+            Self::Whiteboard => Some(DocumentKind::Whiteboard),
+            Self::OfficeText => Some(DocumentKind::OfficeText),
+            Self::OfficeSheet => Some(DocumentKind::OfficeSheet),
+            Self::OfficeSlides => Some(DocumentKind::OfficeSlides),
+            Self::OfficeDrawing => Some(DocumentKind::OfficeDrawing),
+            Self::Text | Self::Link => None,
+        }
+    }
+}
+
+/// Explicit publish lifecycle for durable local drafts — NEVER blindly auto-retried on failure
+/// so transient network errors can never create duplicate Posts or Responses (`WP-M7-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostDraftPublishState {
+    #[default]
+    Draft,
+    Publishing,
+    Failed,
+}
+
+/// Durable local draft for a new Space Post, structured Response, or Forum discussion (`WP-M7-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpacePostDraft {
+    pub id: Uuid,
+    pub space_id: Uuid,
+    /// Target parent UUID: Space ID (for a Space post), parent Post ID (for a Response),
+    /// or ForumCategory ID (for a Forum discussion).
+    pub parent_id: Uuid,
+    pub parent_is_post: bool,
+    pub stage_id: Option<Uuid>,
+    pub kind: PostDraftKind,
+    pub title: String,
+    pub tagline: Option<String>,
+    pub description: Option<String>,
+    pub link_url: Option<String>,
+    pub initial_markdown: Option<String>,
+    pub tags: Vec<String>,
+    pub comments_enabled: bool,
+    pub publish_immediately: bool,
+    pub notify_members: bool,
+    pub publish_state: PostDraftPublishState,
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl Default for SpacePostDraft {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            space_id: Uuid::nil(),
+            parent_id: Uuid::nil(),
+            parent_is_post: false,
+            stage_id: None,
+            kind: PostDraftKind::Text,
+            title: String::new(),
+            tagline: None,
+            description: None,
+            link_url: None,
+            initial_markdown: None,
+            tags: Vec::new(),
+            comments_enabled: true,
+            publish_immediately: true,
+            notify_members: true,
+            publish_state: PostDraftPublishState::Draft,
+            last_error: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+/// Input for updating an existing Post or Response (`Mutation.updatePost`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePostRequest {
+    pub post_id: Uuid,
+    pub display_name: Option<String>,
+    pub tagline: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub comments_enabled: Option<bool>,
+}
+
+/// Input for creating a standalone Document (`Mutation.createDocument`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateStandaloneDocumentRequest {
+    pub parent_id: Uuid,
+    pub display_name: String,
+    pub doc_type: DocumentKind,
+    pub initial_markdown: Option<String>,
+}
+
+/// Server-confirmed result of publishing a Post/Response (`Mutation.createPost`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedPostResult {
+    pub post: PostItem,
+    pub created_document_id: Option<DocumentId>,
+    pub omissions: Vec<String>,
+}
+
+/// Authoritative reaction summary returned by `Mutation.react(post, emoji)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostReactionSummary {
+    pub post_id: Uuid,
+    pub total: u32,
+    pub emojis: Vec<String>,
+    pub my_reaction_emoji: Option<String>,
+    pub allowed: Vec<String>,
+}
+
+/// `search.graphql` `enum SearchResultType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlkemioSearchResultType {
+    Space,
+    Subspace,
+    Callout,
+    Post,
+    Whiteboard,
+    Memo,
+    CollaboraDocument,
+    User,
+    Organization,
+}
+
+impl AlkemioSearchResultType {
+    pub fn to_wire(self) -> &'static str {
+        match self {
+            Self::Space => "SPACE",
+            Self::Subspace => "SUBSPACE",
+            Self::Callout => "CALLOUT",
+            Self::Post => "POST",
+            Self::Whiteboard => "WHITEBOARD",
+            Self::Memo => "MEMO",
+            Self::CollaboraDocument => "COLLABORA_DOCUMENT",
+            Self::User => "USER",
+            Self::Organization => "ORGANIZATION",
+        }
+    }
+}
+
+/// Input for server-backed scoped search (`Query.search`).
+/// Note: `server-go` enforces `size * categories.len() <= 40` (`internal/app/search.go:24,245`)
+/// with 5 seeded categories when `categories` is omitted (`SPACES`, `COLLABORATION_TOOLS`,
+/// `FRAMINGS`, `CONTRIBUTIONS`, `CONTRIBUTORS`). Leaving `size == 0` omits `size` so the
+/// server uses its canonical default (`4`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlkemioSearchQuery {
+    pub terms: Vec<String>,
+    pub scope_id: Option<Uuid>,
+    pub stage_id: Option<Uuid>,
+    /// Optional subset of `server-go` category names (`SPACES`, `COLLABORATION_TOOLS`,
+    /// `FRAMINGS`, `CONTRIBUTIONS`, `CONTRIBUTORS`). Normalized, deduplicated, and validated
+    /// before dispatch.
+    #[serde(default)]
+    pub categories: Vec<String>,
+    pub types: Vec<AlkemioSearchResultType>,
+    pub size: u32,
+    pub cursors_json: Option<String>,
+}
+
+/// One typed search hit returned inside an [`AlkemioSearchBucket`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlkemioSearchHit {
+    pub id: Uuid,
+    pub entity_type: String,
+    pub title: String,
+    pub snippet: Option<String>,
+    pub url: Option<String>,
+    /// Server float score scaled by 1000 for deterministic integer FFI transport.
+    pub score_millis: u32,
+    pub matched_fields: Vec<String>,
+    pub space_id: Option<Uuid>,
+    pub space_title: Option<String>,
+    pub parent_post_id: Option<Uuid>,
+    pub parent_post_title: Option<String>,
+    pub document_kind: Option<DocumentKind>,
+    pub room_id: Option<RoomId>,
+}
+
+/// Categorized result bucket from `Query.search` with cursor pagination token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlkemioSearchBucket {
+    pub category: String,
+    pub total: Option<u32>,
+    pub cursor: Option<String>,
+    pub hits: Vec<AlkemioSearchHit>,
+}
+
+/// Platform singleton pointers from `Query.config.pointers` (`public.graphql`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformConfigPointers {
+    pub forum_space_id: Option<Uuid>,
+    pub releases_category_id: Option<Uuid>,
+    pub guidance_virtual_contributor_id: Option<Uuid>,
+}
+
+/// Single category inside the platform Forum (`forums.graphql`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumCategoryView {
+    pub id: Uuid,
+    pub handle: String,
+    pub title: String,
+    pub archived: bool,
+    pub can_create_post: bool,
+    pub posts: Vec<PostItem>,
+}
+
+/// Platform Forum read view (`forums.graphql` `node(id: forumSpace)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumView {
+    pub id: Uuid,
+    pub can_read: bool,
+    pub categories: Vec<ForumCategoryView>,
+}
+
+/// One question inside a Space's membership application form (`Space.applicationForm`).
+/// `question` is kept verbatim (untrimmed) because `server-go` matches submitted answers on the
+/// exact `(question, sort_order)` pair (`internal/app/membership_apply.go:172`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpaceApplicationQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub explanation: Option<String>,
+    pub required: bool,
+    pub max_length: u32,
+    pub sort_order: f64,
+}
+
+/// Parsed Space membership application form (`Space.applicationForm`, matching `server-go`
+/// `internal/app/membership_apply.go`). `message_max_length` is `0` when omitted by the server
+/// (the entity config cap is not projected on `Space.applicationForm`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpaceApplicationForm {
+    #[serde(default)]
+    pub description: Option<String>,
+    pub questions: Vec<SpaceApplicationQuestion>,
+    pub message_max_length: u32,
+}
+
+/// One structured answer submitted to `Mutation.apply(actor, target, answers)` (`membership.graphql:51`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpaceApplicationAnswer {
+    pub question: String,
+    pub value: String,
+    pub sort_order: f64,
+}
+
+/// Result of submitting a Space membership application (`Mutation.apply`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceApplicationResult {
+    pub space_id: Uuid,
+    pub status: SpaceMembershipStatus,
+    pub request_id: Option<Uuid>,
+}
+
+/// Persisted Space room watch registration (`WP-M7-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchedSpaceRoom {
+    pub room_id: RoomId,
+    pub space_id: Uuid,
+    pub kind: RoomKind,
+    pub title: String,
+    pub watched_at_ms: i64,
+}
+
+/// Currently visible Space / Post / Forum context for targeted `graphql-transport-ws` live
+/// subscriptions (`subscription.graphql`). Unset fields unsubscribe immediately.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceLiveContext {
+    pub space_id: Option<Uuid>,
+    pub post_id: Option<Uuid>,
+    pub forum_id: Option<Uuid>,
+}
+
+/// Live push event received over `graphql-transport-ws` for the active visible context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SpaceLiveEvent {
+    NotificationsUnreadCountChanged {
+        count: u32,
+    },
+    SpaceActivityCreated {
+        space_id: Uuid,
+        activity: SpaceActivityItem,
+    },
+    PostChanged {
+        post: PostItem,
+    },
+    ResponseCreated {
+        parent_post_id: Uuid,
+        response: PostItem,
+    },
+    ForumDiscussionCreated {
+        forum_id: Uuid,
+        post: PostItem,
+    },
 }
 
 /// Deterministically merges local unfinished drafts, local recently-opened work objects,
@@ -1106,5 +1461,82 @@ mod tests {
             PollResultsVisibility::Hidden,
             true
         ));
+    }
+
+    #[test]
+    fn post_needs_user_attention_only_flags_open_unvoted_votable_polls() {
+        let mut post = PostItem {
+            id: Uuid::new_v4(),
+            space_id: None,
+            space_title: None,
+            parent_post_id: None,
+            stage_id: None,
+            stage_name: None,
+            handle: "p".into(),
+            url: None,
+            title: "Decision poll".into(),
+            tagline: None,
+            description: None,
+            tags: Vec::new(),
+            sort_order: 0,
+            status: PostStatus::Published,
+            content_kind: PostContentKind::Poll,
+            response_kind: Some("text".into()),
+            response_count: 0,
+            comments_enabled: true,
+            author: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            reaction_total: 0,
+            my_reaction_emoji: None,
+            reaction_emojis: Vec::new(),
+            allowed_reaction_emojis: Vec::new(),
+            available_events: Vec::new(),
+            room: None,
+            can: PostCan {
+                vote: true,
+                respond: true,
+                read_all_responses: true,
+                ..PostCan::default()
+            },
+            document: None,
+            poll: Some(PollContentView {
+                question: "Approve?".into(),
+                status: PollStatus::Open,
+                deadline_ms: None,
+                options: Vec::new(),
+                total_votes: None,
+                my_votes: Vec::new(),
+                allows_multiple: false,
+                min_choices: 1,
+                max_choices: 1,
+                results_visibility: PollResultsVisibility::Visible,
+            }),
+            event: None,
+            link: None,
+            gallery: Vec::new(),
+            curated_contributors: Vec::new(),
+            curated_spaces: Vec::new(),
+        };
+        assert!(post_needs_user_attention(&post));
+
+        // Already voted -> false
+        post.poll.as_mut().unwrap().my_votes.push(Uuid::new_v4());
+        assert!(!post_needs_user_attention(&post));
+
+        // Closed poll -> false
+        post.poll.as_mut().unwrap().my_votes.clear();
+        post.poll.as_mut().unwrap().status = PollStatus::Closed;
+        assert!(!post_needs_user_attention(&post));
+
+        // Open unvoted poll without vote permission -> false
+        post.poll.as_mut().unwrap().status = PollStatus::Open;
+        post.can.vote = false;
+        assert!(!post_needs_user_attention(&post));
+
+        // Non-poll callout with respond/review permissions does NOT falsely set attention dot
+        post.poll = None;
+        post.content_kind = PostContentKind::Text;
+        assert!(!post_needs_user_attention(&post));
     }
 }
