@@ -19,6 +19,8 @@ public final class MacNotificationCoordinator: NSObject {
     public var onSelectRoom: ((String, String?) -> Void)?
 
     private var isConfigured = false
+    private var latestBadgeCount: Int = 0
+    private var latestBadgeLabel: String?
 
     private static var isRunningInsideAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -29,7 +31,11 @@ public final class MacNotificationCoordinator: NSObject {
         isConfigured = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+            Task { @MainActor in
+                MacNotificationCoordinator.shared.applyCurrentDockBadge()
+            }
+        }
     }
 
     public func isSystemNotificationAuthorized() async -> Bool {
@@ -75,8 +81,28 @@ public final class MacNotificationCoordinator: NSObject {
     }
 
     public func updateDockBadge(_ label: String?) {
+        let parsedCount: Int
+        if let label, !label.isEmpty {
+            parsedCount = Int(label.replacingOccurrences(of: "+", with: "")) ?? 1
+        } else {
+            parsedCount = 0
+        }
+        updateDockBadge(count: parsedCount, label: label)
+    }
+
+    public func updateDockBadge(count: Int, label: String?) {
+        latestBadgeCount = max(0, count)
+        latestBadgeLabel = label
+        applyCurrentDockBadge()
+    }
+
+    private func applyCurrentDockBadge() {
         guard Self.isRunningInsideAppBundle else { return }
-        NSApplication.shared.dockTile.badgeLabel = label
+        let dockTile = NSApplication.shared.dockTile
+        dockTile.badgeLabel = latestBadgeLabel
+        dockTile.display()
+        let countToApply = latestBadgeCount
+        UNUserNotificationCenter.current().setBadgeCount(countToApply) { _ in }
     }
 
     public func postIncomingMessage(_ notification: IncomingMessageNotification) {

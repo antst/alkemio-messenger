@@ -14,6 +14,7 @@ public final class IOSNotificationCoordinator: NSObject {
 
     public private(set) var apnsTokenHex: String?
     private var hasRequestedAuthorization = false
+    private var latestBadgeCount: Int = 0
     private var onOpenRoom: ((String) -> Void)?
     private var isRoomActivelyFocused: ((String) -> Bool)?
 
@@ -36,7 +37,18 @@ public final class IOSNotificationCoordinator: NSObject {
             if granted {
                 UIApplication.shared.registerForRemoteNotifications()
             }
+            applyCurrentAppIconBadge()
         }
+    }
+
+    public func updateAppIconBadge(count: Int) {
+        latestBadgeCount = max(0, count)
+        applyCurrentAppIconBadge()
+    }
+
+    private func applyCurrentAppIconBadge() {
+        let countToApply = latestBadgeCount
+        UNUserNotificationCenter.current().setBadgeCount(countToApply) { _ in }
     }
 
     public func didRegisterAPNsToken(_ deviceToken: Data) {
