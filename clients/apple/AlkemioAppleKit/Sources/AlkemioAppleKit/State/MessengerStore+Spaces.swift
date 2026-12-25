@@ -308,6 +308,7 @@ extension MessengerStore {
         guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
 
         activeSpaceLensId = spaceId
+        isPlatformForumActive = false
         showSpaceSwitcherSidebar = false
         activeSpaceDetail = nil
         activeSpaceScope = .all
@@ -376,6 +377,9 @@ extension MessengerStore {
             } else if selectedSpacePostId == nil {
                 selectedSpacePostId = page.items.first?.id
             }
+            loadPostDrafts(spaceId: spaceId)
+            refreshWatchedSpaceRooms(spaceId: spaceId)
+            syncSpaceLiveContext()
         } catch {
             guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
             spacesError = UserFacingError.message(for: error)
@@ -735,6 +739,7 @@ extension MessengerStore {
         }
         selectNotification(item.id, startDwellTimer: true)
         if Self.isPersonalMentionNotification(item) {
+            persistOpenedPersonalMention(notificationId: item.id)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let ok = await self.markAlkemioNotificationRead(id: item.id)
@@ -1471,6 +1476,7 @@ extension MessengerStore {
         showActivityEarlierList = false
         completedActivityQueueItemIds.removeAll()
         activityQueueSnapshotIds = []
+        resetSpacesPhase2State()
         closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: false)
     }
 

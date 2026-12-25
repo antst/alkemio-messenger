@@ -1,0 +1,632 @@
+import AlkemioFFI
+import SwiftUI
+import XCTest
+@testable import AlkemioAppleKit
+
+#if os(macOS)
+import AppKit
+#endif
+
+/// Comprehensive unit tests + Light/Dark Visual QA capture for `WP-M7-2b` (Spaces Phase 2)
+/// and the iOS `"Edit message"` visibility addendum.
+final class WPM7Phase2Tests: XCTestCase {
+    // MARK: - 1. Space Application Form Verbatim Question Keys & SortOrder
+
+    @MainActor
+    func testSpaceApplicationAnswersPreserveVerbatimQuestionStringsAndExactSortOrder() {
+        let q1 = FfiSpaceApplicationQuestion(
+            question: "  Why do you want to join?  ",
+            required: true,
+            maxLength: 300,
+            sortOrder: 2.5,
+            explanation: "Keep spaces verbatim"
+        )
+        let q2 = FfiSpaceApplicationQuestion(
+            question: "What region do you monitor?",
+            required: false,
+            maxLength: 120,
+            sortOrder: 1.0,
+            explanation: nil
+        )
+        let rawValues: [String: String] = [
+            "2.5::  Why do you want to join?  ": "  Sharing hydrology telemetry.  ",
+            "1.0::What region do you monitor?": "North River Basin",
+        ]
+        let answers = SpaceApplicationSheetView.buildSubmissionAnswers(
+            questions: [q1, q2],
+            rawValuesByKey: rawValues
+        )
+        XCTAssertEqual(answers.count, 2)
+        // Sorted by sortOrder ascending: 1.0 then 2.5
+        XCTAssertEqual(answers[0].sortOrder, 1.0)
+        XCTAssertEqual(answers[0].question, "What region do you monitor?")
+        XCTAssertEqual(answers[0].value, "North River Basin")
+
+        // CRITICAL: question key MUST remain verbatim (untrimmed!), while value is trimmed cleanly.
+        XCTAssertEqual(answers[1].sortOrder, 2.5)
+        XCTAssertEqual(answers[1].question, "  Why do you want to join?  ")
+        XCTAssertEqual(answers[1].value, "Sharing hydrology telemetry.")
+    }
+
+    // MARK: - 2. Durable Post Draft Lifecycle (Save, Discard, Publish Guard)
+
+    @MainActor
+    func testDurablePostDraftSaveAndDiscardLocallyWithoutAutoPublish() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.activeSpaceLensId = "space-1"
+
+        store.beginNewPostDraft(
+            spaceId: "space-1",
+            parentId: "space-1",
+            parentIsPost: false,
+            stageId: "stage-1",
+            kind: .memo
+        )
+        XCTAssertTrue(store.showPostComposerSheet)
+        guard var draft = store.activePostComposerDraft else {
+            return XCTFail("Expected activePostComposerDraft")
+        }
+        XCTAssertEqual(draft.kind, .memo)
+        XCTAssertEqual(draft.publishState, .draft)
+
+        draft.title = "Watershed Calibration Notes"
+        draft.initialMarkdown = "# Calibration"
+        let saved = store.savePostDraftLocally(draft)
+        XCTAssertNotNil(saved)
+        XCTAssertEqual(store.draftsForActiveSpace().count, 1)
+        XCTAssertEqual(store.draftsForActiveSpace().first?.title, "Watershed Calibration Notes")
+
+        // Saving while publishing must be ignored (publishState owned by Rust core).
+        var publishingDraft = draft
+        publishingDraft.publishState = .publishing
+        publishingDraft.title = "Should Not Overwrite"
+        _ = store.savePostDraftLocally(publishingDraft)
+        XCTAssertEqual(store.draftsForActiveSpace().first?.title, "Watershed Calibration Notes")
+
+        // Discard clears draft and closes composer.
+        store.discardPostDraft(draftId: draft.id)
+        XCTAssertTrue(store.draftsForActiveSpace().isEmpty)
+        XCTAssertNil(store.activePostComposerDraft)
+        XCTAssertFalse(store.showPostComposerSheet)
+    }
+
+    // MARK: - 3. Room Watch Toggle & Rollback
+
+    @MainActor
+    func testRoomWatchToggleUpdatesWatchedSet() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        XCTAssertFalse(store.isSpaceRoomWatched("room-updates-1"))
+
+        await store.toggleWatchSpaceRoom(
+            roomId: "room-updates-1",
+            spaceId: "space-1",
+            kind: .updates,
+            title: "Climate Resilience Lab"
+        )
+        XCTAssertTrue(store.isSpaceRoomWatched("room-updates-1"))
+
+        await store.toggleWatchSpaceRoom(
+            roomId: "room-updates-1",
+            spaceId: "space-1",
+            kind: .updates,
+            title: "Climate Resilience Lab"
+        )
+        XCTAssertFalse(store.isSpaceRoomWatched("room-updates-1"))
+    }
+
+    // MARK: - 4. Scoped Search Hit Routing
+
+    @MainActor
+    func testSearchHitRoutesDocumentSpaceAndChatInApp() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        var openedDocIds: [String] = []
+        store.onOpenDocumentWindow = { openedDocIds.append($0) }
+
+        let memoHit = FfiAlkemioSearchHit(
+            id: "doc-memo-hit",
+            entityType: "COLLABORATION_TOOL",
+            title: "Hydrology Spec",
+            snippet: "Latest telemetry thresholds",
+            url: "https://alkem.io/memo/doc-memo-hit",
+            scoreMillis: 980,
+            matchedFields: ["title"],
+            spaceId: "space-1",
+            spaceTitle: "Climate Resilience Lab",
+            parentPostId: nil,
+            parentPostTitle: nil,
+            documentKind: .memo,
+            roomId: nil
+        )
+        await store.openSearchHit(memoHit)
+        XCTAssertEqual(openedDocIds, ["doc-memo-hit"])
+        XCTAssertFalse(store.showSpaceSearchSheet)
+
+        let chatHit = FfiAlkemioSearchHit(
+            id: "msg-hit",
+            entityType: "MESSAGE",
+            title: "Telemetry Team",
+            snippet: "Calibration check",
+            url: nil,
+            scoreMillis: 850,
+            matchedFields: ["body"],
+            spaceId: nil,
+            spaceTitle: nil,
+            parentPostId: nil,
+            parentPostTitle: nil,
+            documentKind: nil,
+            roomId: "room-dm-1"
+        )
+        await store.openSearchHit(chatHit)
+        XCTAssertEqual(store.selectedNavSection, .chats)
+        XCTAssertEqual(store.selectedRoomId, "room-dm-1")
+    }
+
+    // MARK: - 5. Platform Forum State & Live Event Handling
+
+    @MainActor
+    func testPlatformForumNavigationAndAllLiveEventVariants() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        let forumPost = makePhase2Post(id: "forum-post-1", title: "Open Sensor Standards 2026", spaceId: "forum-1")
+        let cat = FfiForumCategoryView(
+            id: "cat-general",
+            handle: "general",
+            title: "General Discussions",
+            archived: false,
+            canCreatePost: true,
+            posts: [forumPost]
+        )
+        store.platformForum = FfiForumView(id: "forum-1", canRead: true, categories: [cat])
+        await store.openPlatformForum()
+        XCTAssertTrue(store.isPlatformForumActive)
+        XCTAssertEqual(store.activeForumCategory?.id, "cat-general")
+        XCTAssertEqual(store.selectedForumPost?.id, "forum-post-1")
+
+        // Variant 1: notificationsUnreadCountChanged
+        await store.handleSpaceLiveEvent(.notificationsUnreadCountChanged(count: 7))
+        XCTAssertEqual(store.alkemioNotificationsUnreadCount, 7)
+
+        // Variant 2: forumDiscussionCreated
+        let newForumPost = makePhase2Post(id: "forum-post-2", title: "Winter Buoy Deployment", spaceId: "forum-1", stageId: "cat-general")
+        await store.handleSpaceLiveEvent(.forumDiscussionCreated(forumId: "forum-1", post: newForumPost))
+        XCTAssertEqual(store.activeForumCategory?.posts.first?.id, "forum-post-2")
+        XCTAssertEqual(store.spaceLiveToastMessage, ClarityStrings.spacesLiveUpdated)
+
+        // Variant 3: postChanged
+        let updatedPost = makePhase2Post(id: "forum-post-2", title: "Winter Buoy Deployment (Updated)", spaceId: "forum-1", stageId: "cat-general")
+        await store.handleSpaceLiveEvent(.postChanged(post: updatedPost))
+        XCTAssertEqual(store.activeForumCategory?.posts.first?.title, "Winter Buoy Deployment (Updated)")
+
+        // Variant 4: responseCreated
+        store.reviewModePostId = "callout-99"
+        let newResp = makePhase2Post(id: "resp-new", title: "Estuary Response", spaceId: "space-1")
+        await store.handleSpaceLiveEvent(.responseCreated(parentPostId: "callout-99", response: newResp))
+        XCTAssertEqual(store.reviewResponses.first?.id, "resp-new")
+
+        // Variant 5: nil (lagged refresh) does not crash
+        await store.handleSpaceLiveEvent(nil)
+    }
+
+    // MARK: - 6. Rust `postNeedsUserAttention` + Case-Insensitive iOS Edit Message Check
+
+    @MainActor
+    func testPostNeedsUserAttentionAndCaseInsensitiveCanEditMessage() {
+        XCTAssertTrue(postNeedsUserAttention(hasOpenUnvotedPoll: true, canVote: true))
+        XCTAssertFalse(postNeedsUserAttention(hasOpenUnvotedPoll: true, canVote: false))
+        XCTAssertFalse(postNeedsUserAttention(hasOpenUnvotedPoll: false, canVote: true))
+
+        let ownMessage = FfiTimelineItem(
+            id: "evt-1",
+            matrixEventId: "$evt-1",
+            roomId: "room-1",
+            senderId: "@AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE:alkem.io",
+            senderName: "Elena Novak",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "EN",
+            senderAvatarColorIndex: 2,
+            timestampMs: 1_760_000_000_000,
+            bodyPlain: "Editable message",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent,
+            localEchoId: nil,
+            serverTsObserved: true
+        )
+        XCTAssertTrue(
+            MessengerStore.canEditMessage(
+                ownMessage,
+                myActorId: "@aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee:alkem.io"
+            )
+        )
+        XCTAssertTrue(
+            MessengerStore.canDeleteMessage(
+                ownMessage,
+                myActorId: "@aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee:alkem.io"
+            )
+        )
+    }
+
+    // MARK: - Env-Gated Light & Dark Visual QA Capture (`ALKEMIO_CAPTURE_WPM72B_QA=1`)
+
+    #if os(macOS)
+    @MainActor
+    func testCaptureWPM72bVisualQAScreenshots() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_WPM72B_QA"] == "1" else {
+            throw XCTSkip("Set ALKEMIO_CAPTURE_WPM72B_QA=1 to capture WP-M7-2b Visual QA PNGs.")
+        }
+        let outDir = URL(fileURLWithPath: "/tmp/alkemio-wpm72b-apple-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        func capturePNG<V: View>(
+            _ view: V,
+            size: CGSize,
+            appearance: NSAppearance.Name,
+            filename: String
+        ) async throws {
+            let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+            hosting.frame = CGRect(origin: .zero, size: size)
+            let window = NSWindow(
+                contentRect: CGRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = hosting
+            window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+            window.orderFront(nil)
+            hosting.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            hosting.layoutSubtreeIfNeeded()
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds),
+                  let png = rep.representation(using: .png, properties: [:])
+            else {
+                window.orderOut(nil)
+                XCTFail("Failed to capture \(filename)")
+                return
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            if let freshPng = rep.representation(using: .png, properties: [:]) {
+                try freshPng.write(to: outDir.appendingPathComponent(filename))
+            } else {
+                try png.write(to: outDir.appendingPathComponent(filename))
+            }
+            window.orderOut(nil)
+        }
+
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.sessionState = .signedIn
+        store.syncStatus = .syncing
+
+        let spaceSummary = FfiSpaceSummary(
+            id: "11111111-1111-4111-8111-111111111111",
+            parentId: nil,
+            parentTitle: nil,
+            handle: "climate-lab",
+            displayName: "Climate Resilience Lab",
+            tagline: "Watershed telemetry and coastal resilience pilots",
+            url: "https://alkem.io/hub/climate-lab",
+            kind: .space,
+            status: .active,
+            depth: 0,
+            audience: .public,
+            memberCount: 42,
+            currentStageName: "Proposals",
+            avatarMonogram: "CR",
+            avatarColorIndex: 1,
+            isPinnedLocal: true,
+            lastParticipatedAtMs: 1_760_000_000_000
+        )
+        let appForm = FfiSpaceApplicationForm(
+            messageMaxLength: 500,
+            questions: [
+                FfiSpaceApplicationQuestion(
+                    question: "What watershed or coastal initiative are you contributing to?",
+                    required: true,
+                    maxLength: 240,
+                    sortOrder: 1.0,
+                    explanation: "Helps Space leads connect you with the right working group."
+                ),
+                FfiSpaceApplicationQuestion(
+                    question: "How would you like to collaborate?",
+                    required: false,
+                    maxLength: 200,
+                    sortOrder: 2.0,
+                    explanation: "Optional — e.g. field data, hydrology review, or local coordination."
+                ),
+            ],
+            description: "Climate Resilience Lab welcomes researchers, municipal planners, and community monitors working on flood resilience."
+        )
+        let detail = FfiSpaceDetail(
+            summary: spaceSummary,
+            description: "Collaborative workspace for watershed telemetry.",
+            tags: ["watershed", "telemetry"],
+            stages: [
+                FfiSpaceStage(id: "stage-1", name: "Discovery", description: "Gather baselines", sortOrder: 1, isCurrent: false, isHidden: false),
+                FfiSpaceStage(id: "stage-2", name: "Proposals", description: "Evaluate pilots", sortOrder: 2, isCurrent: true, isHidden: false),
+            ],
+            currentStageId: "stage-2",
+            subspaces: [],
+            leads: [],
+            host: nil,
+            videoCallUrl: nil,
+            updatesRoomId: "room-updates-1",
+            membership: FfiSpaceMembershipSummary(status: .member, roles: ["MEMBER"], requestId: nil, requestAvailableEvents: [], wouldJoin: []),
+            can: FfiSpaceCan(read: true, update: false, createPost: true, createEvent: true, createDocument: true, invite: false, readActivity: true, join: false, apply: true),
+            applicationForm: appForm
+        )
+        store.spaces = [spaceSummary]
+        store.activeSpaceLensId = spaceSummary.id
+        store.activeSpaceDetail = detail
+
+        // 1. Post Composer (Light & Dark)
+        store.beginNewPostDraft(
+            spaceId: spaceSummary.id,
+            parentId: spaceSummary.id,
+            parentIsPost: false,
+            stageId: "stage-2",
+            kind: .memo
+        )
+        if var draft = store.activePostComposerDraft {
+            draft.title = "North River Telemetry Proposal"
+            draft.tagline = "Proposed gauge placements for autumn rollout"
+            draft.description = "Initial draft outlining sensor spacing and municipal calibration windows."
+            _ = store.savePostDraftLocally(draft)
+        }
+        try await capturePNG(
+            SpacePostComposerView(store: store),
+            size: CGSize(width: 620, height: 600),
+            appearance: .aqua,
+            filename: "01-post-composer-light.png"
+        )
+        try await capturePNG(
+            SpacePostComposerView(store: store),
+            size: CGSize(width: 620, height: 600),
+            appearance: .darkAqua,
+            filename: "02-post-composer-dark.png"
+        )
+
+        // 2. Space Lens + Post Detail with Reactions, Add Response, Watch toggle & Local Draft (Light & Dark)
+        let postRoom = FfiPostRoomRef(id: "room-comments-1", kind: .comments, messageCount: 2, lastMessageAtMs: 1_760_000_200_000, canCreateMessage: true, canReact: true)
+        let reactedPost = makePhase2Post(
+            id: "post-callout-1",
+            title: "Municipal Flood Response Playbooks",
+            spaceId: spaceSummary.id,
+            stageId: "stage-2",
+            responseKind: "PLAYBOOK",
+            responseCount: 3,
+            room: postRoom,
+            reactionTotal: 5,
+            myReactionEmoji: "👍",
+            reactionEmojis: ["👍", "💡", "🎉"],
+            allowedReactionEmojis: ["👍", "❤️", "🎉", "💡", "🙏"],
+            availableEvents: ["ARCHIVE"]
+        )
+        store.activeSpacePosts = [reactedPost]
+        store.selectedSpacePostId = reactedPost.id
+        store.selectNavSection(.spaces)
+        store.watchedSpaceRoomIds.insert("room-comments-1")
+        store.spaceDiscussion = SpaceDiscussionContext(
+            roomId: "room-comments-1",
+            roomKind: .comments,
+            title: reactedPost.title,
+            items: [
+                FfiTimelineItem(
+                    id: "evt-c1", matrixEventId: "$evt-c1", roomId: "room-comments-1",
+                    senderId: "@elena:alkem.io", senderName: "Elena Novak",
+                    senderAvatarMxc: nil, senderAvatarMonogram: "EN", senderAvatarColorIndex: 2,
+                    timestampMs: 1_760_000_200_000,
+                    bodyPlain: "Added flood-gate trigger thresholds for North River.",
+                    bodyHtml: nil, richBlocks: [], mentionedUserIds: [], mentionsRoom: false,
+                    mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+                    isVoiceNote: false, isRedacted: false, isEdited: false,
+                    replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+                    reactions: [], sendState: .sent, localEchoId: nil, serverTsObserved: true
+                )
+            ],
+            canSend: true,
+            isLoading: false
+        )
+        try await capturePNG(
+            MessengerShellView(store: store),
+            size: CGSize(width: 1280, height: 760),
+            appearance: .aqua,
+            filename: "03-post-reactions-watch-light.png"
+        )
+        try await capturePNG(
+            MessengerShellView(store: store),
+            size: CGSize(width: 1280, height: 760),
+            appearance: .darkAqua,
+            filename: "04-post-reactions-watch-dark.png"
+        )
+
+        // 3. Scoped Search Sheet (Light & Dark)
+        store.spaceSearchQuery = "watershed"
+        store.spaceSearchScope = .currentSpace
+        store.spaceSearchBuckets = [
+            FfiAlkemioSearchBucket(
+                category: "COLLABORATION_TOOLS",
+                total: 2,
+                cursor: "cur-2",
+                hits: [
+                    FfiAlkemioSearchHit(
+                        id: "doc-memo-1", entityType: "COLLABORATION_TOOL",
+                        title: "Q3 Watershed Field Notes",
+                        snippet: "Confirm North River telemetry thresholds with municipal leads.",
+                        url: "https://alkem.io/memo/doc-memo-1",
+                        scoreMillis: 960, matchedFields: ["title"],
+                        spaceId: spaceSummary.id, spaceTitle: "Climate Resilience Lab",
+                        parentPostId: nil, parentPostTitle: nil, documentKind: .memo, roomId: nil
+                    ),
+                ]
+            ),
+            FfiAlkemioSearchBucket(
+                category: "FRAMINGS",
+                total: 1,
+                cursor: nil,
+                hits: [
+                    FfiAlkemioSearchHit(
+                        id: reactedPost.id, entityType: "FRAMING",
+                        title: "Municipal Flood Response Playbooks",
+                        snippet: "Share local SOPs for 48-hour river surge warnings.",
+                        url: "https://alkem.io/hub/climate-lab/posts/post-callout-1",
+                        scoreMillis: 890, matchedFields: ["title"],
+                        spaceId: spaceSummary.id, spaceTitle: "Climate Resilience Lab",
+                        parentPostId: nil, parentPostTitle: nil, documentKind: nil, roomId: nil
+                    ),
+                ]
+            ),
+        ]
+        try await capturePNG(
+            SpaceSearchSheetView(store: store),
+            size: CGSize(width: 620, height: 540),
+            appearance: .aqua,
+            filename: "05-scoped-search-light.png"
+        )
+        try await capturePNG(
+            SpaceSearchSheetView(store: store),
+            size: CGSize(width: 620, height: 540),
+            appearance: .darkAqua,
+            filename: "06-scoped-search-dark.png"
+        )
+
+        // 4. Space Membership Application Form (Light & Dark)
+        try await capturePNG(
+            SpaceApplicationSheetView(store: store),
+            size: CGSize(width: 560, height: 520),
+            appearance: .aqua,
+            filename: "07-space-application-light.png"
+        )
+        try await capturePNG(
+            SpaceApplicationSheetView(store: store),
+            size: CGSize(width: 560, height: 520),
+            appearance: .darkAqua,
+            filename: "08-space-application-dark.png"
+        )
+
+        // 5. Platform Forum View (Light & Dark)
+        let fPost1 = makePhase2Post(
+            id: "forum-post-1",
+            title: "Open Sensor Calibration Standards 2026",
+            spaceId: "forum-1",
+            stageId: "cat-standards",
+            reactionTotal: 8,
+            myReactionEmoji: "💡",
+            reactionEmojis: ["💡", "👍"],
+            allowedReactionEmojis: ["👍", "❤️", "🎉", "💡", "🙏"]
+        )
+        let fPost2 = makePhase2Post(
+            id: "forum-post-2",
+            title: "Winter Buoy Maintenance Schedule",
+            spaceId: "forum-1",
+            stageId: "cat-standards",
+            reactionTotal: 3
+        )
+        store.platformForum = FfiForumView(
+            id: "forum-1",
+            canRead: true,
+            categories: [
+                FfiForumCategoryView(id: "cat-standards", handle: "standards", title: "Open Standards", archived: false, canCreatePost: true, posts: [fPost1, fPost2]),
+                FfiForumCategoryView(id: "cat-field", handle: "field-notes", title: "Field Notes", archived: false, canCreatePost: true, posts: []),
+            ]
+        )
+        await store.openPlatformForum(categoryId: "cat-standards")
+        try await capturePNG(
+            MessengerShellView(store: store),
+            size: CGSize(width: 1280, height: 760),
+            appearance: .aqua,
+            filename: "09-platform-forum-light.png"
+        )
+        try await capturePNG(
+            MessengerShellView(store: store),
+            size: CGSize(width: 1280, height: 760),
+            appearance: .darkAqua,
+            filename: "10-platform-forum-dark.png"
+        )
+    }
+    #endif
+
+    // MARK: - Helper
+
+    private func makePhase2Post(
+        id: String,
+        title: String,
+        spaceId: String,
+        stageId: String? = "stage-2",
+        responseKind: String? = nil,
+        responseCount: UInt32 = 0,
+        room: FfiPostRoomRef? = nil,
+        reactionTotal: UInt32 = 0,
+        myReactionEmoji: String? = nil,
+        reactionEmojis: [String] = [],
+        allowedReactionEmojis: [String] = [],
+        availableEvents: [String] = []
+    ) -> FfiPostItem {
+        FfiPostItem(
+            id: id,
+            spaceId: spaceId,
+            spaceTitle: "Climate Resilience Lab",
+            parentPostId: nil,
+            stageId: stageId,
+            stageName: "Proposals",
+            handle: id,
+            url: "https://alkem.io/hub/climate-lab/posts/\(id)",
+            title: title,
+            tagline: "Collaborative guidelines for regional monitoring teams",
+            description: "Share field observations, sensor specs, and calibration milestones for peer review.",
+            tags: ["watershed", "standards"],
+            sortOrder: 0,
+            status: .published,
+            contentKind: .text,
+            responseKind: responseKind,
+            responseCount: responseCount,
+            commentsEnabled: true,
+            author: FfiSpaceActorSummary(
+                id: "actor-elena",
+                displayName: "Elena Novak",
+                handle: "elenanovak",
+                actorType: "USER",
+                avatarMxc: nil,
+                avatarMonogram: "EN",
+                avatarColorIndex: 2
+            ),
+            createdAtMs: 1_760_000_000_000,
+            updatedAtMs: 1_760_000_000_000,
+            reactionTotal: reactionTotal,
+            myReactionEmoji: myReactionEmoji,
+            room: room,
+            can: FfiPostCan(
+                read: true,
+                update: true,
+                delete: true,
+                respond: responseKind != nil,
+                readAllResponses: true,
+                comment: true,
+                react: true,
+                vote: true,
+                publish: true
+            ),
+            document: nil,
+            poll: nil,
+            event: nil,
+            link: nil,
+            gallery: [],
+            curatedContributors: [],
+            curatedSpaces: [],
+            reactionEmojis: reactionEmojis,
+            allowedReactionEmojis: allowedReactionEmojis,
+            availableEvents: availableEvents
+        )
+    }
+}

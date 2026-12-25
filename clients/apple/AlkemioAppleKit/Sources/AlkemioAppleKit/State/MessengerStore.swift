@@ -560,6 +560,38 @@ public final class MessengerStore {
     /// Anchored `Needs you` queue snapshot captured when opening an item from the Activity briefing
     /// so the 1-second dwell mark-read never hides the `Next` / `Done` queue controls (`§3.4`).
     public var activityQueueSnapshotIds: [String] = []
+
+    // MARK: - Spaces Phase 2 State (`WP-M7-2b`: Drafts, Edit/Delete, Watch, Search, Apply, Forum, Live)
+
+    public var spacePostDrafts: [FfiSpacePostDraft] = []
+    public var activePostComposerDraft: FfiSpacePostDraft?
+    public var showPostComposerSheet: Bool = false
+    public var editingPostTarget: FfiPostItem?
+    public var showStandaloneDocSheet: Bool = false
+    public var isSubmittingPostAction: Bool = false
+
+    public var watchedSpaceRoomIds: Set<String> = []
+
+    public var showSpaceSearchSheet: Bool = false
+    public var spaceSearchQuery: String = ""
+    public var spaceSearchScope: SpaceSearchScope = .currentSpace
+    public var spaceSearchCategory: String? = nil
+    public var spaceSearchBuckets: [FfiAlkemioSearchBucket] = []
+    public var isSearchingSpaces: Bool = false
+    public var spaceSearchError: String? = nil
+
+    public var showSpaceApplicationSheet: Bool = false
+    public var appliedSpaceIds: Set<String> = []
+    public var isSubmittingSpaceApplication: Bool = false
+
+    public var platformForum: FfiForumView?
+    public var isPlatformForumActive: Bool = false
+    public var selectedForumCategoryId: String?
+    public var selectedForumPostId: String?
+    public var spaceLiveToastMessage: String?
+
+    @ObservationIgnored var spaceLiveSubscription: FfiSubscription?
+    @ObservationIgnored var spaceSearchEpoch: UInt64 = 0
     /// Active pop-out / full-screen Memo document IDs so docked and pop-out surfaces stay mutually
     /// exclusive and closing one surface never tears down an active session owned by the other.
     public var openPopoutMemoIds: Set<String> = []
@@ -3342,7 +3374,7 @@ public final class MessengerStore {
     /// eligibility keys off `sendState == .sent` rather than `localEchoId == nil`.
     public static func canEditMessage(_ item: FfiTimelineItem, myActorId: String?) -> Bool {
         guard let myActorId, !myActorId.isEmpty else { return false }
-        return item.senderId == myActorId
+        return item.senderId.lowercased() == myActorId.lowercased()
             && !item.isRedacted
             && item.sendState == .sent
             && item.mediaMxcUri == nil
@@ -3352,7 +3384,7 @@ public final class MessengerStore {
     /// both text and media).
     public static func canDeleteMessage(_ item: FfiTimelineItem, myActorId: String?) -> Bool {
         guard let myActorId, !myActorId.isEmpty else { return false }
-        return item.senderId == myActorId
+        return item.senderId.lowercased() == myActorId.lowercased()
             && !item.isRedacted
             && item.sendState == .sent
     }

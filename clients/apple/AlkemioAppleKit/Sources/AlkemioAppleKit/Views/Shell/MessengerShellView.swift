@@ -136,6 +136,18 @@ public struct MessengerShellView: View {
                 }
             )
         }
+        .sheet(isPresented: $store.showPostComposerSheet) {
+            SpacePostComposerView(store: store)
+        }
+        .sheet(isPresented: $store.showStandaloneDocSheet) {
+            SpaceStandaloneDocumentSheet(store: store)
+        }
+        .sheet(isPresented: $store.showSpaceSearchSheet) {
+            SpaceSearchSheetView(store: store)
+        }
+        .sheet(isPresented: $store.showSpaceApplicationSheet) {
+            SpaceApplicationSheetView(store: store)
+        }
         .overlay {
             if store.showQuickSwitcher {
                 ZStack {
@@ -174,8 +186,12 @@ public struct MessengerShellView: View {
                     await store.loadMyProfile(silent: true)
                 }
                 await store.syncChatFoldersFromServer()
+                store.hydrateOpenedActivityItemIds()
+                store.loadPostDrafts()
                 await store.loadAlkemioNotifications(reset: true)
                 await store.loadSpaces(refreshRemote: true)
+                await store.loadPlatformForum()
+                await store.startSpaceLiveEventsSubscription()
             }
         }
     }
@@ -275,7 +291,9 @@ public struct MessengerShellView: View {
                             // Auto-hides sidebar at `<1640 pt` when a Memo is docked (`§2`).
                             if !hideSpacesSidebarForDockedMemo {
                                 Group {
-                                    if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
+                                    if store.isPlatformForumActive && !store.showSpaceSwitcherSidebar {
+                                        PlatformForumListView(store: store, isCompactPhone: false)
+                                    } else if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
                                         SpacesSwitcherView(store: store, isCompactPhone: false)
                                     } else {
                                         SpaceWorkingListView(store: store, isCompactPhone: false)
