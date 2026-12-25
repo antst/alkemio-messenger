@@ -159,6 +159,15 @@ fun ActivityDetailCanvas(
             HorizontalDivider(color = colors.separator)
         } else if (inQueue) {
             // Tablet/Desktop Queue Reader Header: `Needs you · 2 / 3` + ONE button (`Next` -> `Done`) + exit `×` (§3.4)
+            // Keep `Next`/`Done` tonal when the detail card already renders a filled primary CTA (ui-qa #6).
+            val detailHasPrimaryCta = selected != null && (
+                uiState.activeInvitationActionFor(selected) != null ||
+                    selected.targetPostId?.let { uiState.activityPollsByPostId[it] }?.poll != null ||
+                    (!selected.targetRoomId.isNullOrBlank() && !selected.targetMessageId.isNullOrBlank()) ||
+                    selected.documentTarget != null ||
+                    resolveChatRoomId(selected) != null ||
+                    !selected.targetSpaceId.isNullOrBlank()
+                )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -182,10 +191,17 @@ fun ActivityDetailCanvas(
                     Text(
                         text = if (isLastQueueItem) ClarityStrings.activityQueueDone else ClarityStrings.activityQueueNext,
                         style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.textOnAccent,
+                        color = if (detailHasPrimaryCta) colors.accentText else colors.textOnAccent,
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(colors.accent)
+                            .background(if (detailHasPrimaryCta) colors.surfaceSelected else colors.accent)
+                            .then(
+                                if (detailHasPrimaryCta) {
+                                    Modifier.border(1.dp, colors.accent.copy(alpha = 0.45f), CircleShape)
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }

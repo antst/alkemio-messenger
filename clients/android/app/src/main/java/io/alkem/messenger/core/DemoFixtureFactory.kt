@@ -1041,15 +1041,15 @@ object DemoFixtureFactory {
             id = DEMO_NOTIF_3_ID,
             category = "post",
             kind = "comment",
-            title = "Alkemio Release Notes",
-            body = "Priya Patel commented on Native Android v0.0.1 roadmap: \"Adaptive master-detail Activity triage feels super crisp on both Pixel phones and wide tablets.\"",
+            title = "Urban Mobility Working Group",
+            body = "Priya Patel commented on Stage 1 baseline notes: \"Winter cycle-lane ridership figures are ready for Thursday's partner synthesis.\"",
             actorName = "Priya Patel",
             actorAvatarMxc = null,
             actorAvatarMonogram = "PP",
             actorAvatarColorIndex = 2u,
             isRead = true,
             createdAtMs = BASE_TS_MS - 10_800_000L,
-            browserUrl = "https://example.org/posts/android-roadmap",
+            browserUrl = "https://example.org/spaces/climate-lab/posts/stage-1-baseline-notes",
             documentTarget = null,
             targetRoomId = "room-post-comments",
             targetMessageId = "disc-m2",
@@ -1467,8 +1467,8 @@ object DemoFixtureFactory {
                 }
             }
         }
-        val nativeOffset = flowText.indexOf("native").coerceAtLeast(0).toUInt()
-        val caretPt = MemoPoint(segment = 0u, cell = null, offset = nativeOffset)
+        val cursorOffset = flowText.indexOf("interconnect").coerceAtLeast(0).toUInt()
+        val caretPt = MemoPoint(segment = 0u, cell = null, offset = cursorOffset)
         return MemoSnapshot(
             revision = 1u,
             segments = listOf(
@@ -2045,7 +2045,11 @@ object DemoFixtureFactory {
                 "phone-space-review-comments-full" -> 2
                 else -> 1
             },
-            activityQueueActive = scene == "tablet-activity-briefing" || scene == "tablet-activity-grouped",
+            activityQueueActive = selectedNotifId != null && notifications.any {
+                it.id == selectedNotifId &&
+                    !it.isRead &&
+                    it.briefingSection == FfiActivityBriefingSection.NEEDS_YOU
+            },
             showActivityEarlierScreen = scene == "phone-activity-earlier",
             activityPollsByPostId = activityPolls,
             expandedActivityGroupIds = when (scene) {
@@ -2739,6 +2743,66 @@ object DemoFixtureFactory {
     )
 
     fun discussionTimeline(roomId: String): List<FfiTimelineItem> = when (roomId) {
+        "room-doc-discussion" -> listOf(
+            FfiTimelineItem(
+                id = "disc-doc-1",
+                matrixEventId = "\$disc-doc-1",
+                roomId = roomId,
+                senderId = "actor-marcus",
+                senderName = "Marcus Chen",
+                senderAvatarMxc = null,
+                senderAvatarMonogram = "MC",
+                senderAvatarColorIndex = 1u,
+                timestampMs = BASE_TS_MS - 3_200_000L,
+                bodyPlain = "Can we confirm the off-peak depot tariff numbers before Friday's stakeholder review?",
+                bodyHtml = null,
+                richBlocks = emptyList(),
+                mentionedUserIds = emptyList(),
+                mentionsRoom = false,
+                mediaMxcUri = null,
+                mediaMimeType = null,
+                mediaFilename = null,
+                isVoiceNote = false,
+                isRedacted = false,
+                isEdited = false,
+                replyToId = null,
+                threadRootId = null,
+                threadReplyCount = 0u,
+                reactions = listOf(FfiReactionGroup("👍", 2u, true, "\$react-doc-1")),
+                sendState = FfiSendState.SENT,
+                localEchoId = null,
+                serverTsObserved = true,
+            ),
+            FfiTimelineItem(
+                id = "disc-doc-2",
+                matrixEventId = "\$disc-doc-2",
+                roomId = roomId,
+                senderId = "actor-sofia",
+                senderName = "Sofia Lind",
+                senderAvatarMxc = null,
+                senderAvatarMonogram = "SL",
+                senderAvatarColorIndex = 4u,
+                timestampMs = BASE_TS_MS - 1_600_000L,
+                bodyPlain = "Updated the EUPL-1.2 telemetry schema table and linked the Q2 charter annex https://example.org/spaces/climate-lab/pdf/charter.pdf for partner sign-off.",
+                bodyHtml = null,
+                richBlocks = emptyList(),
+                mentionedUserIds = emptyList(),
+                mentionsRoom = false,
+                mediaMxcUri = null,
+                mediaMimeType = null,
+                mediaFilename = null,
+                isVoiceNote = false,
+                isRedacted = false,
+                isEdited = false,
+                replyToId = null,
+                threadRootId = null,
+                threadReplyCount = 0u,
+                reactions = listOf(FfiReactionGroup("🔥", 1u, false, null)),
+                sendState = FfiSendState.SENT,
+                localEchoId = null,
+                serverTsObserved = true,
+            ),
+        )
         "room-resp-utrecht" -> listOf(
             FfiTimelineItem(
                 id = "disc-utrecht-1",

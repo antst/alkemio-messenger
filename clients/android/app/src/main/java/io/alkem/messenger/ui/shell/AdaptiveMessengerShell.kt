@@ -44,9 +44,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,7 +65,7 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -98,6 +100,7 @@ import io.alkem.messenger.platform.MediaFileHelper
 import io.alkem.messenger.platform.NotificationCoordinator
 import kotlinx.coroutines.launch
 import io.alkem.messenger.ui.ClarityBreakpoint
+import io.alkem.messenger.ui.LocalTextInputFocusCount
 import io.alkem.messenger.ui.activity.ActivityDetailCanvas
 import io.alkem.messenger.ui.activity.ActivityFeedScreen
 import io.alkem.messenger.ui.auth.SignInScreen
@@ -796,36 +799,41 @@ private fun SignedInAdaptiveWorkspace(
                 }
             }
 
+            val textInputFocusCount = remember { mutableIntStateOf(0) }
+            CompositionLocalProvider(LocalTextInputFocusCount provides textInputFocusCount) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(colors.surfaceCanvas)
                     .statusBarsPadding()
                     .navigationBarsPadding()
-                    .onPreviewKeyEvent { event ->
+                    .onKeyEvent { event ->
                         // Respect command scope: `app` & `activity` shortcuts do not fire while a Memo or Whiteboard is focused.
                         if (uiState.activePhoneMemoId != null ||
                             uiState.activePhoneBoardId != null ||
                             uiState.dockedSpaceMemoId != null
                         ) {
-                            return@onPreviewKeyEvent false
+                            return@onKeyEvent false
                         }
-                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
 
-                        // App-scoped shortcuts
+                        // App-scoped Ctrl shortcuts
                         if (event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
                             when (event.key) {
                                 Key.K -> {
                                     store.setQuickSwitcherVisible(true)
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 Key.Comma -> {
                                     store.setTabletSettingsVisible(true)
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 else -> Unit
                             }
                         }
+
+                        // Never steal bare/Shift navigation or triage keys while any text input has focus (Opus N2).
+                        if (textInputFocusCount.intValue > 0) return@onKeyEvent false
 
                         // Activity-scoped hardware keyboard triage (`design/commands.json`, ADR-0016)
                         val activityShortcutsActive = uiState.showTabletActivityFeed &&
@@ -837,50 +845,50 @@ private fun SignedInAdaptiveWorkspace(
                                 !event.isCtrlPressed && !event.isShiftPressed &&
                                     (event.key == Key.DirectionDown || event.key == Key.J) -> {
                                     store.stepNotificationSelection(+1)
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 !event.isCtrlPressed && !event.isShiftPressed &&
                                     (event.key == Key.DirectionUp || event.key == Key.K) -> {
                                     store.stepNotificationSelection(-1)
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 event.key == Key.Enter && event.isCtrlPressed -> {
                                     val selected = uiState.selectedNotification
                                     if (selected != null) {
                                         openNotificationTarget(selected, forceBrowser = true)
-                                        return@onPreviewKeyEvent true
+                                        return@onKeyEvent true
                                     }
                                 }
                                 event.key == Key.Enter && !event.isCtrlPressed -> {
                                     val selected = uiState.selectedNotification
                                     if (selected != null) {
                                         openNotificationTarget(selected, forceBrowser = false)
-                                        return@onPreviewKeyEvent true
+                                        return@onKeyEvent true
                                     }
                                 }
                                 event.key == Key.M && event.isShiftPressed && !event.isCtrlPressed -> {
                                     store.markAllAlkemioNotificationsRead()
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 event.key == Key.M && !event.isShiftPressed && !event.isCtrlPressed -> {
                                     if (uiState.selectedNotificationId != null) {
                                         store.toggleSelectedNotificationRead()
-                                        return@onPreviewKeyEvent true
+                                        return@onKeyEvent true
                                     }
                                 }
                                 event.key == Key.Escape && !event.isCtrlPressed -> {
                                     when {
                                         uiState.activityQueueActive -> {
                                             store.exitActivityQueue()
-                                            return@onPreviewKeyEvent true
+                                            return@onKeyEvent true
                                         }
                                         uiState.showActivityEarlierScreen -> {
                                             store.setActivityEarlierScreenVisible(false)
-                                            return@onPreviewKeyEvent true
+                                            return@onKeyEvent true
                                         }
                                         uiState.selectedNotificationId != null -> {
                                             store.clearNotificationSelection()
-                                            return@onPreviewKeyEvent true
+                                            return@onKeyEvent true
                                         }
                                     }
                                 }
@@ -898,15 +906,15 @@ private fun SignedInAdaptiveWorkspace(
                                 Key.J, Key.DirectionDown -> {
                                     val maxIdx = (uiState.reviewModeResponses.size - 1).coerceAtLeast(0)
                                     store.selectReviewResponse((uiState.activeResponseIndex + 1).coerceAtMost(maxIdx))
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 Key.K, Key.DirectionUp -> {
                                     store.selectReviewResponse((uiState.activeResponseIndex - 1).coerceAtLeast(0))
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 Key.Escape -> {
                                     store.setReviewModeActive(false)
-                                    return@onPreviewKeyEvent true
+                                    return@onKeyEvent true
                                 }
                                 else -> Unit
                             }
@@ -1026,7 +1034,10 @@ private fun SignedInAdaptiveWorkspace(
                                                 },
                                                 onToggleDiscussion = {
                                                     if (onToggleOverlayDiscussion != null) {
-                                                        if (openDiscussion == null) {
+                                                        if (isOverlayDiscussionOpen) {
+                                                            onToggleOverlayDiscussion()
+                                                            store.closeDiscussionRoom()
+                                                        } else if (openDiscussion == null) {
                                                             val room = memoOwnerPost?.room
                                                             if (room != null) {
                                                                 store.openDiscussionRoom(
@@ -1501,6 +1512,7 @@ private fun SignedInAdaptiveWorkspace(
                         )
                     }
                 }
+            }
             }
 
             if (uiState.showTabletSettingsDialog) {

@@ -3349,7 +3349,29 @@ class AlkemioStore(
     fun selectNotification(id: String?, startDwellTimer: Boolean = true) {
         notificationDwellJob?.cancel()
         notificationDwellJob = null
-        _uiState.update { it.copy(selectedNotificationId = id) }
+        _uiState.update { current ->
+            if (id == null) {
+                current.copy(
+                    selectedNotificationId = null,
+                    activityQueueActive = false,
+                )
+            } else {
+                val queue = current.activityBriefing.needsYouQueue
+                val queueIdx = queue.indexOfFirst { it.id == id }
+                if (queueIdx >= 0) {
+                    current.copy(
+                        selectedNotificationId = id,
+                        activityQueueActive = true,
+                        activityQueueIndex = queueIdx,
+                    )
+                } else {
+                    current.copy(
+                        selectedNotificationId = id,
+                        activityQueueActive = false,
+                    )
+                }
+            }
+        }
         if (id == null || !startDwellTimer) return
 
         val item = _uiState.value.alkemioNotifications.firstOrNull { it.id == id } ?: return
@@ -7327,6 +7349,8 @@ class AlkemioStore(
                     showTabletSpaces = if (openSpacesSection) true else it.showTabletSpaces,
                     showTabletSpacesSwitcher = false,
                     showTabletActivityFeed = if (openSpacesSection) false else it.showTabletActivityFeed,
+                    showActivityEarlierScreen = if (openSpacesSection) false else it.showActivityEarlierScreen,
+                    activityQueueActive = if (openSpacesSection) false else it.activityQueueActive,
                 )
             }
             return
@@ -7351,6 +7375,8 @@ class AlkemioStore(
                 showTabletSpaces = if (openSpacesSection) true else it.showTabletSpaces,
                 showTabletSpacesSwitcher = false,
                 showTabletActivityFeed = if (openSpacesSection) false else it.showTabletActivityFeed,
+                showActivityEarlierScreen = if (openSpacesSection) false else it.showActivityEarlierScreen,
+                activityQueueActive = if (openSpacesSection) false else it.activityQueueActive,
                 activeSpaceLensId = spaceId,
                 activeSpaceScope = SpaceScope.ALL,
                 activeSpaceStageId = null,

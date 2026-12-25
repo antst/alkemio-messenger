@@ -74,6 +74,7 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import io.alkem.messenger.ui.spaces.PollCardModule
+import io.alkem.messenger.ui.trackTextInputFocus
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiPostItem
 
@@ -363,7 +364,10 @@ fun ActivityFeedScreen(
                         singleLine = true,
                         textStyle = type.bodySmall.copy(color = colors.textPrimary),
                         cursorBrush = SolidColor(colors.accent),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .trackTextInputFocus()
+                            .testTag("activity_search_input"),
                         decorationBox = { inner ->
                             if (uiState.activitySearchQuery.isEmpty()) {
                                 Text(

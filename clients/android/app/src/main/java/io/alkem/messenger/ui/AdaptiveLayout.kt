@@ -3,10 +3,49 @@ package io.alkem.messenger.ui
 import android.content.Context
 import android.os.Build
 import android.view.WindowManager
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.design.ClarityLayout
 import kotlin.math.min
+
+/**
+ * Counts currently focused text inputs inside the adaptive workspace so root hardware-keyboard
+ * triage shortcuts (`J`/`K`/`M`/`Enter`/`Esc`) never steal typing from search or composer fields.
+ */
+val LocalTextInputFocusCount = compositionLocalOf<MutableIntState?> { null }
+
+fun Modifier.trackTextInputFocus(): Modifier = composed {
+    val counter = LocalTextInputFocusCount.current
+    var counted by remember { mutableStateOf(false) }
+    DisposableEffect(counter) {
+        onDispose {
+            if (counted && counter != null) {
+                counter.intValue = (counter.intValue - 1).coerceAtLeast(0)
+                counted = false
+            }
+        }
+    }
+    onFocusChanged { state ->
+        if (counter == null) return@onFocusChanged
+        if (state.isFocused && !counted) {
+            counter.intValue += 1
+            counted = true
+        } else if (!state.isFocused && counted) {
+            counter.intValue = (counter.intValue - 1).coerceAtLeast(0)
+            counted = false
+        }
+    }
+}
 
 /**
  * Adaptive Clarity layout breakpoints locked from real phone & tablet dogfooding:

@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
@@ -63,6 +64,7 @@ import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatMessageTime
+import io.alkem.messenger.ui.trackTextInputFocus
 import io.alkem.messenger.ui.timeline.ClarityRichBlockView
 import io.alkem.messenger.ui.timeline.LinkifiedText
 import uniffi.alkemio_ffi.FfiRoomKind
@@ -591,7 +593,10 @@ fun DiscussionPanel(
                             unfocusedContainerColor = colors.surfaceRaised,
                             cursorColor = colors.accent,
                         ),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .trackTextInputFocus()
+                            .testTag("discussion_composer_input"),
                     )
                     val canSubmit = discussion.composerText.isNotBlank() && !discussion.isSending
                     Box(

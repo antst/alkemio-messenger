@@ -51,6 +51,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -171,8 +172,8 @@ fun SpaceLensWorkspace(
             it.ownerTag != "wopi" &&
             it.ownerTag != "pdf"
     }
-    // Hoisted working-list scroll state preserves position across Review Mode / Switcher / Back (Opus #10)
-    val workingListState = rememberLazyListState()
+    // Hoisted working-list scroll state keyed per Space: preserves scroll across Review/Switcher, starts at top on Space change (Opus #6, #10)
+    val workingListState = key(uiState.activeSpaceLensId) { rememberLazyListState() }
     var referenceExpandedInMemo by remember(uiState.dockedSpaceMemoId) { mutableStateOf(false) }
     var overlayDiscussionVisibleInMemo by remember(uiState.dockedSpaceMemoId, usesOverlayDiscussionForMemo) {
         mutableStateOf(usesOverlayDiscussionForMemo && activeSideDiscussion != null)
@@ -502,7 +503,7 @@ fun SpaceLensWorkspace(
                 }
             }
 
-            // `< 1000` docked Memo layout tier: attached Discussion overlay drawer (§2)
+            // `< 1000` docked Memo layout tier: attached Discussion overlay drawer (§2); closing releases RoomInterest (Opus #5)
             if (hasDockedMemo &&
                 dockedMemoLayout == FfiDockedMemoLayoutMode.REFERENCE_STRIP_OVERLAY_DRAWER &&
                 activeSideDiscussion != null &&
@@ -512,14 +513,20 @@ fun SpaceLensWorkspace(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = 0.25f))
-                        .clickable { overlayDiscussionVisibleInMemo = false },
+                        .clickable {
+                            overlayDiscussionVisibleInMemo = false
+                            onCloseDiscussion()
+                        },
                 ) {
                     DiscussionPanel(
                         discussion = activeSideDiscussion,
                         mediaPathCache = uiState.mediaPathCache,
                         showHeader = true,
                         showCloseButton = true,
-                        onClose = { overlayDiscussionVisibleInMemo = false },
+                        onClose = {
+                            overlayDiscussionVisibleInMemo = false
+                            onCloseDiscussion()
+                        },
                         onOpenLink = onOpenLink,
                         onComposerTextChanged = onDiscussionComposerChanged,
                         onClearQuote = onClearDiscussionQuote,
