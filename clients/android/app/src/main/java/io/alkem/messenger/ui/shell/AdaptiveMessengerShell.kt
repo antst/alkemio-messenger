@@ -1087,7 +1087,7 @@ private fun SignedInAdaptiveWorkspace(
                                             modifier = mod,
                                         )
                                     },
-                                    onClearLens = { store.setTabletSpacesSwitcherVisible(true) },
+                                    onClearLens = { store.clearSpaceLens() },
                                     onSelectSpaceLens = { store.selectSpaceLens(it) },
                                     onTogglePinSpace = { store.togglePinSpace(it) },
                                     onSelectScope = { store.setSpaceScope(it) },
