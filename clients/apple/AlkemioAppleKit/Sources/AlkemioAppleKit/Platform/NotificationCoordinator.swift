@@ -20,7 +20,6 @@ public final class MacNotificationCoordinator: NSObject {
 
     private var isConfigured = false
     private var latestBadgeCount: Int = 0
-    private var latestBadgeLabel: String?
 
     private static var isRunningInsideAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -80,27 +79,13 @@ public final class MacNotificationCoordinator: NSObject {
         }
     }
 
-    public func updateDockBadge(_ label: String?) {
-        let parsedCount: Int
-        if let label, !label.isEmpty {
-            parsedCount = Int(label.replacingOccurrences(of: "+", with: "")) ?? 1
-        } else {
-            parsedCount = 0
-        }
-        updateDockBadge(count: parsedCount, label: label)
-    }
-
-    public func updateDockBadge(count: Int, label: String?) {
+    public func updateDockBadge(count: Int) {
         latestBadgeCount = max(0, count)
-        latestBadgeLabel = label
         applyCurrentDockBadge()
     }
 
     private func applyCurrentDockBadge() {
         guard Self.isRunningInsideAppBundle else { return }
-        let dockTile = NSApplication.shared.dockTile
-        dockTile.badgeLabel = latestBadgeLabel
-        dockTile.display()
         let countToApply = latestBadgeCount
         UNUserNotificationCenter.current().setBadgeCount(countToApply) { _ in }
     }

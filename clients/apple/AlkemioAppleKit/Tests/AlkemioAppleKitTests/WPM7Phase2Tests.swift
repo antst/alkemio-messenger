@@ -792,6 +792,37 @@ final class WPM7Phase2Tests: XCTestCase {
         XCTAssertNil(emittedLabels.last ?? "unexpected")
     }
 
+    @MainActor
+    func testBadgeUpdatesAbove99EmitEveryCountTransition() async {
+        let (store, _) = makeMockStore()
+        var emittedEvents: [(count: UInt32, label: String?)] = []
+        store.onUnreadBadgeChanged = { [weak store] label in
+            emittedEvents.append((count: store?.effectiveBadgeCount ?? 0, label: label))
+        }
+
+        var prefs = FfiAppPreferences.defaultPreferences
+        prefs.badgeMode = .unreadMessages
+
+        // 100 -> 250 -> 140 -> 140 (no-op) -> 0
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 5, unreadMessages: 100, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 8, unreadMessages: 250, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 6, unreadMessages: 140, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        // Same count (140 -> 140) must NOT emit a duplicate callback.
+        await store.updateAppPreferences(prefs)
+
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 0, unreadMessages: 0, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        XCTAssertEqual(emittedEvents.map(\.count), [100, 250, 140, 0])
+        XCTAssertEqual(emittedEvents.map(\.label), ["99+", "99+", "99+", nil])
+    }
+
     // MARK: - Env-Gated Light & Dark Visual QA Capture (`ALKEMIO_CAPTURE_WPM72B_QA=1`)
 
     #if os(macOS)
