@@ -236,7 +236,7 @@ while IFS= read -r rpath_dep; do
   fi
 done < <(otool -L "$APP_BUNDLE/Contents/MacOS/AlkemioMac" | grep '@rpath/.*\.framework/' || true)
 
-echo "==> Generating AppIcon.icns from official Alkemio icon..."
+echo "==> Generating AppIcon.icns and compiled Assets.car from official Alkemio icon..."
 ICONSET_DIR="$WORK_TMP/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 for size in 16 32 128 256 512; do
@@ -245,6 +245,44 @@ for size in 16 32 128 256 512; do
   sips -s format png -z "$size2x" "$size2x" "$BRAND_ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+
+# Compile Assets.car (`CFBundleIconName = AppIcon`) so macOS System Settings -> Notifications
+# and Notification Center banners display the real Alkemio icon instead of a generic wireframe.
+if xcrun --find actool >/dev/null 2>&1; then
+  XCASSETS_DIR="$WORK_TMP/Assets.xcassets"
+  APPICONSET_DIR="$XCASSETS_DIR/AppIcon.appiconset"
+  mkdir -p "$APPICONSET_DIR"
+  cp "$ICONSET_DIR"/*.png "$APPICONSET_DIR/"
+  cat > "$XCASSETS_DIR/Contents.json" <<'JSON'
+{
+  "info": { "author": "xcode", "version": 1 }
+}
+JSON
+  cat > "$APPICONSET_DIR/Contents.json" <<'JSON'
+{
+  "images": [
+    { "filename": "icon_16x16.png", "idiom": "mac", "scale": "1x", "size": "16x16" },
+    { "filename": "icon_16x16@2x.png", "idiom": "mac", "scale": "2x", "size": "16x16" },
+    { "filename": "icon_32x32.png", "idiom": "mac", "scale": "1x", "size": "32x32" },
+    { "filename": "icon_32x32@2x.png", "idiom": "mac", "scale": "2x", "size": "32x32" },
+    { "filename": "icon_128x128.png", "idiom": "mac", "scale": "1x", "size": "128x128" },
+    { "filename": "icon_128x128@2x.png", "idiom": "mac", "scale": "2x", "size": "128x128" },
+    { "filename": "icon_256x256.png", "idiom": "mac", "scale": "1x", "size": "256x256" },
+    { "filename": "icon_256x256@2x.png", "idiom": "mac", "scale": "2x", "size": "256x256" },
+    { "filename": "icon_512x512.png", "idiom": "mac", "scale": "1x", "size": "512x512" },
+    { "filename": "icon_512x512@2x.png", "idiom": "mac", "scale": "2x", "size": "512x512" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+JSON
+  xcrun actool \
+    --compile "$APP_BUNDLE/Contents/Resources" \
+    --platform macosx \
+    --minimum-deployment-target 14.0 \
+    --app-icon AppIcon \
+    --output-partial-info-plist "$WORK_TMP/assetcatalog_info.plist" \
+    "$XCASSETS_DIR" >/dev/null
+fi
 
 echo "==> Signing embedded frameworks and $APP_BUNDLE (inside-out, without --deep)..."
 shopt -s nullglob

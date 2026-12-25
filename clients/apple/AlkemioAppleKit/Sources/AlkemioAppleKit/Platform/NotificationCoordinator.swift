@@ -84,6 +84,12 @@ public final class MacNotificationCoordinator: NSObject {
         applyCurrentDockBadge()
     }
 
+    /// Re-applies the latest badge count (e.g. when returning to the app after enabling
+    /// notifications/badges in macOS System Settings).
+    public func reapplyDockBadge() {
+        applyCurrentDockBadge()
+    }
+
     private func applyCurrentDockBadge() {
         guard Self.isRunningInsideAppBundle else { return }
         let countToApply = latestBadgeCount
