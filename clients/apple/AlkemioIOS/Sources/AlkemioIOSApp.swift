@@ -138,6 +138,10 @@ struct AlkemioIOSApp: App {
         initialStore.isRoomActivelyFocused = { roomId in
             AlkemioIOSAppDelegate.isRoomActivelyFocused(roomId)
         }
+        initialStore.onUnreadBadgeChanged = { [weak initialStore] _ in
+            let count = Int(initialStore?.effectiveBadgeCount ?? 0)
+            IOSNotificationCoordinator.shared.updateAppIconBadge(count: count)
+        }
         initialStore.onIncomingUnreadNotification = { payload in
             IOSNotificationCoordinator.shared.postLocalNotification(payload)
         }

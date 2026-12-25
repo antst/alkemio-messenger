@@ -19,6 +19,7 @@ public final class MacNotificationCoordinator: NSObject {
     public var onSelectRoom: ((String, String?) -> Void)?
 
     private var isConfigured = false
+    private var latestBadgeCount: Int = 0
 
     private static var isRunningInsideAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -29,7 +30,11 @@ public final class MacNotificationCoordinator: NSObject {
         isConfigured = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+            Task { @MainActor in
+                MacNotificationCoordinator.shared.applyCurrentDockBadge()
+            }
+        }
     }
 
     public func isSystemNotificationAuthorized() async -> Bool {
@@ -74,9 +79,15 @@ public final class MacNotificationCoordinator: NSObject {
         }
     }
 
-    public func updateDockBadge(_ label: String?) {
+    public func updateDockBadge(count: Int) {
+        latestBadgeCount = max(0, count)
+        applyCurrentDockBadge()
+    }
+
+    private func applyCurrentDockBadge() {
         guard Self.isRunningInsideAppBundle else { return }
-        NSApplication.shared.dockTile.badgeLabel = label
+        let countToApply = latestBadgeCount
+        UNUserNotificationCenter.current().setBadgeCount(countToApply) { _ in }
     }
 
     public func postIncomingMessage(_ notification: IncomingMessageNotification) {

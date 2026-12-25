@@ -835,6 +835,7 @@ public final class MessengerStore {
     private var hasPrimedNotificationSnapshot: Bool = false
     private var lastRoomNotificationSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?, highlightCount: UInt32)] = [:]
     private var lastPublishedDockBadge: String?
+    private var lastPublishedBadgeCount: UInt32 = 0
     private var notificationSessionToken: String = UUID().uuidString
     /// Per-(room, threadRoot) in-memory reply drafts so switching threads or rooms can never
     /// leak or accidentally submit a draft into a different thread.
@@ -2220,6 +2221,7 @@ public final class MessengerStore {
         }
         if let summary = try? client.badgeSummary() {
             badgeSummary = summary
+            publishDockBadgeIfChanged()
         }
     }
 
@@ -2924,8 +2926,10 @@ public final class MessengerStore {
     }
 
     private func publishDockBadgeIfChanged() {
-        let label = dockBadgeLabel
-        if label != lastPublishedDockBadge {
+        let count = effectiveBadgeCount
+        let label = Self.formatDockBadgeLabel(unreadCount: count)
+        if count != lastPublishedBadgeCount || label != lastPublishedDockBadge {
+            lastPublishedBadgeCount = count
             lastPublishedDockBadge = label
             onUnreadBadgeChanged?(label)
         }

@@ -145,8 +145,9 @@ struct AlkemioMacApp: App {
         store.onLinkPreviewsEnabledChanged = Self.persistLinkPreviewsEnabled
         store.onShowArchivedRoomsChanged = Self.persistShowArchivedRooms
         store.onSelectedRoomChanged = Self.persistLastSelectedRoomId
-        store.onUnreadBadgeChanged = { label in
-            MacNotificationCoordinator.shared.updateDockBadge(label)
+        store.onUnreadBadgeChanged = { [weak store] _ in
+            let count = Int(store?.effectiveBadgeCount ?? 0)
+            MacNotificationCoordinator.shared.updateDockBadge(count: count)
         }
         store.onIncomingUnreadNotification = { notification in
             MacNotificationCoordinator.shared.postIncomingMessage(notification)

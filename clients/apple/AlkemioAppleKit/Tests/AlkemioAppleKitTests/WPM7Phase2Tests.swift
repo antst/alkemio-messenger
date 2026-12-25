@@ -753,6 +753,76 @@ final class WPM7Phase2Tests: XCTestCase {
         XCTAssertNil(FolderStripView.reorderedFolderIds(allFolderIds: orderedIds, movingId: "all", targetId: "all"))
     }
 
+    @MainActor
+    func testBadgeModeTransitionsAndSignOutEmitOnUnreadBadgeChanged() async {
+        let (store, _) = makeMockStore()
+        var emittedLabels: [String?] = []
+        store.onUnreadBadgeChanged = { label in
+            emittedLabels.append(label)
+        }
+
+        // Seed 2 unread chats with 5 total unread messages
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 2, unreadMessages: 5, mentions: 1)
+
+        // 1. unreadMessages -> emits "5"
+        var prefs = FfiAppPreferences.defaultPreferences
+        prefs.badgeMode = .unreadMessages
+        await store.updateAppPreferences(prefs)
+        XCTAssertEqual(store.effectiveBadgeCount, 5)
+        XCTAssertEqual(emittedLabels.last ?? nil, "5")
+
+        // 2. unreadChats -> emits "2"
+        prefs.badgeMode = .unreadChats
+        await store.updateAppPreferences(prefs)
+        XCTAssertEqual(store.effectiveBadgeCount, 2)
+        XCTAssertEqual(emittedLabels.last ?? nil, "2")
+
+        // 3. off -> emits nil (0)
+        prefs.badgeMode = .off
+        await store.updateAppPreferences(prefs)
+        XCTAssertEqual(store.effectiveBadgeCount, 0)
+        XCTAssertNil(emittedLabels.last ?? "unexpected")
+
+        // 4. Re-enable unreadMessages then sign out -> clears badge to nil
+        prefs.badgeMode = .unreadMessages
+        await store.updateAppPreferences(prefs)
+        XCTAssertEqual(emittedLabels.last ?? nil, "5")
+        await store.signOut()
+        XCTAssertEqual(store.effectiveBadgeCount, 0)
+        XCTAssertNil(emittedLabels.last ?? "unexpected")
+    }
+
+    @MainActor
+    func testBadgeUpdatesAbove99EmitEveryCountTransition() async {
+        let (store, _) = makeMockStore()
+        var emittedEvents: [(count: UInt32, label: String?)] = []
+        store.onUnreadBadgeChanged = { [weak store] label in
+            emittedEvents.append((count: store?.effectiveBadgeCount ?? 0, label: label))
+        }
+
+        var prefs = FfiAppPreferences.defaultPreferences
+        prefs.badgeMode = .unreadMessages
+
+        // 100 -> 250 -> 140 -> 140 (no-op) -> 0
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 5, unreadMessages: 100, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 8, unreadMessages: 250, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 6, unreadMessages: 140, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        // Same count (140 -> 140) must NOT emit a duplicate callback.
+        await store.updateAppPreferences(prefs)
+
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 0, unreadMessages: 0, mentions: 0)
+        await store.updateAppPreferences(prefs)
+
+        XCTAssertEqual(emittedEvents.map(\.count), [100, 250, 140, 0])
+        XCTAssertEqual(emittedEvents.map(\.label), ["99+", "99+", "99+", nil])
+    }
+
     // MARK: - Env-Gated Light & Dark Visual QA Capture (`ALKEMIO_CAPTURE_WPM72B_QA=1`)
 
     #if os(macOS)
