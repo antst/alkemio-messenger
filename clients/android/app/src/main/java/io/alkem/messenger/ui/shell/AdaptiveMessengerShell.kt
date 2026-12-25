@@ -413,6 +413,7 @@ private fun SignedInAdaptiveWorkspace(
                     spaceId = item.targetSpaceId!!,
                     postId = item.targetPostId,
                     notificationId = item.id,
+                    fallbackUrl = fallbackUrl,
                 )
             else -> {
                 val chatRoomId = store.resolveNotificationChatRoomId(item)
@@ -787,6 +788,7 @@ private fun SignedInAdaptiveWorkspace(
                 if (!isInPushedChat && !isInPushedSpace && !isInPushedForum && !isInPushedActivityDetail && !uiState.showActivityEarlierScreen) {
                     CompactBottomTabBar(
                         selectedTab = uiState.activeCompactTab,
+                        showSpacesTab = uiState.appPreferences.experimentalSpacesEnabled,
                         chatsUnreadBadge = uiState.effectiveBadgeCount.toInt(),
                         activityUnreadBadge = uiState.activityBadgeCount.toInt(),
                         onSelectTab = { store.selectCompactTab(it) },
@@ -1017,7 +1019,7 @@ private fun SignedInAdaptiveWorkspace(
 
                         VerticalDivider(color = colors.separator)
 
-                        if (uiState.showTabletSpaces) {
+                        if (uiState.showTabletSpaces && uiState.appPreferences.experimentalSpacesEnabled) {
                             if (uiState.showPlatformForum) {
                                 PlatformForumScreen(
                                     uiState = uiState,
@@ -2037,6 +2039,7 @@ private fun SignedInAdaptiveWorkspace(
 @Composable
 private fun CompactBottomTabBar(
     selectedTab: MobileRootTab,
+    showSpacesTab: Boolean,
     chatsUnreadBadge: Int,
     activityUnreadBadge: Int,
     onSelectTab: (MobileRootTab) -> Unit,
@@ -2055,12 +2058,14 @@ private fun CompactBottomTabBar(
                 .fillMaxWidth()
                 .height(58.dp),
         ) {
-            listOf(
-                Triple(MobileRootTab.Chats, ClarityStrings.navChats, ClarityIcon.NavChats),
-                Triple(MobileRootTab.Spaces, ClarityStrings.navSpaces, ClarityIcon.NavSpaces),
-                Triple(MobileRootTab.Activity, ClarityStrings.navActivity, ClarityIcon.NavActivity),
-                Triple(MobileRootTab.Settings, ClarityStrings.navSettings, ClarityIcon.NavSettings),
-            ).forEach { (tab, label, icon) ->
+            buildList {
+                add(Triple(MobileRootTab.Chats, ClarityStrings.navChats, ClarityIcon.NavChats))
+                if (showSpacesTab) {
+                    add(Triple(MobileRootTab.Spaces, ClarityStrings.navSpaces, ClarityIcon.NavSpaces))
+                }
+                add(Triple(MobileRootTab.Activity, ClarityStrings.navActivity, ClarityIcon.NavActivity))
+                add(Triple(MobileRootTab.Settings, ClarityStrings.navSettings, ClarityIcon.NavSettings))
+            }.forEach { (tab, label, icon) ->
                 val isSelected = selectedTab == tab
                 val badge = when (tab) {
                     MobileRootTab.Chats -> chatsUnreadBadge
@@ -2137,13 +2142,16 @@ private fun TabletNavigationRail(
             onClick = onSelectChats,
         )
 
-        RailIconButton(
-            icon = ClarityIcon.NavSpaces,
-            label = ClarityStrings.navSpaces,
-            isSelected = uiState.tabletSection == TabletPrimarySection.Spaces && uiState.activeSpaceLensId == null,
-            badgeCount = 0,
-            onClick = onSelectSpaces,
-        )
+        val showSpaces = uiState.appPreferences.experimentalSpacesEnabled
+        if (showSpaces) {
+            RailIconButton(
+                icon = ClarityIcon.NavSpaces,
+                label = ClarityStrings.navSpaces,
+                isSelected = uiState.tabletSection == TabletPrimarySection.Spaces && uiState.activeSpaceLensId == null,
+                badgeCount = 0,
+                onClick = onSelectSpaces,
+            )
+        }
 
         RailIconButton(
             icon = ClarityIcon.NavActivity,
@@ -2153,8 +2161,8 @@ private fun TabletNavigationRail(
             onClick = onSelectActivity,
         )
 
-        // Pinned Spaces as fast local lens chips on Tablet rail (never subscribes to Matrix rooms)
-        val pinned = uiState.pinnedSpaces
+        // Pinned Spaces as fast local lens chips on Tablet rail (only when Experimental Spaces is enabled)
+        val pinned = if (showSpaces) uiState.pinnedSpaces else emptyList()
         if (pinned.isNotEmpty()) {
             HorizontalDivider(
                 color = colors.separator,

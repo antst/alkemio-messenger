@@ -560,4 +560,95 @@ class AdaptiveShellUiTest {
         assertNull(store.uiState.value.activeSpaceLensId)
         composeRule.onNodeWithText(ClarityStrings.spacesContinueWorking.uppercase()).assertIsDisplayed()
     }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp")
+    fun experimentalSpacesSettingHidesPhoneSpacesTabByDefaultAndRevealsWhenToggledOn() {
+        val store = createDemoStore("phone-chats")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 393)
+        }
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertTrue(
+            "Spaces tab must be hidden when experimentalSpacesEnabled is false",
+            composeRule.onAllNodesWithText(ClarityStrings.navSpaces).fetchSemanticsNodes().isEmpty(),
+        )
+
+        // Open Settings -> Experimental section shows badge + note; toggle switch ON reveals Spaces tab!
+        composeRule.onNodeWithText(ClarityStrings.navSettings).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_experimental_spaces_switch").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText(ClarityStrings.settingsExperimentalSpaces).assertIsDisplayed()
+        composeRule.onNodeWithText(ClarityStrings.settingsExperimentalSpacesNote).assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_experimental_spaces_switch").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        composeRule.onNodeWithText(ClarityStrings.navSpaces).assertIsDisplayed()
+
+        // Toggle OFF hides Spaces tab again
+        composeRule.onNodeWithTag("settings_experimental_spaces_switch").performClick()
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertTrue(
+            composeRule.onAllNodesWithText(ClarityStrings.navSpaces).fetchSemanticsNodes().isEmpty(),
+        )
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
+    fun experimentalSpacesSettingHidesTabletRailSpacesAndPinnedChipsWhenOff() {
+        val store = createDemoStore("tablet-wide")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertTrue(
+            "Tablet Spaces rail button must be hidden when experimentalSpacesEnabled is false",
+            composeRule.onAllNodesWithContentDescription(ClarityStrings.navSpaces).fetchSemanticsNodes().isEmpty(),
+        )
+
+        store.updateAppPreferences { it.copy(experimentalSpacesEnabled = true) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription(ClarityStrings.navSpaces).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Climate Lab").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w600dp-h400dp")
+    fun folderStripLongPressAndDragReordersBuiltinAndCustomFolders() {
+        val folders = io.alkem.messenger.core.DemoFixtureFactory.folders()
+        val reorderedPairs = mutableListOf<Pair<String, String>>()
+        composeRule.setContent {
+            io.alkem.messenger.design.AlkemioClarityTheme {
+                io.alkem.messenger.ui.chats.FolderStrip(
+                    folders = folders,
+                    selectedFolderId = "all",
+                    onSelectFolder = {},
+                    onCreateFolder = {},
+                    onReorderFolders = { from, to -> reorderedPairs.add(from to to) },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val allBounds = composeRule.onNodeWithTag("folder_pill_all").getUnclippedBoundsInRoot()
+        val peopleBounds = composeRule.onNodeWithTag("folder_pill_people").getUnclippedBoundsInRoot()
+        val dragDxDp = (peopleBounds.left + peopleBounds.width / 2f) - (allBounds.left + allBounds.width / 2f)
+
+        composeRule.onNodeWithTag("folder_pill_all").performTouchInput {
+            val dxPx = dragDxDp.toPx()
+            down(center)
+            advanceEventTime(650L)
+            moveBy(androidx.compose.ui.geometry.Offset(dxPx * 0.5f, 0f))
+            advanceEventTime(50L)
+            moveBy(androidx.compose.ui.geometry.Offset(dxPx * 0.5f, 0f))
+            advanceEventTime(50L)
+            up()
+        }
+        composeRule.waitForIdle()
+        assertEquals(listOf("all" to "people"), reorderedPairs)
+    }
 }

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +38,8 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -46,14 +49,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.FolderEditorTarget
 import io.alkem.messenger.core.resolveDirectPeerPresence
@@ -224,14 +233,14 @@ fun ChatListPane(
             }
         }
 
-        // Reorderable Folder Strip (built-in + custom folders, persisted last-selected folder)
+        // Reorderable Folder Strip (direct long-press-and-drag across ALL built-in + custom folders)
         FolderStrip(
             folders = uiState.visibleChatFolders.ifEmpty { defaultFallbackFolders(uiState) },
             selectedFolderId = uiState.selectedFolderId,
             onSelectFolder = onSelectFolder,
             onCreateFolder = { onOpenFolderEditor(FolderEditorTarget.Create) },
-            onLongPressFolder = {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onReorderFolders = onReorderFolders,
+            onLongPressWithoutDrag = {
                 showReorderFoldersSheet = true
             },
         )
@@ -494,19 +503,73 @@ private fun ChatActionSheetRow(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/**
+ * Resolves the target folder pill ID during a direct horizontal long-press-and-drag reorder
+ * across ALL folder pills (built-in `All`/`Unread`/`People`/`Groups` and custom folders).
+ * Returns `null` while the dragged pill's center remains inside its own starting bounds.
+ */
+internal fun resolveFolderDropTargetId(
+    orderedIds: List<String>,
+    boundsById: Map<String, Pair<Float, Float>>,
+    draggingId: String,
+    pointerCenterX: Float,
+): String? {
+    val dragBounds = boundsById[draggingId]
+    if (dragBounds != null && pointerCenterX in dragBounds.first..dragBounds.second) {
+        return null
+    }
+    // Direct hit inside another pill's horizontal span
+    orderedIds.firstOrNull { id ->
+        if (id == draggingId) return@firstOrNull false
+        val b = boundsById[id] ?: return@firstOrNull false
+        pointerCenterX in b.first..b.second
+    }?.let { return it }
+
+    // Between pills or beyond strip edges: pick the nearest non-dragging pill on the dragged side
+    val draggingCenter = dragBounds?.let { (it.first + it.second) * 0.5f }
+    val candidates = orderedIds.mapNotNull { id ->
+        if (id == draggingId) return@mapNotNull null
+        val b = boundsById[id] ?: return@mapNotNull null
+        val center = (b.first + b.second) * 0.5f
+        if (draggingCenter != null) {
+            if (pointerCenterX < draggingCenter && center >= draggingCenter) return@mapNotNull null
+            if (pointerCenterX > draggingCenter && center <= draggingCenter) return@mapNotNull null
+        }
+        id to kotlin.math.abs(pointerCenterX - center)
+    }
+    return candidates.minByOrNull { it.second }?.first
+}
+
 @Composable
-private fun FolderStrip(
+internal fun FolderStrip(
     folders: List<FfiChatFolderSummary>,
     selectedFolderId: String,
     onSelectFolder: (String) -> Unit,
     onCreateFolder: () -> Unit,
-    onLongPressFolder: () -> Unit,
+    onReorderFolders: (movingId: String, targetId: String) -> Unit,
+    onLongPressWithoutDrag: () -> Unit = {},
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
+    val haptic = LocalHapticFeedback.current
+    val currentFolders by rememberUpdatedState(folders)
+    val currentOnReorder by rememberUpdatedState(onReorderFolders)
+    val currentOnLongPressWithoutDrag by rememberUpdatedState(onLongPressWithoutDrag)
+
+    var draggingFolderId by remember { mutableStateOf<String?>(null) }
+    var dragStartCenterX by remember { mutableFloatStateOf(0f) }
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    var hoverTargetFolderId by remember { mutableStateOf<String?>(null) }
+    var dragMovedAcrossOtherPill by remember { mutableStateOf(false) }
+    val itemBoundsInRoot = remember { mutableStateMapOf<String, Pair<Float, Float>>() }
+
+    LaunchedEffect(folders.map { it.folder.id }) {
+        val validIds = folders.map { it.folder.id }.toSet()
+        itemBoundsInRoot.keys.retainAll(validIds)
+    }
 
     LazyRow(
+        userScrollEnabled = draggingFolderId == null,
         contentPadding = PaddingValues(horizontal = ClaritySpace.s16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
@@ -514,7 +577,10 @@ private fun FolderStrip(
             .padding(bottom = 6.dp),
     ) {
         items(items = folders, key = { it.folder.id }) { summary ->
-            val isSelected = summary.folder.id == selectedFolderId
+            val folderId = summary.folder.id
+            val isSelected = folderId == selectedFolderId
+            val isDragging = folderId == draggingFolderId
+            val isDropTarget = folderId == hoverTargetFolderId && draggingFolderId != null && !isDragging
             val showUnread = summary.folder.kind != FfiChatFolderKind.ALL &&
                 summary.folder.showsUnreadCount &&
                 (summary.unreadChatCount > 0u || summary.mutedUnreadChatCount > 0u)
@@ -525,34 +591,120 @@ private fun FolderStrip(
             }
             val isMutedBadge = summary.unreadChatCount == 0u && summary.mutedUnreadChatCount > 0u
 
+            val pillBg = when {
+                isDragging -> colors.surfaceOverlay
+                isDropTarget -> colors.surfaceSelected
+                isSelected -> colors.surfaceSelected
+                else -> colors.surfaceRaised
+            }
+            val pillBorderColor = when {
+                isDragging -> colors.accent
+                isDropTarget -> colors.accent
+                isSelected -> colors.accent.copy(alpha = 0.45f)
+                else -> colors.separator
+            }
+            val pillBorderWidth = if (isDragging || isDropTarget) 2.dp else if (isSelected) 1.dp else 0.5.dp
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
+                    .zIndex(if (isDragging) 10f else 0f)
+                    .onGloballyPositioned { coords ->
+                        if (draggingFolderId == null) {
+                            val x = coords.positionInRoot().x
+                            itemBoundsInRoot[folderId] = x to (x + coords.size.width.toFloat())
+                        }
+                    }
+                    .graphicsLayer {
+                        if (isDragging) {
+                            translationX = dragOffsetX
+                            scaleX = 1.06f
+                            scaleY = 1.06f
+                            shadowElevation = 8f
+                        }
+                    }
                     .height(34.dp)
                     .clip(CircleShape)
-                    .background(if (isSelected) colors.surfaceSelected else colors.surfaceRaised)
+                    .background(pillBg)
                     .border(
-                        width = if (isSelected) 1.dp else 0.5.dp,
-                        color = if (isSelected) colors.accent.copy(alpha = 0.45f) else colors.separator,
+                        width = pillBorderWidth,
+                        color = pillBorderColor,
                         shape = CircleShape,
                     )
                     .semantics { selected = isSelected }
-                    .combinedClickable(
-                        onClick = { onSelectFolder(summary.folder.id) },
-                        onLongClick = onLongPressFolder,
-                    )
+                    .testTag("folder_pill_$folderId")
+                    .clickable(enabled = draggingFolderId == null) { onSelectFolder(folderId) }
+                    .pointerInput(folderId) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                draggingFolderId = folderId
+                                dragOffsetX = 0f
+                                hoverTargetFolderId = null
+                                dragMovedAcrossOtherPill = false
+                                dragStartCenterX = itemBoundsInRoot[folderId]
+                                    ?.let { (l, r) -> (l + r) * 0.5f } ?: 0f
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragOffsetX += dragAmount.x
+                                val target = resolveFolderDropTargetId(
+                                    orderedIds = currentFolders.map { it.folder.id },
+                                    boundsById = itemBoundsInRoot,
+                                    draggingId = folderId,
+                                    pointerCenterX = dragStartCenterX + dragOffsetX,
+                                )
+                                if (target != hoverTargetFolderId) {
+                                    if (target != null) {
+                                        dragMovedAcrossOtherPill = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    hoverTargetFolderId = target
+                                }
+                            },
+                            onDragEnd = {
+                                val fromId = draggingFolderId
+                                val toId = hoverTargetFolderId
+                                val moved = dragMovedAcrossOtherPill
+                                draggingFolderId = null
+                                dragOffsetX = 0f
+                                hoverTargetFolderId = null
+                                dragMovedAcrossOtherPill = false
+                                if (fromId != null && toId != null && fromId != toId) {
+                                    currentOnReorder(fromId, toId)
+                                } else if (!moved) {
+                                    currentOnLongPressWithoutDrag()
+                                }
+                            },
+                            onDragCancel = {
+                                draggingFolderId = null
+                                dragOffsetX = 0f
+                                hoverTargetFolderId = null
+                                dragMovedAcrossOtherPill = false
+                            },
+                        )
+                    }
                     .padding(horizontal = 12.dp),
             ) {
+                if (isDropTarget) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(14.dp)
+                            .clip(CircleShape)
+                            .background(colors.accent),
+                    )
+                }
                 if (!summary.folder.iconEmoji.isNullOrBlank()) {
                     Text(text = summary.folder.iconEmoji!!)
                 }
                 Text(
                     text = folderDisplayTitle(summary.folder),
                     style = type.secondary.copy(
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = if (isSelected || isDragging || isDropTarget) FontWeight.SemiBold else FontWeight.Medium,
                     ),
-                    color = if (isSelected) colors.accent else colors.textSecondary,
+                    color = if (isSelected || isDragging || isDropTarget) colors.accent else colors.textSecondary,
                     maxLines = 1,
                 )
                 if (showUnread && badgeCount > 0) {
@@ -568,7 +720,7 @@ private fun FolderStrip(
                     .clip(CircleShape)
                     .background(colors.surfaceRaised)
                     .border(0.5.dp, colors.separator, CircleShape)
-                    .clickable(onClick = onCreateFolder)
+                    .clickable(enabled = draggingFolderId == null, onClick = onCreateFolder)
                     .semantics { contentDescription = ClarityStrings.foldersNewFolder },
             ) {
                 ClarityIconView(
