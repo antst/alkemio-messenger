@@ -217,6 +217,18 @@ Rectangle {
     function openGroupInDiscussion(m) {
         if (!root.appController || !m) return
         const prim = m.primaryItem || ({})
+        const primId = m.primaryItemId ? String(m.primaryItemId) : ""
+        if (!root.appController.experimentalSpacesEnabled) {
+            const primUrl = prim.effectiveUrl ? String(prim.effectiveUrl).trim() : ""
+            if (primUrl.length > 0 && /^https?:\/\/[^\/\s]+/i.test(primUrl) &&
+                typeof root.appController.openExternalUrl === "function") {
+                if (primId.length > 0 && typeof root.appController.markNotificationRead === "function") {
+                    root.appController.markNotificationRead(primId)
+                }
+                root.appController.openExternalUrl(primUrl)
+                return
+            }
+        }
         const rid = prim.targetRoomId ? String(prim.targetRoomId) : ""
         const mid = prim.targetMessageId ? String(prim.targetMessageId) : ""
         const sid = m.targetSpaceId ? String(m.targetSpaceId) : (prim.targetSpaceId ? String(prim.targetSpaceId) : "")
@@ -225,7 +237,7 @@ Rectangle {
         if (rid.length > 0 && mid.length > 0 && typeof root.appController.openCommentDeepLink === "function") {
             root.appController.openCommentDeepLink(rid, mid, sid, pid, title)
         } else if (sid.length > 0 && typeof root.appController.openSpaceFromNotification === "function") {
-            root.appController.openSpaceFromNotification(sid, pid, m.primaryItemId ? String(m.primaryItemId) : "")
+            root.appController.openSpaceFromNotification(sid, pid, primId)
         }
     }
 

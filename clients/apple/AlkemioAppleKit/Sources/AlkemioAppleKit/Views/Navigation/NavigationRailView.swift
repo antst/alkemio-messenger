@@ -32,16 +32,16 @@ public struct NavigationRailView: View {
                 }
             }
 
-            // Alkemio Spaces section trigger (`WP-M7-1e`, §3.2):
-            // - From Chats/Activity: restores last Space lens (or Switcher on cold launch)
-            // - While in Spaces with an active lens: toggles sidebar-only Switcher keeping active work open
-            railIconButton(
-                icon: .navSpaces,
-                title: ClarityStrings.navSpaces,
-                isSelected: store.isSpacesSectionActive && (store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar),
-                badgeCount: 0
-            ) {
-                store.handleSpacesRailTap()
+            // Alkemio Spaces section trigger (`WP-M7-1e`, §3.2) — gated by `experimentalSpacesEnabled`:
+            if store.experimentalSpacesEnabled {
+                railIconButton(
+                    icon: .navSpaces,
+                    title: ClarityStrings.navSpaces,
+                    isSelected: store.isSpacesSectionActive && (store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar),
+                    badgeCount: 0
+                ) {
+                    store.handleSpacesRailTap()
+                }
             }
 
             // Alkemio Activity section trigger (`WP-M7-1e`, §3.4):
@@ -55,8 +55,8 @@ public struct NavigationRailView: View {
                 store.selectNavSection(.activity)
             }
 
-            // Pinned Space lens chips (strictly local bookmarks — zero badges, zero background sync)
-            if !store.pinnedSpaces.isEmpty {
+            // Pinned Space lens chips (strictly local bookmarks — gated by `experimentalSpacesEnabled`)
+            if store.experimentalSpacesEnabled && !store.pinnedSpaces.isEmpty {
                 Rectangle()
                     .fill(ClarityTokens.Colors.separator)
                     .frame(width: 24, height: 1)

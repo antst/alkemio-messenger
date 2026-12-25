@@ -393,6 +393,7 @@ AppPreferencesDto mapPreferences(const cb::CppAppPreferences &p) {
     case cb::CppAppBadgeMode::UnreadChats: out.badgeMode = AppBadgeMode::UnreadChats; break;
     case cb::CppAppBadgeMode::Off: out.badgeMode = AppBadgeMode::Off; break;
     }
+    out.experimentalSpacesEnabled = p.experimental_spaces_enabled;
     return out;
 }
 
@@ -434,6 +435,7 @@ cb::CppAppPreferences toCppPreferences(const AppPreferencesDto &p) {
     case AppBadgeMode::UnreadChats: out.badge_mode = cb::CppAppBadgeMode::UnreadChats; break;
     case AppBadgeMode::Off: out.badge_mode = cb::CppAppBadgeMode::Off; break;
     }
+    out.experimental_spaces_enabled = p.experimentalSpacesEnabled;
     return out;
 }
 
@@ -870,6 +872,9 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
     });
     docThread->setObjectName(QStringLiteral("AlkemioDocEventPump"));
 
+    // Keep AlkemioSpaceLivePump running unconditionally after sign-in: Rust core (`ebb4122`)
+    // forces SpaceLiveContext::default() when experimentalSpacesEnabled == false so ONLY
+    // `notificationsUnreadCount` (Activity bell badge) runs over the GraphQL WebSocket!
     auto *spaceLiveThread = QThread::create([this, self, instance = std::move(instance)]() {
         auto sub = instance->client->subscribe_space_live_events();
         if (sub.error.has_error) {
@@ -895,7 +900,7 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
                         return;
                     }
                     {
-                        QMutexLocker locker(&self->m_clientMutex);
+                        QMutexLocker innerLock(&self->m_clientMutex);
                         if (self->m_client != instance) {
                             return;
                         }

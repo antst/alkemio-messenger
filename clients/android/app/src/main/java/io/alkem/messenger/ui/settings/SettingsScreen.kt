@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +33,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -407,6 +410,64 @@ fun SettingsScreen(
                         onCheckedChange = { show ->
                             onUpdateAccountPrivacy { it.copy(showContributionRolesPublicly = show) }
                         },
+                    )
+                }
+            }
+
+            // Experimental Features Card (default OFF; opt-in Spaces)
+            SettingsSectionLabel(ClarityStrings.settingsExperimentalHeader)
+            SettingsCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(ClaritySpace.s12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = uiState.appPreferences.experimentalSpacesEnabled,
+                            role = Role.Switch,
+                            onValueChange = { enabled ->
+                                onUpdatePreferences { it.copy(experimentalSpacesEnabled = enabled) }
+                            },
+                        )
+                        .testTag("settings_experimental_spaces_switch")
+                        .padding(horizontal = ClaritySpace.s16.dp, vertical = 12.dp),
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = ClarityStrings.settingsExperimentalSpaces,
+                                style = type.body,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = ClarityStrings.settingsExperimentalBadge,
+                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.accentText,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceSelected)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = ClarityStrings.settingsExperimentalSpacesNote,
+                            style = type.caption,
+                            color = colors.textSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = uiState.appPreferences.experimentalSpacesEnabled,
+                        onCheckedChange = null,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.textOnAccent,
+                            checkedTrackColor = colors.accent,
+                        ),
                     )
                 }
             }

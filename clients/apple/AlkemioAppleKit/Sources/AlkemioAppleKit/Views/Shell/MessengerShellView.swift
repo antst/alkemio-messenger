@@ -187,11 +187,11 @@ public struct MessengerShellView: View {
                 }
                 await store.syncChatFoldersFromServer()
                 store.hydrateOpenedActivityItemIds()
-                store.loadPostDrafts()
                 await store.loadAlkemioNotifications(reset: true)
-                await store.loadSpaces(refreshRemote: true)
-                await store.loadPlatformForum()
                 await store.startSpaceLiveEventsSubscription()
+                if store.experimentalSpacesEnabled {
+                    store.bootstrapExperimentalSpaces()
+                }
             }
         }
     }
@@ -421,7 +421,7 @@ public struct MessengerShellView: View {
                         && store.folderEditorTarget == nil
                 },
                 onControlTab: {
-                    if store.triggerSpaceReturnStrip() {
+                    if store.experimentalSpacesEnabled && store.triggerSpaceReturnStrip() {
                         return true
                     }
                     // Context-routed Ctrl+Tab: cycle Chat folders when no Return strip is active.
@@ -434,14 +434,14 @@ public struct MessengerShellView: View {
                     return false
                 },
                 onEscape: {
-                    if store.isSpacesSectionActive && store.reviewModePostId != nil {
+                    if store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.reviewModePostId != nil {
                         store.exitReviewMode()
                         return true
                     }
                     return false
                 },
                 onReviewStep: { delta in
-                    guard store.isSpacesSectionActive && store.reviewModePostId != nil else { return false }
+                    guard store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.reviewModePostId != nil else { return false }
                     return store.stepReviewResponse(delta: delta)
                 },
                 onRefreshActivity: {

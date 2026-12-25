@@ -12,7 +12,8 @@ use alkemio_domain::{
     SpaceActivityPage, SpaceApplicationAnswer, SpaceApplicationResult, SpaceDetail,
     SpaceDocumentSummary, SpaceLensState, SpaceLiveContext, SpaceMemberPage, SpacePostDraft,
     SpaceSummary, UpdatePostRequest, WatchedSpaceRoom, WopiDocumentSession, WorkObjectKind,
-    classify_local_alkemio_url, merge_continue_working_items,
+    apply_spaces_feature_gate_to_link_target, classify_local_alkemio_url,
+    merge_continue_working_items,
 };
 use uuid::Uuid;
 
@@ -27,16 +28,47 @@ pub(crate) fn restore_local_space_state(
     next_room_interest_lease: &Arc<AtomicU64>,
 ) {
     let _ = rt.store.recover_interrupted_post_drafts();
+    let spaces_enabled = rt
+        .store
+        .get_app_preferences()
+        .map(|p| p.experimental_spaces_enabled)
+        .unwrap_or(false);
+    sync_watched_space_room_interests(rt, next_room_interest_lease, spaces_enabled);
+}
+
+/// Acquires or releases `watch:<roomId>` Matrix room interests according to the experimental
+/// Spaces preference without discarding the user's persisted watch rows in SQLite.
+pub(crate) fn sync_watched_space_room_interests(
+    rt: &Arc<ActiveRuntime>,
+    next_room_interest_lease: &Arc<AtomicU64>,
+    spaces_enabled: bool,
+) {
+    let mut slots = rt
+        .room_interest_slots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut leases = rt
+        .room_interest_leases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !spaces_enabled {
+        let watch_keys: Vec<String> = slots
+            .keys()
+            .filter(|k| k.starts_with("watch:"))
+            .cloned()
+            .collect();
+        for key in watch_keys {
+            if let Some((room_id, lease_id)) = slots.remove(&key) {
+                leases.remove(&lease_id);
+                if !leases.values().any(|r| *r == room_id) {
+                    rt.matrix.release_room_interest(room_id);
+                }
+            }
+        }
+        return;
+    }
 
     if let Ok(watched) = rt.store.list_watched_space_rooms(None) {
-        let mut slots = rt
-            .room_interest_slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut leases = rt
-            .room_interest_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         for w in watched {
             if w.kind.is_conversation() {
                 continue;
@@ -344,7 +376,7 @@ impl MessengerEngine {
         {
             let cur = rt.live_context_tx.borrow().clone();
             if cur.space_id == Some(space_id) {
-                let _ = rt.live_context_tx.send(SpaceLiveContext {
+                rt.live_context_tx.send_replace(SpaceLiveContext {
                     space_id: None,
                     post_id: None,
                     forum_id: cur.forum_id,
@@ -639,8 +671,17 @@ impl MessengerEngine {
                 canonical_url,
             } => {
                 let rt = self.require_runtime().await?;
+                let spaces_enabled = rt
+                    .store
+                    .get_app_preferences()
+                    .map(|p| p.experimental_spaces_enabled)
+                    .unwrap_or(false);
                 match rt.graphql.resolve_alkemio_link(&path).await {
-                    Ok(Some(target)) => Ok(target),
+                    Ok(Some(target)) => Ok(apply_spaces_feature_gate_to_link_target(
+                        target,
+                        &canonical_url,
+                        spaces_enabled,
+                    )),
                     Ok(None) | Err(DomainError::NotFound(_)) | Err(DomainError::Forbidden(_)) => {
                         Ok(AlkemioLinkTarget::ExternalUrl { url: canonical_url })
                     }
@@ -1034,8 +1075,17 @@ impl MessengerEngine {
             let _ = rt.store.record_space_rooms(space_id, &[room_id]);
         }
         let slot_key = format!("watch:{}", room_id.0);
-        self.set_room_interest_slot(&slot_key, watched.then_some(room_id), kind)
-            .await
+        let spaces_enabled = rt
+            .store
+            .get_app_preferences()
+            .map(|p| p.experimental_spaces_enabled)
+            .unwrap_or(false);
+        self.set_room_interest_slot(
+            &slot_key,
+            (watched && spaces_enabled).then_some(room_id),
+            kind,
+        )
+        .await
     }
 
     pub fn is_room_watched(&self, room_id: RoomId) -> DomainResult<bool> {
@@ -1058,7 +1108,17 @@ impl MessengerEngine {
             self.runtime.read().await.clone()
         };
         if let Some(rt) = rt_opt {
-            let _ = rt.live_context_tx.send(context);
+            let spaces_enabled = rt
+                .store
+                .get_app_preferences()
+                .map(|p| p.experimental_spaces_enabled)
+                .unwrap_or(false);
+            let effective = if spaces_enabled {
+                context
+            } else {
+                SpaceLiveContext::default()
+            };
+            rt.live_context_tx.send_replace(effective);
         }
         Ok(())
     }
@@ -2022,7 +2082,11 @@ mod tests {
         engine.mark_activity_item_opened(notif_id, false).unwrap();
         assert!(engine.list_opened_activity_item_ids().unwrap().is_empty());
 
-        // 3. Watch room acquires `watch:<roomId>` slot; evicting Space releases it cleanly.
+        // 3. Watch room acquires `watch:<roomId>` slot (when experimental Spaces is enabled);
+        //    evicting Space releases it cleanly.
+        let mut prefs = engine.app_preferences().unwrap();
+        prefs.experimental_spaces_enabled = true;
+        engine.update_app_preferences(prefs).await.unwrap();
         let updates_room = RoomId(Uuid::new_v4());
         engine
             .set_room_watched(updates_room, space_id, RoomKind::Updates, "Updates", true)
@@ -2046,5 +2110,141 @@ mod tests {
         assert!(!engine.is_room_watched(updates_room).unwrap());
         assert!(rt.matrix.subscribed_room_interests().is_empty());
         assert_eq!(rt.live_context_tx.borrow().space_id, None);
+    }
+
+    #[tokio::test]
+    async fn experimental_spaces_flag_gates_links_live_context_and_watched_rooms() {
+        use alkemio_domain::{ActorId, AuthSession, DeviceId, MatrixIdCodec};
+
+        let space_id = Uuid::new_v4();
+        let space_id_str = space_id.to_string();
+        let base = spawn_spaces_http_mock(move |_method, path, _body| {
+            if path == "/graphql" {
+                let payload = serde_json::json!({
+                    "data": {
+                        "resolve": {
+                            "remainder": [],
+                            "state": "OK",
+                            "space": null,
+                            "node": {
+                                "__typename": "Space",
+                                "id": space_id_str,
+                                "url": "/coastal",
+                                "spaceAbout": { "displayName": "Coastal Lab" }
+                            }
+                        }
+                    }
+                });
+                return (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&payload).unwrap(),
+                );
+            }
+            (404, "text/plain", b"not found".to_vec())
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+        let my_actor = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: my_actor,
+                matrix_user_id: codec.format_user(my_actor),
+                device_id: DeviceId("dev-exp-spaces".into()),
+                access_token: "test-token".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let coastal_url = base.join("/coastal").unwrap().to_string();
+
+        // 1. Default is OFF -> Space links resolve to ExternalUrl, and set_live_context /
+        //    set_room_watched do NOT subscribe while Spaces is disabled.
+        let mut prefs = engine.app_preferences().unwrap();
+        assert!(!prefs.experimental_spaces_enabled);
+        let gated = engine.resolve_alkemio_link(&coastal_url).await.unwrap();
+        assert_eq!(
+            gated,
+            AlkemioLinkTarget::ExternalUrl {
+                url: coastal_url.clone()
+            }
+        );
+        let rt = engine.require_runtime().await.unwrap();
+        engine
+            .set_live_context(SpaceLiveContext {
+                space_id: Some(space_id),
+                post_id: None,
+                forum_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rt.live_context_tx.borrow().space_id, None);
+        let updates_room = RoomId(Uuid::new_v4());
+        engine
+            .set_room_watched(updates_room, space_id, RoomKind::Updates, "Updates", true)
+            .await
+            .unwrap();
+        assert!(engine.is_room_watched(updates_room).unwrap());
+        assert!(rt.matrix.subscribed_room_interests().is_empty());
+
+        // 2. Enabling experimental Spaces unlocks native Space link routing AND restores watches.
+        prefs.experimental_spaces_enabled = true;
+        engine.update_app_preferences(prefs.clone()).await.unwrap();
+        let native = engine.resolve_alkemio_link(&coastal_url).await.unwrap();
+        assert_eq!(
+            native,
+            AlkemioLinkTarget::Space {
+                space_id,
+                title: Some("Coastal Lab".into()),
+                url: Some(coastal_url),
+            }
+        );
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(updates_room, RoomKind::Updates)]
+        );
+
+        // 3. Disabling experimental Spaces clears live context & releases watch slots
+        //    without erasing persisted watch rows; re-enabling restores them.
+        engine
+            .set_live_context(SpaceLiveContext {
+                space_id: Some(space_id),
+                post_id: None,
+                forum_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rt.live_context_tx.borrow().space_id, Some(space_id));
+
+        prefs.experimental_spaces_enabled = false;
+        engine.update_app_preferences(prefs.clone()).await.unwrap();
+        assert_eq!(rt.live_context_tx.borrow().space_id, None);
+        assert!(rt.matrix.subscribed_room_interests().is_empty());
+        assert!(engine.is_room_watched(updates_room).unwrap());
+
+        prefs.experimental_spaces_enabled = true;
+        engine.update_app_preferences(prefs).await.unwrap();
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(updates_room, RoomKind::Updates)]
+        );
     }
 }

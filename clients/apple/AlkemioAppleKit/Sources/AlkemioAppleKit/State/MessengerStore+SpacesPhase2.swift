@@ -749,6 +749,7 @@ extension MessengerStore {
     }
 
     public func openPlatformForum(categoryId: String? = nil) async {
+        guard experimentalSpacesEnabled else { return }
         closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
         await closeSpaceDiscussion()
         isPlatformForumActive = true
@@ -875,11 +876,11 @@ extension MessengerStore {
     /// Handles all 5 `FfiSpaceLiveEvent` variants plus `nil` (lagged -> refresh active Space/Activity).
     public func handleSpaceLiveEvent(_ event: FfiSpaceLiveEvent?) async {
         guard let event else {
-            // Lagged delivery: refresh active Space/Forum & Activity views in place without
-            // tearing down docked Memo, Discussion, or local drafts!
+            // Lagged delivery: refresh active Activity unconditionally; refresh Space/Forum only when enabled.
             if isActivitySectionActive {
                 await loadAlkemioNotifications(reset: true)
             }
+            guard experimentalSpacesEnabled else { return }
             if isPlatformForumActive {
                 await loadPlatformForum()
             } else if let spaceId = activeSpaceLensId {
@@ -895,11 +896,13 @@ extension MessengerStore {
                 await loadAlkemioNotifications(reset: true)
             }
         case .spaceActivityCreated(let spaceId, _):
+            guard experimentalSpacesEnabled else { return }
             if spaceId == activeSpaceLensId {
                 spaceLiveToastMessage = ClarityStrings.spacesLiveUpdated
                 await loadSpaces(refreshRemote: true)
             }
         case .postChanged(let post):
+            guard experimentalSpacesEnabled else { return }
             applyUpdatedPostInMemory(post)
             // Only insert top-level Space posts matching the active stage filter (never dump
             // responses or other-stage posts into `activeSpacePosts`!).
@@ -912,6 +915,7 @@ extension MessengerStore {
             }
             spaceLiveToastMessage = ClarityStrings.spacesLiveUpdated
         case .responseCreated(let parentPostId, let response):
+            guard experimentalSpacesEnabled else { return }
             if reviewModePostId == parentPostId,
                !reviewResponses.contains(where: { $0.id == response.id })
             {
@@ -919,6 +923,7 @@ extension MessengerStore {
             }
             spaceLiveToastMessage = ClarityStrings.spacesLiveUpdated
         case .forumDiscussionCreated(let forumId, let post):
+            guard experimentalSpacesEnabled else { return }
             if var forum = platformForum, forum.id == forumId {
                 if let catId = post.stageId ?? selectedForumCategoryId,
                    let cIdx = forum.categories.firstIndex(where: { $0.id == catId }),
@@ -951,6 +956,8 @@ extension MessengerStore {
     }
 
     public func resetSpacesPhase2State() {
+        experimentalSpacesBootstrapTask?.cancel()
+        experimentalSpacesBootstrapTask = nil
         stopSpaceLiveEventsSubscription()
         spacePostDrafts = []
         activePostComposerDraft = nil

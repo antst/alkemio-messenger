@@ -304,7 +304,9 @@ public:
                         const QString &forumId,
                         std::function<void(BackendResult<Unit>)> cb) override;
 
-    // WP-M7-2 test inspection helpers
+    // WP-M7-2 & Experimental Spaces test inspection helpers
+    int listMySpacesCallCount() const { return m_listMySpacesCalls; }
+    int platformForumCallCount() const { return m_platformForumCalls; }
     QString lastSubmittedApplicationSpaceId() const { return m_lastApplicationSpaceId; }
     QString lastSubmittedApplicationAnswersJson() const { return m_lastApplicationAnswersJson; }
     QString lastLiveContextSpaceId() const { return m_lastLiveContextSpaceId; }
@@ -431,6 +433,8 @@ private:
     QString m_lastLiveContextPostId;
     QString m_lastLiveContextForumId;
     QString m_lastSearchQueryJson;
+    int m_listMySpacesCalls = 0;
+    int m_platformForumCalls = 0;
 };
 
 } // namespace alkemio::bridge

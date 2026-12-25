@@ -63,6 +63,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QVariantMap selectedActivityPoll READ selectedActivityPoll NOTIFY selectedNotificationChanged)
     Q_PROPERTY(int activityBadgeCount READ activityBadgeCount NOTIFY activityBadgeChanged)
     Q_PROPERTY(QVariantMap preferences READ preferencesMap NOTIFY preferencesChanged)
+    Q_PROPERTY(bool experimentalSpacesEnabled READ experimentalSpacesEnabled NOTIFY preferencesChanged)
     Q_PROPERTY(bool closeToTray READ closeToTray NOTIFY preferencesChanged)
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
     Q_PROPERTY(QString sendKeyBehavior READ sendKeyBehavior NOTIFY preferencesChanged)
@@ -314,6 +315,7 @@ public:
 
     QVariantMap preferencesMap() const;
     AppPreferencesDto preferences() const { return m_preferences; }
+    bool experimentalSpacesEnabled() const { return m_preferences.experimentalSpacesEnabled; }
     bool closeToTray() const { return m_preferences.closeToTray; }
     bool trayAvailable() const;
     QString sendKeyBehavior() const;
@@ -909,7 +911,8 @@ private:
     void refreshFoldersAndBadges();
     void persistLastSelectedFolderId(const QString &folderId);
     void applyRestoredFolderOrFallback();
-    void applyLoadedPreferences(const AppPreferencesDto &prefs);
+    void applyLoadedPreferences(const AppPreferencesDto &prefs, bool runTransitions = true);
+    void applyExperimentalSpacesTransition(bool wasEnabled, bool nowEnabled);
     void flushPendingPreferencesWrite();
     void flushPendingAccountPrivacyWrite();
     void fetchSharedContentPage(bool loadMore);

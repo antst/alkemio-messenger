@@ -2813,6 +2813,12 @@ void MockAlkemioBackend::setRoomArchived(const QString &roomId,
 
 void MockAlkemioBackend::updateAppPreferences(const AppPreferencesDto &prefs,
                                               std::function<void(BackendResult<AppPreferencesDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<AppPreferencesDto>::err(err));
+        return;
+    }
     m_preferences = prefs;
     emit appPreferencesChanged(m_preferences);
     cb(BackendResult<AppPreferencesDto>::ok(m_preferences));
@@ -4949,6 +4955,7 @@ QString MockAlkemioBackend::cachedSpacesJson() const {
 }
 
 void MockAlkemioBackend::listMySpacesJson(std::function<void(BackendResult<QString>)> cb) {
+    ++m_listMySpacesCalls;
     if (m_nextError) {
         auto err = *m_nextError;
         m_nextError.reset();
@@ -5618,21 +5625,35 @@ void MockAlkemioBackend::resolveAlkemioLinkJson(const QString &url,
             }},
         };
     } else if (trimmed.contains(QLatin1String("/posts/"))) {
-        out = QVariantMap{
-            {QStringLiteral("kind"), QStringLiteral("post")},
-            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
-            {QStringLiteral("post_id"), QStringLiteral("post-coastal-callout")},
-            {QStringLiteral("title"), QStringLiteral("Pilot location proposals")},
-            {QStringLiteral("url"), trimmed},
-        };
+        if (!m_preferences.experimentalSpacesEnabled) {
+            out = QVariantMap{
+                {QStringLiteral("kind"), QStringLiteral("external_url")},
+                {QStringLiteral("url"), trimmed},
+            };
+        } else {
+            out = QVariantMap{
+                {QStringLiteral("kind"), QStringLiteral("post")},
+                {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+                {QStringLiteral("post_id"), QStringLiteral("post-coastal-callout")},
+                {QStringLiteral("title"), QStringLiteral("Pilot location proposals")},
+                {QStringLiteral("url"), trimmed},
+            };
+        }
     } else if (trimmed == QLatin1String("https://alkem.io/coastal") ||
                trimmed.startsWith(QLatin1String("https://alkem.io/coastal/"))) {
-        out = QVariantMap{
-            {QStringLiteral("kind"), QStringLiteral("space")},
-            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
-            {QStringLiteral("title"), QStringLiteral("Coastal Resilience")},
-            {QStringLiteral("url"), trimmed},
-        };
+        if (!m_preferences.experimentalSpacesEnabled) {
+            out = QVariantMap{
+                {QStringLiteral("kind"), QStringLiteral("external_url")},
+                {QStringLiteral("url"), trimmed},
+            };
+        } else {
+            out = QVariantMap{
+                {QStringLiteral("kind"), QStringLiteral("space")},
+                {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+                {QStringLiteral("title"), QStringLiteral("Coastal Resilience")},
+                {QStringLiteral("url"), trimmed},
+            };
+        }
     } else {
         out = QVariantMap{
             {QStringLiteral("kind"), QStringLiteral("external_url")},
@@ -6628,6 +6649,7 @@ void MockAlkemioBackend::listOpenedActivityItemIdsJson(std::function<void(Backen
 }
 
 void MockAlkemioBackend::getPlatformForumJson(std::function<void(BackendResult<QString>)> cb) {
+    ++m_platformForumCalls;
     if (m_platformForum.isEmpty()) {
         cb(BackendResult<QString>::ok(QStringLiteral("null")));
         return;

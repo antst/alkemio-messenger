@@ -5736,17 +5736,32 @@ impl LocalStore {
                 .optional()
                 .map_err(sql_err)?;
 
-            let (needs_write, next_rev) = match existing {
-                None => (true, 1i64),
+            let (effective_title, needs_write, next_rev) = match existing {
+                None => (safe_title, true, 1i64),
                 Some(row) => {
+                    // Never allow an empty or ID/UUID-only remote title to clobber a genuine
+                    // human-authored local custom folder name (`io.alkemio.chat_folders` safety).
+                    let resolved_title = if !id.is_builtin()
+                        && alkemio_domain::is_human_custom_folder_title(
+                            &def.id,
+                            row.title.as_deref(),
+                        )
+                        && !alkemio_domain::is_human_custom_folder_title(
+                            &def.id,
+                            safe_title.as_deref(),
+                        ) {
+                        row.title.clone()
+                    } else {
+                        safe_title
+                    };
                     let identical = row.kind == safe_kind
-                        && row.title == safe_title
+                        && row.title == resolved_title
                         && row.icon == safe_icon
                         && row.pos == safe_pos
                         && row.hidden == (safe_hidden as i64)
                         && row.unread == safe_unread
                         && row.tomb == 0;
-                    (!identical, row.rev.saturating_add(1))
+                    (resolved_title, !identical, row.rev.saturating_add(1))
                 }
             };
             if !needs_write {
@@ -5772,7 +5787,7 @@ impl LocalStore {
                 params![
                     def.id,
                     safe_kind,
-                    safe_title.as_deref(),
+                    effective_title.as_deref(),
                     safe_icon.as_deref(),
                     safe_pos,
                     safe_hidden as i64,
@@ -17626,6 +17641,7 @@ mod tests {
 
         let defaults = store.get_app_preferences().unwrap();
         assert_eq!(defaults, AppPreferences::default());
+        assert!(!defaults.experimental_spaces_enabled);
 
         let mut custom = defaults;
         custom.show_message_preview = false;
@@ -17633,6 +17649,7 @@ mod tests {
         custom.badge_mode = alkemio_domain::AppBadgeMode::UnreadChats;
         custom.sound = alkemio_domain::NotificationSound::Bell;
         custom.send_read_receipts = false;
+        custom.experimental_spaces_enabled = true;
         let saved = store.set_app_preferences(&custom).unwrap();
         assert_eq!(saved, custom);
         assert_eq!(store.get_app_preferences().unwrap(), custom);

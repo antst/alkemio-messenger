@@ -384,6 +384,37 @@ pub fn rank_quick_switcher_items(
         .collect()
 }
 
+/// Returns `true` only when `title` is a genuine human-authored custom folder name — never empty,
+/// never a raw UUID (dashed or 32-hex), and never an auto-generated `f_<uuid>` / `"F <uuid>"`
+/// placeholder synthesized from a Matrix room tag by `fallback_folder_title_from_id`.
+/// Human slug-named folders such as `id = "clients", title = "Clients"` return `true`.
+pub fn is_human_custom_folder_title(id: &str, title: Option<&str>) -> bool {
+    let Some(trimmed) = title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let looks_like_opaque_uuid = |s: &str| -> bool {
+        let stripped = s
+            .strip_prefix("f_")
+            .or_else(|| s.strip_prefix("F_"))
+            .or_else(|| s.strip_prefix("f "))
+            .or_else(|| s.strip_prefix("F "))
+            .or_else(|| s.strip_prefix("folder_"))
+            .or_else(|| s.strip_prefix("Folder "))
+            .unwrap_or(s);
+        uuid::Uuid::parse_str(stripped).is_ok()
+    };
+    if looks_like_opaque_uuid(trimmed) {
+        return false;
+    }
+    if looks_like_opaque_uuid(id.trim()) {
+        let norm_id = id.trim().replace(['-', '_'], " ");
+        if trimmed.eq_ignore_ascii_case(id.trim()) || trimmed.eq_ignore_ascii_case(&norm_id) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -134,6 +134,12 @@ extension MessengerStore {
                     openInBrowser: openExternal
                 )
             case .post(let spaceId, let postId, _, let url):
+                if !experimentalSpacesEnabled {
+                    if let fallback = url ?? trimmed as String?, let parsed = URL(string: fallback) {
+                        openExternal(parsed)
+                    }
+                    return target
+                }
                 dismissActiveMobileDocumentCovers()
                 if showAlkemioNotificationsFeed {
                     spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -146,7 +152,13 @@ extension MessengerStore {
                 } else if let url, let parsed = URL(string: url) {
                     openExternal(parsed)
                 }
-            case .space(let spaceId, _, _):
+            case .space(let spaceId, _, let url):
+                if !experimentalSpacesEnabled {
+                    if let fallback = url ?? trimmed as String?, let parsed = URL(string: fallback) {
+                        openExternal(parsed)
+                    }
+                    return target
+                }
                 dismissActiveMobileDocumentCovers()
                 if showAlkemioNotificationsFeed {
                     spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -298,6 +310,9 @@ extension MessengerStore {
     /// Activates a Space Lens (or clears it when `spaceId == nil`), releasing any prior
     /// on-demand `RoomInterest` leases and checking the one-time `Welcome` sheet state.
     public func selectSpaceLens(_ spaceId: String?, initialPostId: String? = nil) async {
+        if spaceId != nil && !experimentalSpacesEnabled {
+            return
+        }
         spaceLoadEpoch &+= 1
         spacePostsEpoch &+= 1
         let myEpoch = spaceLoadEpoch
@@ -708,7 +723,64 @@ extension MessengerStore {
     /// - From Chats/Activity: restores last active Space lens (or Switcher on cold launch).
     /// - While already in Spaces with an active lens: toggles sidebar-only Switcher, keeping
     ///   Column 3's active item open.
+    /// Bootstraps Spaces data, drafts, Forum, and live context when `experimentalSpacesEnabled`
+    /// is enabled (called on sign-in when enabled, or immediately on `false -> true` toggle).
+    /// Coalesced via `experimentalSpacesBootstrapTask` so rapid toggles never launch duplicate
+    /// bootstrap passes, and re-checks `experimentalSpacesEnabled` + `sessionEpoch` after awaits.
+    public func bootstrapExperimentalSpaces() {
+        guard experimentalSpacesEnabled, experimentalSpacesBootstrapTask == nil else { return }
+        let capturedEpoch = sessionEpoch
+        loadPostDrafts()
+        experimentalSpacesBootstrapTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.sessionEpoch == capturedEpoch {
+                    self.experimentalSpacesBootstrapTask = nil
+                }
+            }
+            guard let self, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
+            await self.loadSpaces(refreshRemote: true)
+            guard !Task.isCancelled, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
+            await self.loadPlatformForum()
+            guard !Task.isCancelled, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
+            if self.spaceLiveSubscription == nil {
+                await self.startSpaceLiveEventsSubscription()
+            }
+            guard !Task.isCancelled, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
+            self.syncSpaceLiveContext()
+        }
+    }
+
+    /// Tears down all Spaces runtime state immediately when `experimentalSpacesEnabled` toggles
+    /// `true -> false`, returning cleanly to `.chats` if currently viewing Spaces.
+    /// Keeps `spaceLiveSubscription` alive so `.notificationsUnreadCountChanged` continues updating
+    /// the Activity badge live while clearing `liveContext` to empty.
+    public func teardownExperimentalSpaces() {
+        experimentalSpacesBootstrapTask?.cancel()
+        experimentalSpacesBootstrapTask = nil
+        closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
+        if spaceDiscussion != nil {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
+        }
+        exitReviewMode()
+        activeSpaceLensId = nil
+        activeSpaceDetail = nil
+        activeSpacePosts = []
+        selectedSpacePostId = nil
+        showSpaceSwitcherSidebar = false
+        isPlatformForumActive = false
+        selectedForumPostId = nil
+        spaceReturnTarget = nil
+        if selectedNavSection == .spaces {
+            selectNavSection(.chats)
+        } else {
+            syncSpaceLiveContext()
+        }
+    }
+
     public func handleSpacesRailTap() {
+        guard experimentalSpacesEnabled else { return }
         if !isSpacesSectionActive {
             showSpaceSwitcherSidebar = false
             selectNavSection(.spaces)
@@ -952,6 +1024,13 @@ extension MessengerStore {
     }
 
     public func openNotificationCommentDeepLink(_ item: FfiAlkemioNotificationItem) async {
+        if !experimentalSpacesEnabled {
+            await markAlkemioNotificationRead(id: item.id)
+            if let raw = item.browserUrl, let url = URL(string: raw) {
+                MessengerStore.openExternalURLInOS(url)
+            }
+            return
+        }
         await markAlkemioNotificationRead(id: item.id)
         guard let roomId = item.targetRoomId, !roomId.isEmpty else { return }
         spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)

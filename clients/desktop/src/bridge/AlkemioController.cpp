@@ -667,6 +667,9 @@ void AlkemioController::setActiveNavSection(const QString &section) {
     if (section == QLatin1String("notifications")) {
         normalized = QStringLiteral("notifications");
     } else if (section == QLatin1String("spaces")) {
+        if (!m_preferences.experimentalSpacesEnabled) {
+            return;
+        }
         normalized = QStringLiteral("spaces");
     }
     if (normalized == m_activeNavSection) {
@@ -1050,6 +1053,7 @@ QVariantMap AlkemioController::preferencesMap() const {
         {QStringLiteral("playSoundInOpenChat"), m_preferences.playSoundInOpenChat},
         {QStringLiteral("muteSoundsInCall"), m_preferences.muteSoundsInCall},
         {QStringLiteral("badgeMode"), badgeStr},
+        {QStringLiteral("experimentalSpacesEnabled"), m_preferences.experimentalSpacesEnabled},
     };
 }
 
@@ -1922,15 +1926,21 @@ void AlkemioController::updatePreference(const QString &key, const QVariant &val
         if (s == QLatin1String("chats")) next.badgeMode = AppBadgeMode::UnreadChats;
         else if (s == QLatin1String("off")) next.badgeMode = AppBadgeMode::Off;
         else next.badgeMode = AppBadgeMode::UnreadMessages;
+    } else if (key == QLatin1String("experimentalSpacesEnabled")) {
+        next.experimentalSpacesEnabled = value.toBool();
     } else {
         return;
     }
 
+    const bool wasSpacesEnabled = m_preferences.experimentalSpacesEnabled;
     m_preferences = next;
     emit preferencesChanged();
     updateAppBadge();
 
     flushPendingPreferencesWrite();
+    if (wasSpacesEnabled != m_preferences.experimentalSpacesEnabled) {
+        applyExperimentalSpacesTransition(wasSpacesEnabled, m_preferences.experimentalSpacesEnabled);
+    }
 }
 
 void AlkemioController::flushPendingPreferencesWrite() {
@@ -1956,10 +1966,14 @@ void AlkemioController::flushPendingPreferencesWrite() {
         }
         if (!res.isOk()) {
             self->showErrorToast(*res.error);
+            if (seq == self->m_prefsWriteSeq && self->m_backend) {
+                self->applyLoadedPreferences(self->m_backend->appPreferences());
+            }
             return;
         }
         if (seq == self->m_prefsWriteSeq) {
             self->applyLoadedPreferences(*res.value);
+            self->syncSpaceLiveContext();
         }
     });
 }
@@ -2501,6 +2515,11 @@ void AlkemioController::openLink(const QString &url) {
                 return;
             }
             if (kind == QLatin1String("post")) {
+                if (!self->m_preferences.experimentalSpacesEnabled) {
+                    const QString extUrl = obj.value(QStringLiteral("url")).toString().trimmed();
+                    self->openExternalUrl(extUrl.isEmpty() ? trimmed : extUrl);
+                    return;
+                }
                 const QString spaceId = obj.value(QStringLiteral("space_id")).toString().trimmed();
                 const QString postId = obj.value(QStringLiteral("post_id")).toString().trimmed();
                 // Arm Return strip back to current section when jumping into a Space post
@@ -2531,6 +2550,11 @@ void AlkemioController::openLink(const QString &url) {
                 return;
             }
             if (kind == QLatin1String("space")) {
+                if (!self->m_preferences.experimentalSpacesEnabled) {
+                    const QString extUrl = obj.value(QStringLiteral("url")).toString().trimmed();
+                    self->openExternalUrl(extUrl.isEmpty() ? trimmed : extUrl);
+                    return;
+                }
                 const QString spaceId = obj.value(QStringLiteral("space_id")).toString().trimmed();
                 if (!spaceId.isEmpty()) {
                     self->activateSpaceLens(spaceId);
@@ -2827,7 +2851,8 @@ NotificationDecisionDto AlkemioController::evaluateAndDispatchIncomingAlert(cons
     return dec;
 }
 
-void AlkemioController::applyLoadedPreferences(const AppPreferencesDto &prefs) {
+void AlkemioController::applyLoadedPreferences(const AppPreferencesDto &prefs, bool runTransitions) {
+    const bool wasSpacesEnabled = m_preferences.experimentalSpacesEnabled;
     const bool changed = !(m_preferences == prefs);
     m_preferences = prefs;
     if (!m_cliThemeOverride) {
@@ -2841,6 +2866,41 @@ void AlkemioController::applyLoadedPreferences(const AppPreferencesDto &prefs) {
         emit preferencesChanged();
     }
     updateAppBadge();
+    if (runTransitions && wasSpacesEnabled != m_preferences.experimentalSpacesEnabled) {
+        applyExperimentalSpacesTransition(wasSpacesEnabled, m_preferences.experimentalSpacesEnabled);
+    }
+}
+
+void AlkemioController::applyExperimentalSpacesTransition(bool wasEnabled, bool nowEnabled) {
+    if (wasEnabled == nowEnabled) {
+        return;
+    }
+    if (nowEnabled) {
+        if (m_authState == QLatin1String("ready")) {
+            loadCachedSpaces();
+            refreshSpaces();
+            refreshPlatformForum();
+            refreshSpaceDrafts();
+            refreshActivityOpenPolls();
+            syncSpaceLiveContext();
+        }
+        return;
+    }
+
+    // Toggled true -> false: immediately tear down Space Lens docked Memo, Space Workbench
+    // Discussion, dialogs, Forum & Space live context (pop-out PDF/WOPI/Memo document windows
+    // and their own Discussions remain untouched; live Activity bell WS keeps running!).
+    closeDockedMemo();
+    closeSpaceDiscussion();
+    closePostComposer();
+    closeSpaceSearch();
+    closeSpaceApplyDialog();
+    clearSpaceLens();
+    closePlatformForum();
+    if (m_activeNavSection == QLatin1String("spaces")) {
+        setActiveNavSection(QStringLiteral("chats"));
+    }
+    syncSpaceLiveContext();
 }
 
 QVariantMap AlkemioController::profileToVariantMap(const ActorProfileDto &p) {
@@ -2914,7 +2974,7 @@ void AlkemioController::refreshRoomsAndSelection() {
     if (!m_backend) {
         return;
     }
-    applyLoadedPreferences(m_backend->appPreferences());
+    applyLoadedPreferences(m_backend->appPreferences(), /*runTransitions=*/false);
     const auto rooms = m_backend->cachedConversations();
     m_lastSeenMessageByRoom.clear();
     m_lastSeenUnreadByRoom.clear();
@@ -2941,11 +3001,19 @@ void AlkemioController::refreshRoomsAndSelection() {
     refreshAccountPrivacySettings();
     hydrateOpenedActivityItemIds();
     refreshNotificationsFeed(false);
-    loadCachedSpaces();
-    refreshSpaces();
-    refreshActivityOpenPolls();
-    refreshPlatformForum();
-    refreshSpaceDrafts();
+    if (m_preferences.experimentalSpacesEnabled) {
+        loadCachedSpaces();
+        refreshSpaces();
+        refreshActivityOpenPolls();
+        refreshPlatformForum();
+        refreshSpaceDrafts();
+        syncSpaceLiveContext();
+    } else {
+        if (m_activeNavSection == QLatin1String("spaces")) {
+            setActiveNavSection(QStringLiteral("chats"));
+        }
+        syncSpaceLiveContext();
+    }
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
     } else {
@@ -5600,6 +5668,9 @@ void AlkemioController::setSpacesSwitcherOpen(bool open) {
 }
 
 void AlkemioController::onSpacesRailClicked() {
+    if (!m_preferences.experimentalSpacesEnabled) {
+        return;
+    }
     if (m_activeNavSection != QLatin1String("spaces")) {
         setActiveNavSection(QStringLiteral("spaces"));
         setSpacesSwitcherOpen(m_activeSpaceLensId.isEmpty());
@@ -5613,6 +5684,9 @@ void AlkemioController::onSpacesRailClicked() {
 }
 
 void AlkemioController::openSpacesSidebarSwitcher() {
+    if (!m_preferences.experimentalSpacesEnabled) {
+        return;
+    }
     if (m_activeNavSection != QLatin1String("spaces")) {
         setActiveNavSection(QStringLiteral("spaces"));
     }
@@ -5643,7 +5717,7 @@ void AlkemioController::setReviewParentExpanded(const QString &calloutId, bool e
 }
 
 void AlkemioController::refreshSpaces() {
-    if (!m_backend) {
+    if (!m_backend || !m_preferences.experimentalSpacesEnabled) {
         return;
     }
     loadCachedSpaces();
@@ -5704,6 +5778,9 @@ void AlkemioController::refreshContinueWorking() {
 }
 
 void AlkemioController::activateSpaceLens(const QString &spaceId) {
+    if (!m_preferences.experimentalSpacesEnabled) {
+        return;
+    }
     const QString sid = spaceId.trimmed();
     if (sid.isEmpty()) {
         clearSpaceLens();
@@ -6559,6 +6636,29 @@ void AlkemioController::openCommentDeepLink(const QString &roomId,
                                             const QString &spaceId,
                                             const QString &postId,
                                             const QString &title) {
+    if (!m_preferences.experimentalSpacesEnabled) {
+        if (!m_selectedNotificationId.isEmpty()) {
+            const auto notif = m_notifications.notificationById(m_selectedNotificationId);
+            if (notif && !notif->browserUrl.trimmed().isEmpty()) {
+                openExternalUrl(notif->browserUrl.trimmed());
+                return;
+            }
+        }
+        const QString sid = spaceId.trimmed();
+        if (!sid.isEmpty()) {
+            QString base = m_serverUrl.trimmed();
+            while (base.endsWith(QLatin1Char('/'))) {
+                base.chop(1);
+            }
+            if (!base.isEmpty()) {
+                const QString pid = postId.trimmed();
+                openExternalUrl(pid.isEmpty()
+                                    ? QStringLiteral("%1/spaces/%2").arg(base, sid)
+                                    : QStringLiteral("%1/spaces/%2/posts/%3").arg(base, sid, pid));
+            }
+        }
+        return;
+    }
     const QString rid = roomId.trimmed();
     const QString eid = eventId.trimmed();
     if (rid.isEmpty() || !m_backend) {
@@ -6636,6 +6736,27 @@ void AlkemioController::openSpaceFromNotification(const QString &spaceId,
     const QString trimmedNotif = notificationId.trimmed();
     if (!trimmedNotif.isEmpty() && !trimmedNotif.startsWith(QLatin1String("poll:"))) {
         markNotificationRead(trimmedNotif);
+    }
+    if (!m_preferences.experimentalSpacesEnabled) {
+        const QString lookupId = trimmedNotif.isEmpty() ? m_selectedNotificationId : trimmedNotif;
+        if (!lookupId.isEmpty()) {
+            const auto notif = m_notifications.notificationById(lookupId);
+            if (notif && !notif->browserUrl.trimmed().isEmpty()) {
+                openExternalUrl(notif->browserUrl.trimmed());
+                return;
+            }
+        }
+        QString base = m_serverUrl.trimmed();
+        while (base.endsWith(QLatin1Char('/'))) {
+            base.chop(1);
+        }
+        if (!base.isEmpty()) {
+            const QString pid = postId.trimmed();
+            openExternalUrl(pid.isEmpty()
+                                ? QStringLiteral("%1/spaces/%2").arg(base, sid)
+                                : QStringLiteral("%1/spaces/%2/posts/%3").arg(base, sid, pid));
+        }
+        return;
     }
     if (m_activeNavSection == QLatin1String("notifications")) {
         m_returnTarget = {
@@ -6767,7 +6888,7 @@ void AlkemioController::seedActivityOfficeAndPdfForDemo() {
 }
 
 void AlkemioController::refreshActivityOpenPolls() {
-    if (!m_backend) {
+    if (!m_backend || !m_preferences.experimentalSpacesEnabled) {
         return;
     }
     if (m_mySpaces.isEmpty()) {
@@ -7655,7 +7776,7 @@ bool AlkemioController::postNeedsUserAttention(const QVariantMap &post) const {
 }
 
 void AlkemioController::refreshSpaceDrafts(const QString &spaceId) {
-    if (!m_backend) {
+    if (!m_backend || !m_preferences.experimentalSpacesEnabled) {
         return;
     }
     const QString filterSid = spaceId.trimmed().isEmpty() ? m_activeSpaceLensId : spaceId.trimmed();
@@ -8783,7 +8904,7 @@ void AlkemioController::submitSpaceApplication(const QString &spaceId, const QVa
 }
 
 void AlkemioController::refreshPlatformForum() {
-    if (!m_backend) {
+    if (!m_backend || !m_preferences.experimentalSpacesEnabled) {
         return;
     }
     const std::uint64_t sessionGen = m_sessionGen;
@@ -8821,6 +8942,9 @@ void AlkemioController::refreshPlatformForum() {
 }
 
 void AlkemioController::openPlatformForum(const QString &categoryId) {
+    if (!m_preferences.experimentalSpacesEnabled) {
+        return;
+    }
     if (!m_forumAvailable) {
         refreshPlatformForum();
         return;
@@ -8929,7 +9053,8 @@ void AlkemioController::syncSpaceLiveContext() {
     if (!m_backend) {
         return;
     }
-    const bool inSpaces = (m_activeNavSection == QLatin1String("spaces")) &&
+    const bool inSpaces = m_preferences.experimentalSpacesEnabled &&
+                          (m_activeNavSection == QLatin1String("spaces")) &&
                           (m_authState == QLatin1String("ready"));
     const QString nextSpace = (inSpaces && !m_forumActive) ? m_activeSpaceLensId : QString();
     const QString nextPost = inSpaces ? m_activePostId : QString();
@@ -8996,11 +9121,13 @@ void AlkemioController::handleSpaceLiveEvent(const QString &eventJson, bool refr
     }
     if (refreshAll) {
         refreshNotificationsFeed(false);
-        if (m_forumActive) {
-            refreshPlatformForum();
-        } else if (!m_activeSpaceLensId.isEmpty()) {
-            fetchActiveSpacePosts(false);
-            fetchActiveSpaceActivity();
+        if (m_preferences.experimentalSpacesEnabled) {
+            if (m_forumActive) {
+                refreshPlatformForum();
+            } else if (!m_activeSpaceLensId.isEmpty()) {
+                fetchActiveSpacePosts(false);
+                fetchActiveSpaceActivity();
+            }
         }
         return;
     }
@@ -9010,11 +9137,17 @@ void AlkemioController::handleSpaceLiveEvent(const QString &eventJson, bool refr
     }
     const QVariantMap ev = doc.object().toVariantMap();
     const QString kind = ev.value(QStringLiteral("kind")).toString();
+    // Always process live Activity unread count changes even when Experimental Spaces is OFF!
     if (kind == QLatin1String("notifications_unread_count_changed")) {
         m_notifications.setUnreadCount(ev.value(QStringLiteral("count")).toInt());
         refreshNotificationsFeed(false);
         emit activityBadgeChanged();
-    } else if (kind == QLatin1String("space_activity_created")) {
+        return;
+    }
+    if (!m_preferences.experimentalSpacesEnabled) {
+        return;
+    }
+    if (kind == QLatin1String("space_activity_created")) {
         const QString sid = ev.value(QStringLiteral("space_id")).toString();
         if (!sid.isEmpty() && sid == m_activeSpaceLensId) {
             const QVariantMap act = ev.value(QStringLiteral("activity")).toMap();

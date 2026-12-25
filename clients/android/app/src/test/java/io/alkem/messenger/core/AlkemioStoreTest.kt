@@ -144,6 +144,7 @@ class AlkemioStoreTest {
 
     private class FakeGateway(
         var restoreResult: Boolean = true,
+        experimentalSpacesEnabled: Boolean = false,
     ) : AlkemioClientGateway {
         var listener: FfiEventListener? = null
         var startSyncCalls = 0
@@ -193,7 +194,10 @@ class AlkemioStoreTest {
         var failNextMarkNotificationRead: Boolean = false
         var failNextMarkNotificationUnread: Boolean = false
         var threadDrafts: MutableMap<String, String> = mutableMapOf()
-        var prefs: FfiAppPreferences = DemoFixtureFactory.defaultPreferences()
+        var prefs: FfiAppPreferences = DemoFixtureFactory.defaultPreferences().copy(
+            experimentalSpacesEnabled = experimentalSpacesEnabled,
+        )
+        var failNextUpdateAppPreferences: Boolean = false
         val folders: MutableList<FfiChatFolderSummary> = DemoFixtureFactory.folders().toMutableList()
         val rooms: List<FfiRoomSummary> = DemoFixtureFactory.rooms()
 
@@ -253,6 +257,10 @@ class AlkemioStoreTest {
         override fun effectiveBadgeCount(): UInt = 6u
         override fun appPreferences(): FfiAppPreferences = prefs
         override suspend fun updateAppPreferences(preferences: FfiAppPreferences): FfiAppPreferences {
+            if (failNextUpdateAppPreferences) {
+                failNextUpdateAppPreferences = false
+                throw IllegalStateException("Preferences save failed")
+            }
             prefs = preferences
             return preferences
         }
@@ -498,7 +506,10 @@ class AlkemioStoreTest {
         }
 
         override fun cachedSpaces(): List<FfiSpaceSummary> = spacesList.toList()
-        override suspend fun listMySpaces(): List<FfiSpaceSummary> = spacesList.toList()
+        override suspend fun listMySpaces(): List<FfiSpaceSummary> {
+            listMySpacesCallCount += 1
+            return spacesList.toList()
+        }
         override suspend fun getSpaceDetail(spaceUuid: String): FfiSpaceDetail? {
             spaceDetailCallCount += 1
             spaceDetailOverride?.let { return it(spaceUuid) }
@@ -664,6 +675,9 @@ class AlkemioStoreTest {
         var spaceLiveCancelled = false
         var platformForumOverride: uniffi.alkemio_ffi.FfiForumView? = DemoFixtureFactory.platformForum()
         var getPlatformForumCallCount = 0
+        var listMySpacesCallCount = 0
+        var listPostDraftsCallCount = 0
+        var subscribeSpaceLiveEventsCallCount = 0
         var savePostDraftCallCount = 0
         var searchAlkemioOverride: ((uniffi.alkemio_ffi.FfiAlkemioSearchQuery) -> List<uniffi.alkemio_ffi.FfiAlkemioSearchBucket>)? = null
 
@@ -674,8 +688,10 @@ class AlkemioStoreTest {
             savedDrafts[id] = stored
             return stored
         }
-        override fun listPostDrafts(spaceUuid: String?): List<uniffi.alkemio_ffi.FfiSpacePostDraft> =
-            savedDrafts.values.filter { spaceUuid == null || it.spaceId == spaceUuid }
+        override fun listPostDrafts(spaceUuid: String?): List<uniffi.alkemio_ffi.FfiSpacePostDraft> {
+            listPostDraftsCallCount += 1
+            return savedDrafts.values.filter { spaceUuid == null || it.spaceId == spaceUuid }
+        }
         override fun deletePostDraft(draftUuid: String): Boolean {
             deletedDraftIds.add(draftUuid)
             return savedDrafts.remove(draftUuid) != null
@@ -774,6 +790,7 @@ class AlkemioStoreTest {
         override suspend fun subscribeSpaceLiveEvents(
             listener: uniffi.alkemio_ffi.FfiSpaceLiveEventListener,
         ): EventSubscriptionHandle {
+            subscribeSpaceLiveEventsCallCount += 1
             spaceLiveListener = listener
             return object : EventSubscriptionHandle {
                 override fun cancel() {
@@ -4633,7 +4650,7 @@ class AlkemioStoreTest {
 
     @Test
     fun spacesSwitcherLoadsCachedThenRemoteAndPinNeverSubscribesRooms() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -4661,7 +4678,7 @@ class AlkemioStoreTest {
 
     @Test
     fun spaceLensWelcomeShowsOnceAndPersistsWelcomedAtMs() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -4692,7 +4709,7 @@ class AlkemioStoreTest {
 
     @Test
     fun pollRequiresExplicitSubmitAndEnforcesMinMaxChoices() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -4728,7 +4745,7 @@ class AlkemioStoreTest {
 
     @Test
     fun roomInterestSlotBalanceAcrossOpenSwitchCancelAndSignOut() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -4911,7 +4928,7 @@ class AlkemioStoreTest {
 
     @Test
     fun invitationActionStrictlyGatesAcceptDeclineWithoutClientAllowlistsOrProbes() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -5149,7 +5166,7 @@ class AlkemioStoreTest {
 
     @Test
     fun quoteInDiscussionPrefillsBlockquoteAndOpensDiscussion() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -5180,7 +5197,7 @@ class AlkemioStoreTest {
 
     @Test
     fun openLinkRoutesAllFiveAlkemioLinkTargetsCleanly() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -5266,7 +5283,7 @@ class AlkemioStoreTest {
 
     @Test
     fun openDocumentHandlesActivityCollaboraAndPdfWithNamedSlotBalanceAndUpdatesRestore() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -5468,7 +5485,7 @@ class AlkemioStoreTest {
 
     @Test
     fun openLinkInsidePdfOrWopiDiscussionDismissesFullScreenViewerBeforeNavigating() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -5835,7 +5852,7 @@ class AlkemioStoreTest {
 
     @Test
     fun tabletDockedMemoSplitViewTearsDownOnNavigationAndEvictsSpaceLocalState() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -6036,7 +6053,7 @@ class AlkemioStoreTest {
 
     @Test
     fun tabletSwitcherToggleReviewFollowsDiscussionQuoteChipAndDockedMemoPreservesDiscussion() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -6187,7 +6204,7 @@ class AlkemioStoreTest {
 
     @Test
     fun round2SpacesReviewFollowsResponseDiscussionMemoOwnerAndFixturePrivacy() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -6273,7 +6290,7 @@ class AlkemioStoreTest {
 
     @Test
     fun wpM72bDraftsAutosaveLockedPublishCreatedDocumentFailedRetryAndDiscard() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -6353,7 +6370,7 @@ class AlkemioStoreTest {
 
     @Test
     fun wpM72bPostEditStatusDeleteReactionsWatchSearchApplyForumLiveAndOpenedMentions() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true).apply {
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true).apply {
             initialOpenedMentionIds = listOf(DemoFixtureFactory.DEMO_NOTIF_1_ID)
         }
         val store = AlkemioStore(
@@ -6515,7 +6532,7 @@ class AlkemioStoreTest {
 
     @Test
     fun wpM72bRound2EditClearSingleFlightPublishForumResetStageFilterAndPolish() = runTest(testDispatcher) {
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -6699,7 +6716,7 @@ class AlkemioStoreTest {
             appendQuotedExcerptToDraft("My note", "Line 1\nLine 2"),
         )
 
-        val gateway = FakeGateway(restoreResult = true)
+        val gateway = FakeGateway(restoreResult = true, experimentalSpacesEnabled = true)
         val store = AlkemioStore(
             dataDir = "/tmp/test-data",
             secureStore = FakeSecureStore(),
@@ -6825,5 +6842,213 @@ class AlkemioStoreTest {
         )
 
         assertEquals(false, io.alkem.messenger.design.ClarityPlainIdentifierKeyboardOptions.autoCorrectEnabled)
+    }
+
+    @Test
+    fun experimentalSpacesDisabledByDefaultGatesSignInAndRoutesSpaceLinksExternallyAndTogglesCleanly() = runTest(testDispatcher) {
+        assertFalse("defaultPreferences must default experimentalSpacesEnabled to false", DemoFixtureFactory.defaultPreferences().experimentalSpacesEnabled)
+
+        val gateway = FakeGateway(restoreResult = true) // default: experimentalSpacesEnabled = false
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Sign-in with experimentalSpacesEnabled == false MUST NOT load Spaces, Forum, or drafts,
+        //    BUT MUST keep the live subscription running so NotificationsUnreadCountChanged still updates Activity badge!
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertEquals(0, gateway.listMySpacesCallCount)
+        assertEquals(0, gateway.getPlatformForumCallCount)
+        assertEquals(0, gateway.listPostDraftsCallCount)
+        assertEquals(1, gateway.subscribeSpaceLiveEventsCallCount)
+        assertNotNull(gateway.spaceLiveListener)
+
+        // Live Activity unread badge updates even while Spaces is OFF, while Space-only events are ignored!
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(
+            uniffi.alkemio_ffi.FfiSpaceLiveEvent.NotificationsUnreadCountChanged(9u),
+        )
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(
+            uniffi.alkemio_ffi.FfiSpaceLiveEvent.PostChanged(
+                DemoFixtureFactory.spacePosts("space-climate-lab").first(),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(9u, store.uiState.value.alkemioNotificationsUnreadCount)
+        assertNull("Space-only live events must be ignored while experimentalSpacesEnabled == false", store.uiState.value.liveUpdatedNoticeAtMs)
+
+        // 2. Entry points are gated when disabled
+        store.selectCompactTab(MobileRootTab.Spaces)
+        assertEquals(MobileRootTab.Chats, store.uiState.value.activeCompactTab)
+        store.selectTabletSection(TabletPrimarySection.Spaces)
+        assertFalse(store.uiState.value.showTabletSpaces)
+        store.selectSpaceLens("space-climate-lab")
+        assertNull(store.uiState.value.activeSpaceLensId)
+        store.openPlatformForum()
+        assertFalse(store.uiState.value.showPlatformForum)
+
+        // 3. Space/Post links and Activity "Open in <Space>" route externally, while Chat & Document links stay native!
+        store.openNotificationSpaceTarget(
+            spaceId = "space-climate-lab",
+            postId = DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID,
+            notificationId = DemoFixtureFactory.DEMO_NOTIF_1_ID,
+            fallbackUrl = "https://alkem.io/spaces/climate-lab/posts/callout-1",
+        )
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activeSpaceLensId)
+        assertEquals("https://alkem.io/spaces/climate-lab/posts/callout-1", store.uiState.value.pendingExternalBrowserUrl)
+
+        gateway.resolveAlkemioLinkOverride = { url ->
+            when {
+                url.contains("/spaces/") -> FfiAlkemioLinkTarget.Space(
+                    spaceId = "space-climate-lab",
+                    title = "Climate Lab",
+                    url = url,
+                )
+                url.contains("/docs/memo-1") -> FfiAlkemioLinkTarget.Document(
+                    target = FfiResolvedDocumentTarget(
+                        id = "doc-memo-1",
+                        kind = DocumentKind.MEMO,
+                        title = "Policy Sprint Memo",
+                        url = url,
+                        previewUrl = null,
+                        context = "Climate Lab",
+                        canRead = true,
+                        canEdit = true,
+                        discussionRoomId = null,
+                        contentFileUrl = null,
+                        contentFileMime = null,
+                        contentFileSize = null,
+                    ),
+                )
+                else -> FfiAlkemioLinkTarget.ExternalUrl(url)
+            }
+        }
+        store.consumePendingExternalBrowserUrl()
+        store.openLink("https://alkem.io/spaces/climate-lab", isTablet = false)
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activeSpaceLensId)
+        assertEquals("https://alkem.io/spaces/climate-lab", store.uiState.value.pendingExternalBrowserUrl)
+
+        store.consumePendingExternalBrowserUrl()
+        store.openLink("https://alkem.io/docs/memo-1", isTablet = false)
+        advanceUntilIdle()
+        assertEquals("doc-memo-1", store.uiState.value.activePhoneMemoId)
+        store.closeMemoDocument("doc-memo-1")
+
+        // 4. Toggling false -> true immediately activates Spaces, Forum, and drafts without duplicating live sub!
+        store.updateAppPreferences { it.copy(experimentalSpacesEnabled = true) }
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertTrue(gateway.listMySpacesCallCount > 0)
+        assertTrue(gateway.getPlatformForumCallCount > 0)
+        assertTrue(gateway.listPostDraftsCallCount > 0)
+        assertEquals("Live subscription must NOT be duplicated on toggle", 1, gateway.subscribeSpaceLiveEventsCallCount)
+        assertNotNull(gateway.spaceLiveListener)
+
+        // Open Space Lens + Discussion while enabled
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        assertEquals("space-climate-lab", store.uiState.value.activeSpaceLensId)
+        val callout = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
+        store.openDiscussionRoom(callout.room!!.id, FfiRoomKind.COMMENTS, callout.title, openPhoneSheet = true)
+        advanceUntilIdle()
+        assertNotNull(store.uiState.value.activeDiscussion)
+
+        // 5. Toggling true -> false tears down Spaces & Space Discussion, keeps live sub alive for Activity badge,
+        //    clears SpaceLiveContext, and returns cleanly to Chats!
+        store.updateAppPreferences { it.copy(experimentalSpacesEnabled = false) }
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertFalse("Live subscription stays alive for Activity badge until sign-out", gateway.spaceLiveCancelled)
+        assertNull(store.uiState.value.activeSpaceLensId)
+        assertNull(store.uiState.value.activeDiscussion)
+        assertFalse(store.uiState.value.showPlatformForum)
+        assertFalse(store.uiState.value.showTabletSpaces)
+        assertEquals(MobileRootTab.Chats, store.uiState.value.activeCompactTab)
+        assertEquals(
+            uniffi.alkemio_ffi.FfiSpaceLiveContext(null, null, null),
+            gateway.liveContexts.last(),
+        )
+
+        // Live Activity unread badge STILL delivers after turning Spaces OFF!
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(
+            uniffi.alkemio_ffi.FfiSpaceLiveEvent.NotificationsUnreadCountChanged(11u),
+        )
+        advanceUntilIdle()
+        assertEquals(11u, store.uiState.value.alkemioNotificationsUnreadCount)
+
+        // 6. Failed updateAppPreferences RPC rolls back experimentalSpacesEnabled cleanly!
+        gateway.failNextUpdateAppPreferences = true
+        store.updateAppPreferences { it.copy(experimentalSpacesEnabled = true) }
+        advanceUntilIdle()
+        assertFalse("Failed preference save must roll back experimentalSpacesEnabled", store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertNotNull(store.uiState.value.errorBanner)
+
+        // 7. FfiCoreEvent.AppPreferencesChanged runs shared transition helper, AND turning Spaces OFF preserves
+        //    non-Space discussions (Activity notification comment / Document PDF/WOPI)!
+        val spacesBeforeEvent = gateway.listMySpacesCallCount
+        gateway.listener!!.onEvent(
+            FfiCoreEvent.AppPreferencesChanged(
+                DemoFixtureFactory.defaultPreferences().copy(experimentalSpacesEnabled = true),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertTrue(gateway.listMySpacesCallCount > spacesBeforeEvent)
+
+        // Open an Activity notification comment discussion (ownerTag = "notification")
+        store.openDiscussionRoom(
+            roomId = "room-notif-comment-1",
+            kind = FfiRoomKind.COMMENTS,
+            title = "Activity Comment",
+            openPhoneSheet = true,
+            ownerTag = "notification",
+        )
+        advanceUntilIdle()
+        assertEquals("room-notif-comment-1", store.uiState.value.activeDiscussion?.roomId)
+
+        // Disable Spaces via AppPreferencesChanged -> non-Space notification discussion & room interest stay intact!
+        gateway.listener!!.onEvent(
+            FfiCoreEvent.AppPreferencesChanged(
+                DemoFixtureFactory.defaultPreferences().copy(experimentalSpacesEnabled = false),
+            ),
+        )
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertEquals(
+            "Disabling Spaces must preserve non-Space Activity/Document discussions",
+            "room-notif-comment-1",
+            store.uiState.value.activeDiscussion?.roomId,
+        )
+        assertTrue(gateway.activeRoomInterestSlots.values.any { it.first == "room-notif-comment-1" })
+    }
+
+    @Test
+    fun folderStripDropTargetResolutionSupportsAllBuiltinAndCustomFolders() {
+        val ids = listOf("all", "unread", "people", "groups", "work")
+        val bounds = mapOf(
+            "all" to (0f to 60f),
+            "unread" to (66f to 146f),
+            "people" to (152f to 230f),
+            "groups" to (236f to 316f),
+            "work" to (322f to 402f),
+        )
+        // Staying inside own bounds returns null
+        assertNull(io.alkem.messenger.ui.chats.resolveFolderDropTargetId(ids, bounds, "all", 35f))
+        // Dragging built-in "all" over built-in "people"
+        assertEquals("people", io.alkem.messenger.ui.chats.resolveFolderDropTargetId(ids, bounds, "all", 190f))
+        // Dragging built-in "all" over custom "work"
+        assertEquals("work", io.alkem.messenger.ui.chats.resolveFolderDropTargetId(ids, bounds, "all", 360f))
+        // Dragging custom "work" far left past "all"
+        assertEquals("all", io.alkem.messenger.ui.chats.resolveFolderDropTargetId(ids, bounds, "work", -25f))
+        // Dragging built-in "groups" left over built-in "unread"
+        assertEquals("unread", io.alkem.messenger.ui.chats.resolveFolderDropTargetId(ids, bounds, "groups", 110f))
     }
 }

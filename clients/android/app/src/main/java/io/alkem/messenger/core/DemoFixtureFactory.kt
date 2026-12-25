@@ -176,6 +176,7 @@ object DemoFixtureFactory {
         playSoundInOpenChat = false,
         muteSoundsInCall = true,
         badgeMode = FfiAppBadgeMode.UNREAD_MESSAGES,
+        experimentalSpacesEnabled = false,
     )
 
     fun defaultAccountPrivacy(): FfiAccountPrivacySettings = FfiAccountPrivacySettings(
@@ -1666,6 +1667,8 @@ object DemoFixtureFactory {
             scene == "tablet-space-search" ||
             scene == "tablet-space-apply" ||
             scene == "tablet-forum"
+        val isSpacesDemoScene = selectedTab == MobileRootTab.Spaces || showTabletSpaces
+        val effectivePrefs = if (isSpacesDemoScene) prefs.copy(experimentalSpacesEnabled = true) else prefs
         val selectedNotifId = when (scene) {
             "tablet-activity-detail-memo" -> DEMO_NOTIF_1_ID
             "tablet-activity-briefing" -> DEMO_NOTIF_POLL_1_ID
@@ -2066,7 +2069,7 @@ object DemoFixtureFactory {
                 -> "doc-board-system"
                 else -> null
             },
-            appPreferences = prefs,
+            appPreferences = effectivePrefs,
             activeCompactTab = selectedTab,
             showTabletActivityFeed = showTabletActivity,
             showTabletSpaces = showTabletSpaces,

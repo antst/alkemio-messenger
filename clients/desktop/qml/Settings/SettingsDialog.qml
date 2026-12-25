@@ -398,6 +398,73 @@ Window {
                             checked: Boolean(root.prefs.launchAtLogin)
                             onToggledValue: (v) => { if (root.appController) root.appController.updatePreference("launchAtLogin", v) }
                         }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+
+                        // Experimental section (`experimentalSpacesEnabled`, default OFF)
+                        Text {
+                            objectName: "settingsExperimentalHeader"
+                            textFormat: Text.PlainText
+                            text: ClarityStrings.settingsExperimentalHeader
+                            color: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            font.weight: ClarityTokens.fontWeight_caption
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            SettingToggleRow {
+                                id: expSpacesToggle
+                                objectName: "settingsExperimentalSpacesToggle"
+                                Layout.fillWidth: true
+                                label: ClarityStrings.settingsExperimentalSpaces
+                                checked: Boolean(root.prefs.experimentalSpacesEnabled)
+                                onToggledValue: (v) => { if (root.appController) root.appController.updatePreference("experimentalSpacesEnabled", v) }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            Rectangle {
+                                objectName: "settingsExperimentalBadge"
+                                radius: ClarityTokens.radius_capsule
+                                color: ClarityTokens.surfaceSelected
+                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                border.color: ClarityTokens.accent
+                                implicitHeight: 18
+                                implicitWidth: expBadgeTxt.implicitWidth + ClarityTokens.space_s12
+                                Layout.alignment: Qt.AlignTop
+                                Layout.topMargin: 1
+
+                                Text {
+                                    id: expBadgeTxt
+                                    anchors.centerIn: parent
+                                    textFormat: Text.PlainText
+                                    text: ClarityStrings.settingsExperimentalBadge
+                                    color: ClarityTokens.accentText
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                }
+                            }
+
+                            Text {
+                                objectName: "settingsExperimentalSpacesNote"
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: ClarityStrings.settingsExperimentalSpacesNote
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                wrapMode: Text.Wrap
+                            }
+                        }
                     }
 
                     // 2. NOTIFICATIONS & SOUNDS TAB (App-Local)

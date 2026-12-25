@@ -387,6 +387,43 @@ public struct SettingsSheetView: View {
                 )
                 #endif
             }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(ClarityStrings.settingsExperimentalHeader.uppercased())
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    .padding(.horizontal, 4)
+
+                settingsCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(ClarityStrings.settingsExperimentalSpaces)
+                                .font(ClarityTokens.Typography.bodySmall.font.weight(.medium))
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            Text(ClarityStrings.settingsExperimentalBadge)
+                                .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                                .foregroundStyle(ClarityTokens.Colors.accentText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    ClarityTokens.Colors.accent.opacity(0.14),
+                                    in: Capsule(style: .circular)
+                                )
+                            Spacer(minLength: 8)
+                            Toggle(ClarityStrings.settingsExperimentalSpaces, isOn: prefBinding(\.experimentalSpacesEnabled))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .accessibilityLabel(ClarityStrings.settingsExperimentalSpaces)
+                        }
+                        Text(ClarityStrings.settingsExperimentalSpacesNote)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
         }
     }
 

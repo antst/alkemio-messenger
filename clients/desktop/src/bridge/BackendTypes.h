@@ -294,6 +294,7 @@ struct AppPreferencesDto {
     bool playSoundInOpenChat = false;
     bool muteSoundsInCall = true;
     AppBadgeMode badgeMode = AppBadgeMode::UnreadMessages;
+    bool experimentalSpacesEnabled = false;
 
     bool operator==(const AppPreferencesDto &other) const = default;
 };

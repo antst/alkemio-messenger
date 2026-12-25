@@ -263,7 +263,7 @@ struct AlkemioMacApp: App {
                 .disabled(activeMemoSession == nil && store.selectedRoomId == nil)
 
                 Button(
-                    store.isSpacesSectionActive && store.activeSpaceLensId != nil
+                    store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.activeSpaceLensId != nil
                         ? ClarityStrings.spacesCmdOutline
                         : "Toggle Chat Info"
                 ) {
@@ -272,7 +272,7 @@ struct AlkemioMacApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
                 .disabled(
-                    !(store.isSpacesSectionActive && store.activeSpaceLensId != nil)
+                    !(store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.activeSpaceLensId != nil)
                         && store.selectedRoomId == nil
                 )
 
@@ -290,42 +290,42 @@ struct AlkemioMacApp: App {
                     store.toggleActiveSpaceDiscussion()
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+                .disabled(!(store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.activeSpaceLensId != nil))
 
                 Button(ClarityStrings.spacesCmdReviewMode) {
                     openWindow(id: "main")
                     store.toggleActiveSpaceReviewMode()
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+                .disabled(!(store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.activeSpaceLensId != nil))
 
                 Button(ClarityStrings.spacesCmdDockedMemo) {
                     openWindow(id: "main")
                     store.toggleDockedSpaceMemo()
                 }
                 .keyboardShortcut("\\", modifiers: .command)
-                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+                .disabled(!(store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.activeSpaceLensId != nil))
 
                 Button(ClarityStrings.spacesCmdJourneyBack) {
                     openWindow(id: "main")
                     store.navigateSpaceBack()
                 }
                 .keyboardShortcut("[", modifiers: .command)
-                .disabled(!store.isSpacesSectionActive)
+                .disabled(!(store.experimentalSpacesEnabled && store.isSpacesSectionActive))
 
                 Button(ClarityStrings.spacesCmdNextStage) {
                     openWindow(id: "main")
                     Task { await store.stepSpaceStage(delta: 1) }
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [.option, .command])
-                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+                .disabled(!(store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.activeSpaceLensId != nil))
 
                 Button(ClarityStrings.spacesCmdPrevStage) {
                     openWindow(id: "main")
                     Task { await store.stepSpaceStage(delta: -1) }
                 }
                 .keyboardShortcut(.leftArrow, modifiers: [.option, .command])
-                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+                .disabled(!(store.experimentalSpacesEnabled && store.isSpacesSectionActive && store.activeSpaceLensId != nil))
             }
         }
 

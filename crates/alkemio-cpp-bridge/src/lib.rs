@@ -442,6 +442,7 @@ pub mod ffi {
         pub play_sound_in_open_chat: bool,
         pub mute_sounds_in_call: bool,
         pub badge_mode: CppAppBadgeMode,
+        pub experimental_spaces_enabled: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -3588,6 +3589,7 @@ fn map_app_preferences(p: AppPreferences) -> ffi::CppAppPreferences {
             AppBadgeMode::UnreadChats => ffi::CppAppBadgeMode::UnreadChats,
             AppBadgeMode::Off => ffi::CppAppBadgeMode::Off,
         },
+        experimental_spaces_enabled: p.experimental_spaces_enabled,
     }
 }
 
@@ -3626,6 +3628,7 @@ fn unmap_app_preferences(p: &ffi::CppAppPreferences) -> AppPreferences {
         play_sound_in_open_chat: p.play_sound_in_open_chat,
         mute_sounds_in_call: p.mute_sounds_in_call,
         badge_mode: unmap_badge_mode(p.badge_mode),
+        experimental_spaces_enabled: p.experimental_spaces_enabled,
     }
 }
 

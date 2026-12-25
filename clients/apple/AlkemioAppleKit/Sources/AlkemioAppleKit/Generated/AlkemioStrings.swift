@@ -190,6 +190,10 @@ public enum ClarityStrings {
     public static let settingsAppearanceDark = "Dark"
     public static let settingsShowLinkPreviews = "Show link previews"
     public static let settingsShowArchivedChats = "Show archived chats"
+    public static let settingsExperimentalHeader = "Experimental"
+    public static let settingsExperimentalBadge = "Experimental"
+    public static let settingsExperimentalSpaces = "Enable Spaces"
+    public static let settingsExperimentalSpacesNote = "Experimental: preview native Spaces, posts, forums, and collaborative documents inside Alkemio. When off, Space links open in your browser."
     public static let settingsCloseToTray = "Keep running in menu bar / tray"
     public static let settingsLaunchAtLogin = "Launch Alkemio at login"
     public static let settingsNotificationsEnabled = "Enable desktop notifications"
@@ -869,6 +873,10 @@ public enum ClarityStrings {
         "settings.appearance_dark": "Dark",
         "settings.show_link_previews": "Show link previews",
         "settings.show_archived_chats": "Show archived chats",
+        "settings.experimental_header": "Experimental",
+        "settings.experimental_badge": "Experimental",
+        "settings.experimental_spaces": "Enable Spaces",
+        "settings.experimental_spaces_note": "Experimental: preview native Spaces, posts, forums, and collaborative documents inside Alkemio. When off, Space links open in your browser.",
         "settings.close_to_tray": "Keep running in menu bar / tray",
         "settings.launch_at_login": "Launch Alkemio at login",
         "settings.notifications_enabled": "Enable desktop notifications",

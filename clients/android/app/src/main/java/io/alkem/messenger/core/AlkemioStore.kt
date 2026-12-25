@@ -1437,7 +1437,11 @@ class AlkemioStore(
 
     // MARK: - Navigation & Sheets
 
+    private val isExperimentalSpacesEnabled: Boolean
+        get() = _uiState.value.appPreferences.experimentalSpacesEnabled
+
     fun selectCompactTab(tab: MobileRootTab) {
+        if (tab == MobileRootTab.Spaces && !isExperimentalSpacesEnabled) return
         val prevTab = _uiState.value.activeCompactTab
         if (tab != MobileRootTab.Activity) {
             notificationDwellJob?.cancel()
@@ -1495,6 +1499,7 @@ class AlkemioStore(
     }
 
     fun selectTabletSection(section: TabletPrimarySection) {
+        if (section == TabletPrimarySection.Spaces && !isExperimentalSpacesEnabled) return
         val prevSection = _uiState.value.tabletSection
         if (section != TabletPrimarySection.Activity) {
             notificationDwellJob?.cancel()
@@ -3664,18 +3669,143 @@ class AlkemioStore(
 
     // MARK: - Preferences
 
+    private fun applyAppPreferencesTransition(next: FfiAppPreferences) {
+        val wasSpacesEnabled = _uiState.value.appPreferences.experimentalSpacesEnabled
+        _uiState.update { it.copy(appPreferences = next) }
+        val nowSpacesEnabled = next.experimentalSpacesEnabled
+        if (!wasSpacesEnabled && nowSpacesEnabled) {
+            activateExperimentalSpaces()
+        } else if (wasSpacesEnabled && !nowSpacesEnabled) {
+            deactivateExperimentalSpaces()
+        }
+    }
+
     fun updateAppPreferences(transform: (FfiAppPreferences) -> FfiAppPreferences) {
-        val updated = transform(_uiState.value.appPreferences)
-        _uiState.update { it.copy(appPreferences = updated) }
+        val previous = _uiState.value.appPreferences
+        val updated = transform(previous)
+        val seq = appPrefsMutationSeq.incrementAndGet()
+        applyAppPreferencesTransition(updated)
+
         if (_uiState.value.isDemoMode) return
         val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
         viewModelScope.launch {
             runCatching {
-                val persisted = withContext(ioDispatcher) { gw.updateAppPreferences(updated) }
-                _uiState.update { it.copy(appPreferences = persisted) }
+                withContext(ioDispatcher) { gw.updateAppPreferences(updated) }
+            }.onSuccess { persisted ->
+                if (sessionEpoch.get() != epoch || appPrefsMutationSeq.get() != seq) return@launch
+                applyAppPreferencesTransition(persisted)
             }.onFailure { err ->
+                if (sessionEpoch.get() != epoch || appPrefsMutationSeq.get() != seq) return@launch
+                applyAppPreferencesTransition(previous)
                 _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
             }
+        }
+    }
+
+    private fun activateExperimentalSpaces() {
+        if (_uiState.value.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    spaces = DemoFixtureFactory.spaces(),
+                    continueWorkingItems = DemoFixtureFactory.continueWorkingItems(),
+                    platformForum = DemoFixtureFactory.platformForum(),
+                    activeForumCategoryId = it.activeForumCategoryId
+                        ?: DemoFixtureFactory.platformForum().categories.firstOrNull()?.id,
+                )
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        loadSpaces(refreshRemote = true)
+        loadPlatformForum()
+        viewModelScope.launch {
+            val drafts = withContext(ioDispatcher) { runCatching { gw.listPostDrafts(null) }.getOrDefault(emptyList()) }
+            val watched = withContext(ioDispatcher) { runCatching { gw.listWatchedSpaceRooms(null) }.getOrDefault(emptyList()) }
+                .map { it.roomId }.toSet()
+            if (sessionEpoch.get() != epoch || !isExperimentalSpacesEnabled) return@launch
+            _uiState.update {
+                it.copy(
+                    spacePostDrafts = drafts,
+                    watchedRoomIds = watched,
+                )
+            }
+            ensureSpaceLiveEventsSubscription(gw, epoch)
+            syncLiveContext()
+        }
+    }
+
+    private fun deactivateExperimentalSpaces() {
+        if (_uiState.value.dockedSpaceMemoId != null) {
+            closeDockedSpaceMemo()
+        }
+        // Only tear down Space-owned discussions (`post` / `updates`); preserve open Document (PDF/WOPI/Memo)
+        // and Activity notification comment discussions!
+        val activeDisc = _uiState.value.activeDiscussion
+        val isSpaceDiscussion = activeDisc != null &&
+            (activeDisc.ownerTag == "post" || activeDisc.ownerTag == "updates")
+        if (isSpaceDiscussion) {
+            releaseActiveRoomInterestAsync(slotToClear = activeDisc!!.slot)
+        }
+        spaceLoadJob?.cancel()
+        spaceLoadJob = null
+        spacePostsJob?.cancel()
+        spacePostsJob = null
+        postResponsesJob?.cancel()
+        postResponsesJob = null
+        spaceMembersJob?.cancel()
+        spaceMembersJob = null
+        forumLoadJob?.cancel()
+        forumLoadJob = null
+        draftAutosaveJob?.cancel()
+        draftAutosaveJob = null
+        alkemioSearchJob?.cancel()
+        alkemioSearchJob = null
+
+        // Keep `spaceLiveEventsSub` alive so `NotificationsUnreadCountChanged` keeps updating the Activity badge;
+        // clearing `setLiveContext(null, null, null)` tears down all Space/Post/Forum live streams in Rust.
+        val gw = currentClient()
+        if (gw != null && !_uiState.value.isDemoMode) {
+            viewModelScope.launch(ioDispatcher) {
+                runCatching { gw.setLiveContext(FfiSpaceLiveContext(null, null, null)) }
+            }
+        }
+
+        _uiState.update { st ->
+            st.copy(
+                activeCompactTab = if (st.activeCompactTab == MobileRootTab.Spaces) MobileRootTab.Chats else st.activeCompactTab,
+                showTabletSpaces = false,
+                showTabletSpacesSwitcher = false,
+                activeSpaceLensId = null,
+                dockedSpaceMemoId = null,
+                activeSpaceDetail = null,
+                activeSpaceMembers = emptyList(),
+                activeSpaceScope = SpaceScope.ALL,
+                activeSpaceStageId = null,
+                spacePosts = emptyList(),
+                spacePostsEndCursor = null,
+                spacePostsHasMore = false,
+                isLoadingSpaceLens = false,
+                spaceLensError = null,
+                showSpaceOutlineSheet = false,
+                showSpaceWelcomeSheet = false,
+                activeSpacePost = null,
+                reviewModeActive = false,
+                reviewModeResponses = emptyList(),
+                activeResponseIndex = 0,
+                spaceReturnTarget = null,
+                activeDiscussion = if (isSpaceDiscussion) null else st.activeDiscussion,
+                showPhoneDiscussionSheet = if (isSpaceDiscussion) false else st.showPhoneDiscussionSheet,
+                showPlatformForum = false,
+                platformForum = null,
+                activeForumCategoryId = null,
+                isLoadingForum = false,
+                postComposer = null,
+                postDeleteConfirmTarget = null,
+                spaceApplicationDialog = null,
+                alkemioSearch = AlkemioSearchState(),
+            )
         }
     }
 
@@ -4955,12 +5085,20 @@ class AlkemioStore(
         val initialOpenedMentionIds = withContext(ioDispatcher) {
             runCatching { gw.listOpenedActivityItemIds() }.getOrDefault(emptyList())
         }.toSet()
-        val initialDrafts = withContext(ioDispatcher) {
-            runCatching { gw.listPostDrafts(null) }.getOrDefault(emptyList())
+        val initialDrafts = if (prefs.experimentalSpacesEnabled) {
+            withContext(ioDispatcher) {
+                runCatching { gw.listPostDrafts(null) }.getOrDefault(emptyList())
+            }
+        } else {
+            emptyList()
         }
-        val initialWatchedRooms = withContext(ioDispatcher) {
-            runCatching { gw.listWatchedSpaceRooms(null) }.getOrDefault(emptyList())
-        }.map { it.roomId }.toSet()
+        val initialWatchedRooms = if (prefs.experimentalSpacesEnabled) {
+            withContext(ioDispatcher) {
+                runCatching { gw.listWatchedSpaceRooms(null) }.getOrDefault(emptyList())
+            }.map { it.roomId }.toSet()
+        } else {
+            emptySet()
+        }
 
         if (sessionEpoch.get() != epoch) return
         _uiState.update {
@@ -4987,10 +5125,15 @@ class AlkemioStore(
 
         refreshFoldersFromCache()
         refreshRoomsFromCache()
-        loadSpaces(refreshRemote = true)
-        loadPlatformForum()
+        // Keep live events subscription running unconditionally so `NotificationsUnreadCountChanged`
+        // keeps updating the Activity badge even when Experimental Spaces is OFF (Rust core enforces
+        // empty SpaceLiveContext when Spaces is disabled).
         viewModelScope.launch {
             ensureSpaceLiveEventsSubscription(gw, epoch)
+        }
+        if (prefs.experimentalSpacesEnabled) {
+            loadSpaces(refreshRemote = true)
+            loadPlatformForum()
         }
 
         val queuedRoom = pendingDeepLinkRoomId
@@ -5041,7 +5184,8 @@ class AlkemioStore(
                 refreshActorPresenceFromCache()
             }
             is FfiCoreEvent.AppPreferencesChanged -> {
-                _uiState.update { it.copy(appPreferences = event.preferences) }
+                appPrefsMutationSeq.incrementAndGet()
+                applyAppPreferencesTransition(event.preferences)
             }
             is FfiCoreEvent.TimelineUpdated,
             is FfiCoreEvent.OutboxUpdated,
@@ -7262,6 +7406,8 @@ class AlkemioStore(
 
     @Volatile
     private var spaceLiveEventsSub: EventSubscriptionHandle? = null
+    private val spaceLiveSubMutex = Mutex()
+    private val appPrefsMutationSeq = AtomicLong(0L)
     private val draftSaveMutex = Mutex()
     private var draftAutosaveJob: Job? = null
     private var alkemioSearchJob: Job? = null
@@ -7391,6 +7537,7 @@ class AlkemioStore(
     }
 
     fun loadSpaces(refreshRemote: Boolean = true) {
+        if (!isExperimentalSpacesEnabled) return
         if (_uiState.value.isDemoMode) {
             _uiState.update {
                 it.copy(
@@ -7472,6 +7619,7 @@ class AlkemioStore(
         returnTitle: String? = null,
         openSpacesSection: Boolean = true,
     ) {
+        if (!isExperimentalSpacesEnabled) return
         // Re-selecting the already active Space simply dismisses the Switcher without wiping post/review/scroll state (Opus #11)
         if (spaceId == _uiState.value.activeSpaceLensId && _uiState.value.activeSpaceDetail != null) {
             _uiState.update {
@@ -8569,10 +8717,20 @@ class AlkemioStore(
         spaceId: String,
         postId: String? = null,
         notificationId: String? = null,
+        fallbackUrl: String? = null,
     ) {
         if (notificationId != null) {
             markPersonalMentionOpened(notificationId)
             markAlkemioNotificationRead(notificationId)
+        }
+        if (!isExperimentalSpacesEnabled) {
+            val externalUrl = fallbackUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: notificationId?.let { id ->
+                    _uiState.value.alkemioNotifications.firstOrNull { it.id == id }?.browserUrl
+                }?.trim()?.takeIf { it.isNotEmpty() }
+                ?: buildSpaceFallbackBrowserUrl(spaceId, postId)
+            _uiState.update { it.copy(pendingExternalBrowserUrl = externalUrl) }
+            return
         }
         selectSpaceLens(
             spaceId = spaceId,
@@ -9029,12 +9187,20 @@ class AlkemioStore(
                     isTablet = isTablet,
                 )
                 trimmed.contains("/spaces/climate-lab") -> {
-                    dismissActiveDocumentViewers()
-                    selectSpaceLens("space-climate-lab")
+                    if (isExperimentalSpacesEnabled) {
+                        dismissActiveDocumentViewers()
+                        selectSpaceLens("space-climate-lab")
+                    } else {
+                        _uiState.update { it.copy(pendingExternalBrowserUrl = trimmed) }
+                    }
                 }
                 trimmed.contains("/spaces/open-energy") -> {
-                    dismissActiveDocumentViewers()
-                    selectSpaceLens("space-open-energy")
+                    if (isExperimentalSpacesEnabled) {
+                        dismissActiveDocumentViewers()
+                        selectSpaceLens("space-open-energy")
+                    } else {
+                        _uiState.update { it.copy(pendingExternalBrowserUrl = trimmed) }
+                    }
                 }
                 else -> _uiState.update { it.copy(pendingExternalBrowserUrl = trimmed) }
             }
@@ -9069,35 +9235,45 @@ class AlkemioStore(
                     isTablet = isTablet,
                 )
                 is FfiAlkemioLinkTarget.Post -> {
-                    dismissActiveDocumentViewers()
-                    val targetSpaceId = resolved.spaceId
-                    if (!targetSpaceId.isNullOrBlank()) {
-                        openNotificationSpaceTarget(
-                            spaceId = targetSpaceId,
-                            postId = resolved.postId,
-                            notificationId = null,
-                        )
+                    if (!isExperimentalSpacesEnabled) {
+                        val external = resolved.url?.takeIf { it.isNotBlank() } ?: trimmed
+                        _uiState.update { it.copy(pendingExternalBrowserUrl = external) }
                     } else {
-                        val post = withContext(ioDispatcher) { runCatching { gw.getPostDetail(resolved.postId) }.getOrNull() }
-                        if (sessionEpoch.get() != epoch) return@launch
-                        if (post != null) {
-                            post.spaceId?.let { sid ->
-                                selectSpaceLens(sid, returnTitle = _uiState.value.activeSpaceSummary?.displayName)
-                            }
-                            openSpacePost(post)
+                        dismissActiveDocumentViewers()
+                        val targetSpaceId = resolved.spaceId
+                        if (!targetSpaceId.isNullOrBlank()) {
+                            openNotificationSpaceTarget(
+                                spaceId = targetSpaceId,
+                                postId = resolved.postId,
+                                notificationId = null,
+                            )
                         } else {
-                            resolved.url?.let { fallback ->
-                                _uiState.update { it.copy(pendingExternalBrowserUrl = fallback) }
+                            val post = withContext(ioDispatcher) { runCatching { gw.getPostDetail(resolved.postId) }.getOrNull() }
+                            if (sessionEpoch.get() != epoch) return@launch
+                            if (post != null) {
+                                post.spaceId?.let { sid ->
+                                    selectSpaceLens(sid, returnTitle = _uiState.value.activeSpaceSummary?.displayName)
+                                }
+                                openSpacePost(post)
+                            } else {
+                                resolved.url?.let { fallback ->
+                                    _uiState.update { it.copy(pendingExternalBrowserUrl = fallback) }
+                                }
                             }
                         }
                     }
                 }
                 is FfiAlkemioLinkTarget.Space -> {
-                    dismissActiveDocumentViewers()
-                    selectSpaceLens(
-                        spaceId = resolved.spaceId,
-                        returnTitle = _uiState.value.activeSpaceSummary?.displayName,
-                    )
+                    if (!isExperimentalSpacesEnabled) {
+                        val external = resolved.url?.takeIf { it.isNotBlank() } ?: trimmed
+                        _uiState.update { it.copy(pendingExternalBrowserUrl = external) }
+                    } else {
+                        dismissActiveDocumentViewers()
+                        selectSpaceLens(
+                            spaceId = resolved.spaceId,
+                            returnTitle = _uiState.value.activeSpaceSummary?.displayName,
+                        )
+                    }
                 }
                 is FfiAlkemioLinkTarget.ExternalUrl -> {
                     _uiState.update { it.copy(pendingExternalBrowserUrl = resolved.url) }
@@ -9106,19 +9282,26 @@ class AlkemioStore(
         }
     }
 
+    private fun buildSpaceFallbackBrowserUrl(spaceId: String, postId: String?): String {
+        val base = _uiState.value.connectionConfig.homeserverUrl.trimEnd('/')
+        return if (!postId.isNullOrBlank()) "$base/spaces/$spaceId/posts/$postId" else "$base/spaces/$spaceId"
+    }
+
     fun openContinueWorkingItem(
         item: FfiContinueWorkingItem,
         isTablet: Boolean,
     ) {
         if (item.isLocalDraft) {
+            if (!isExperimentalSpacesEnabled) return
             openDraftById(item.objectId)
             return
         }
         when (item.kind) {
-            FfiWorkObjectKind.SPACE -> selectSpaceLens(item.objectId)
+            FfiWorkObjectKind.SPACE -> if (isExperimentalSpacesEnabled) selectSpaceLens(item.objectId)
             FfiWorkObjectKind.POST,
             FfiWorkObjectKind.RESPONSE,
             -> {
+                if (!isExperimentalSpacesEnabled) return
                 val targetSpaceId = item.spaceId
                 if (!targetSpaceId.isNullOrBlank()) {
                     openNotificationSpaceTarget(spaceId = targetSpaceId, postId = item.objectId)
@@ -10896,6 +11079,7 @@ class AlkemioStore(
     // MARK: - Platform Forum (`getPlatformForum`)
 
     fun loadPlatformForum() {
+        if (!isExperimentalSpacesEnabled) return
         if (_uiState.value.isDemoMode) {
             val forum = DemoFixtureFactory.platformForum()
             _uiState.update {
@@ -10928,6 +11112,7 @@ class AlkemioStore(
     }
 
     fun openPlatformForum() {
+        if (!isExperimentalSpacesEnabled) return
         releaseActiveRoomInterestAsync()
         _uiState.update { st ->
             st.copy(
@@ -10980,26 +11165,28 @@ class AlkemioStore(
     // MARK: - Live Subscriptions (`setLiveContext` & `subscribeSpaceLiveEvents`)
 
     private suspend fun ensureSpaceLiveEventsSubscription(gw: AlkemioClientGateway, epoch: Long) {
-        if (spaceLiveEventsSub != null) return
-        val sub = withContext(ioDispatcher) {
-            runCatching {
-                gw.subscribeSpaceLiveEvents(
-                    object : FfiSpaceLiveEventListener {
-                        override fun onSpaceLiveEvent(event: FfiSpaceLiveEvent?) {
-                            viewModelScope.launch {
-                                if (sessionEpoch.get() != epoch) return@launch
-                                handleSpaceLiveEvent(event)
+        spaceLiveSubMutex.withLock {
+            if (spaceLiveEventsSub != null || sessionEpoch.get() != epoch || storeCleared.get()) return
+            val sub = withContext(ioDispatcher) {
+                runCatching {
+                    gw.subscribeSpaceLiveEvents(
+                        object : FfiSpaceLiveEventListener {
+                            override fun onSpaceLiveEvent(event: FfiSpaceLiveEvent?) {
+                                viewModelScope.launch {
+                                    if (sessionEpoch.get() != epoch) return@launch
+                                    handleSpaceLiveEvent(event)
+                                }
                             }
-                        }
-                    },
-                )
-            }.getOrNull()
-        }
-        if (sub != null) {
-            if (sessionEpoch.get() == epoch && !storeCleared.get()) {
-                spaceLiveEventsSub = sub
-            } else {
-                withContext(ioDispatcher) { runCatching { sub.cancel() } }
+                        },
+                    )
+                }.getOrNull()
+            }
+            if (sub != null) {
+                if (sessionEpoch.get() == epoch && !storeCleared.get() && spaceLiveEventsSub == null) {
+                    spaceLiveEventsSub = sub
+                } else {
+                    withContext(ioDispatcher) { runCatching { sub.cancel() } }
+                }
             }
         }
     }
@@ -11008,7 +11195,7 @@ class AlkemioStore(
         if (_uiState.value.isDemoMode) return
         val gw = currentClient() ?: return
         val state = _uiState.value
-        val context = if (clearOutsideSpaces) {
+        val context = if (clearOutsideSpaces || !state.appPreferences.experimentalSpacesEnabled) {
             FfiSpaceLiveContext(spaceId = null, postId = null, forumId = null)
         } else {
             FfiSpaceLiveContext(
@@ -11026,15 +11213,17 @@ class AlkemioStore(
         val nowMs = System.currentTimeMillis()
         when (event) {
             null -> {
-                // Lagged delivery: refresh active Space, Activity notifications, and Forum if visible
+                // Lagged delivery: ALWAYS refresh Activity notifications; only refresh Space/Forum when enabled.
                 val state = _uiState.value
                 if (state.showTabletActivityFeed || state.activeCompactTab == MobileRootTab.Activity) {
                     loadAlkemioNotifications(reset = true)
                 }
-                if (state.showPlatformForum) {
-                    loadPlatformForum()
-                } else if (state.activeSpaceLensId != null) {
-                    refreshActiveSpacePosts()
+                if (state.appPreferences.experimentalSpacesEnabled) {
+                    if (state.showPlatformForum) {
+                        loadPlatformForum()
+                    } else if (state.activeSpaceLensId != null) {
+                        refreshActiveSpacePosts()
+                    }
                 }
             }
             is FfiSpaceLiveEvent.NotificationsUnreadCountChanged -> {
@@ -11044,12 +11233,14 @@ class AlkemioStore(
                 }
             }
             is FfiSpaceLiveEvent.SpaceActivityCreated -> {
+                if (!isExperimentalSpacesEnabled) return
                 if (_uiState.value.activeSpaceLensId == event.spaceId) {
                     _uiState.update { it.copy(liveUpdatedNoticeAtMs = nowMs) }
                     refreshActiveSpacePosts()
                 }
             }
             is FfiSpaceLiveEvent.PostChanged -> {
+                if (!isExperimentalSpacesEnabled) return
                 val updated = event.post
                 _uiState.update { st ->
                     val inSpace = st.activeSpaceLensId != null && updated.spaceId == st.activeSpaceLensId
@@ -11085,6 +11276,7 @@ class AlkemioStore(
                 }
             }
             is FfiSpaceLiveEvent.ResponseCreated -> {
+                if (!isExperimentalSpacesEnabled) return
                 _uiState.update { st ->
                     val nextResponses = if (st.activeSpacePost?.id == event.parentPostId) {
                         val exists = st.reviewModeResponses.any { it.id == event.response.id }
@@ -11111,6 +11303,7 @@ class AlkemioStore(
                 }
             }
             is FfiSpaceLiveEvent.ForumDiscussionCreated -> {
+                if (!isExperimentalSpacesEnabled) return
                 val forum = _uiState.value.platformForum
                 _uiState.update { it.copy(liveUpdatedNoticeAtMs = nowMs) }
                 if (forum != null && forum.id == event.forumId) {

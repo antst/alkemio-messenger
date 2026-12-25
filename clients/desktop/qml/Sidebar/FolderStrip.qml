@@ -35,7 +35,7 @@ Item {
         return count - 1
     }
 
-    function updateDropIndicator(targetIdx) {
+    function updateDropIndicator(fromIdx, targetIdx) {
         const count = folderRepeater.count
         if (targetIdx < 0 || count === 0) {
             dragIndicatorX = -1
@@ -47,7 +47,13 @@ Item {
             return
         }
         const item = folderRepeater.itemAt(targetIdx)
-        dragIndicatorX = item ? (item.x - 2) : -1
+        if (!item) {
+            dragIndicatorX = -1
+            return
+        }
+        dragIndicatorX = (fromIdx >= 0 && targetIdx > fromIdx)
+            ? (item.x + item.width + 1)
+            : (item.x - 2)
     }
 
     function commitFolderDragReorder(fromIdx, toIdx) {
@@ -120,6 +126,7 @@ Item {
                 contentHeight: height
                 clip: true
                 flickableDirection: Flickable.HorizontalFlick
+                interactive: root.dragFromIndex < 0
 
                 WheelHandler {
                     acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
@@ -141,8 +148,8 @@ Item {
                         id: folderRepeater
                         model: root.appController ? root.appController.folders : null
 
-                        ClarityPill {
-                            id: folderChip
+                        Item {
+                            id: folderChipWrap
                             required property int index
                             required property string folderId
                             required property string kind
@@ -154,62 +161,137 @@ Item {
                             required property int mutedUnreadChatCount
 
                             readonly property bool isDraggingThis: root.dragFromIndex === index
+                            property bool dragArmed: false
+                            property bool dragMoved: false
+                            property real pressLocalX: 0
 
-                            text: title
-                            emoji: iconEmoji
-                            opacity: isDraggingThis ? 0.65 : 1.0
-                            scale: isDraggingThis ? 1.03 : 1.0
-                            selected: root.selectedFolderId === folderId
-                            // "All" carries no badge (rail already shows total); built-ins & custom show unread counts.
-                            badgeCount: (kind === "all" || !showsUnreadCount)
-                                        ? 0
-                                        : (unreadChatCount > 0 ? unreadChatCount : mutedUnreadChatCount)
-                            mutedBadge: unreadChatCount === 0 && mutedUnreadChatCount > 0
-                            accessibleLabel: title + (badgeCount > 0 ? (" " + badgeCount) : "")
+                            objectName: "folderChip_" + folderId
+                            implicitWidth: folderChip.implicitWidth
+                            implicitHeight: folderChip.implicitHeight
+                            width: implicitWidth
+                            height: implicitHeight
+                            opacity: isDraggingThis ? 0.72 : 1.0
+                            scale: isDraggingThis ? 1.04 : 1.0
 
-                            onClicked: {
-                                if (root.dragFromIndex === -1 && root.appController) {
-                                    root.appController.selectFolder(folderId)
+                            ClarityPill {
+                                id: folderChip
+                                anchors.fill: parent
+                                text: folderChipWrap.title
+                                emoji: folderChipWrap.iconEmoji
+                                selected: root.selectedFolderId === folderChipWrap.folderId
+                                // "All" carries no badge (rail already shows total); built-ins & custom show unread counts.
+                                badgeCount: (folderChipWrap.kind === "all" || !folderChipWrap.showsUnreadCount)
+                                            ? 0
+                                            : (folderChipWrap.unreadChatCount > 0
+                                                   ? folderChipWrap.unreadChatCount
+                                                   : folderChipWrap.mutedUnreadChatCount)
+                                mutedBadge: folderChipWrap.unreadChatCount === 0 && folderChipWrap.mutedUnreadChatCount > 0
+                                accessibleLabel: folderChipWrap.title + (badgeCount > 0 ? (" " + badgeCount) : "")
+
+                                // Keyboard Space/Enter activation (mouse press/hold/drag handled by sibling `chipMouse`)
+                                onClicked: {
+                                    if (root.dragFromIndex === -1 && root.appController) {
+                                        root.appController.selectFolder(folderChipWrap.folderId)
+                                    }
                                 }
                             }
 
-                            DragHandler {
-                                id: chipDrag
-                                target: null
-                                yAxis.enabled: false
-                                dragThreshold: 8
-                                onActiveChanged: {
-                                    if (active) {
-                                        root.dragFromIndex = folderChip.index
-                                        root.dragTargetIndex = folderChip.index
-                                        root.updateDropIndicator(folderChip.index)
-                                    } else if (root.dragFromIndex >= 0) {
-                                        const fromIdx = root.dragFromIndex
-                                        const toIdx = root.dragTargetIndex
-                                        root.dragFromIndex = -1
-                                        root.dragTargetIndex = -1
-                                        root.dragIndicatorX = -1
-                                        if (fromIdx !== toIdx && toIdx >= 0) {
+                            Timer {
+                                id: longPressTimer
+                                interval: 240
+                                repeat: false
+                                onTriggered: {
+                                    if (chipMouse.pressed) {
+                                        folderChipWrap.dragArmed = true
+                                        root.dragFromIndex = folderChipWrap.index
+                                        root.dragTargetIndex = folderChipWrap.index
+                                        root.updateDropIndicator(folderChipWrap.index, folderChipWrap.index)
+                                    }
+                                }
+                            }
+
+                            // Sibling overlay above `ClarityPill` (`AbstractButton`) so ALL folders (built-in + custom)
+                            // reliably support normal click, right-click menu, quick drag (>= 8 px), AND
+                            // long-mouse-press (>= 240 ms) + drag without `AbstractButton` or `Flickable` stealing the grab.
+                            MouseArea {
+                                id: chipMouse
+                                objectName: "folderChipMouse_" + folderChipWrap.folderId
+                                anchors.fill: parent
+                                z: 2
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: (folderChipWrap.dragArmed || folderChipWrap.dragMoved)
+                                             ? Qt.ClosedHandCursor
+                                             : Qt.PointingHandCursor
+                                preventStealing: folderChipWrap.dragArmed || folderChipWrap.dragMoved
+
+                                onPressed: (mouse) => {
+                                    if (mouse.button === Qt.RightButton) {
+                                        chipMenu.targetFolderId = folderChipWrap.folderId
+                                        chipMenu.targetIsCustom = folderChipWrap.isCustom
+                                        chipMenu.targetTitle = folderChipWrap.title
+                                        chipMenu.openAnchoredTo(folderChipWrap)
+                                        mouse.accepted = true
+                                        return
+                                    }
+                                    folderChipWrap.pressLocalX = mouse.x
+                                    folderChipWrap.dragArmed = false
+                                    folderChipWrap.dragMoved = false
+                                    longPressTimer.restart()
+                                }
+
+                                onPositionChanged: (mouse) => {
+                                    if (!(mouse.buttons & Qt.LeftButton)) return
+                                    if (!folderChipWrap.dragArmed && !folderChipWrap.dragMoved) {
+                                        if (Math.abs(mouse.x - folderChipWrap.pressLocalX) >= 8) {
+                                            longPressTimer.stop()
+                                            folderChipWrap.dragMoved = true
+                                            root.dragFromIndex = folderChipWrap.index
+                                            root.dragTargetIndex = folderChipWrap.index
+                                        } else {
+                                            return
+                                        }
+                                    } else {
+                                        folderChipWrap.dragMoved = true
+                                    }
+                                    const pt = folderChipWrap.mapToItem(folderRow, mouse.x, 0)
+                                    const nextTarget = root.computeDropIndexForContentX(pt.x)
+                                    root.dragTargetIndex = nextTarget
+                                    root.updateDropIndicator(root.dragFromIndex, nextTarget)
+                                }
+
+                                onReleased: (mouse) => {
+                                    if (mouse.button === Qt.RightButton) return
+                                    longPressTimer.stop()
+                                    const wasDragging = folderChipWrap.dragMoved
+                                    const wasArmed = folderChipWrap.dragArmed
+                                    const fromIdx = root.dragFromIndex
+                                    const toIdx = root.dragTargetIndex
+                                    folderChipWrap.dragArmed = false
+                                    folderChipWrap.dragMoved = false
+                                    root.dragFromIndex = -1
+                                    root.dragTargetIndex = -1
+                                    root.dragIndicatorX = -1
+
+                                    if (wasDragging) {
+                                        if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
                                             root.commitFolderDragReorder(fromIdx, toIdx)
+                                        }
+                                    } else if (!wasArmed) {
+                                        if (root.appController) {
+                                            root.appController.selectFolder(folderChipWrap.folderId)
                                         }
                                     }
                                 }
-                                onCentroidChanged: {
-                                    if (!active) return
-                                    const pt = folderChip.mapToItem(folderRow, centroid.position.x, 0)
-                                    const nextTarget = root.computeDropIndexForContentX(pt.x)
-                                    root.dragTargetIndex = nextTarget
-                                    root.updateDropIndicator(nextTarget)
-                                }
-                            }
 
-                            TapHandler {
-                                acceptedButtons: Qt.RightButton
-                                onTapped: {
-                                    chipMenu.targetFolderId = folderChip.folderId
-                                    chipMenu.targetIsCustom = folderChip.isCustom
-                                    chipMenu.targetTitle = folderChip.title
-                                    chipMenu.openAnchoredTo(folderChip)
+                                onCanceled: {
+                                    longPressTimer.stop()
+                                    folderChipWrap.dragArmed = false
+                                    folderChipWrap.dragMoved = false
+                                    if (root.dragFromIndex === folderChipWrap.index) {
+                                        root.dragFromIndex = -1
+                                        root.dragTargetIndex = -1
+                                        root.dragIndicatorX = -1
+                                    }
                                 }
                             }
                         }
@@ -230,6 +312,7 @@ Item {
 
             // Crisp 2 px accent drop-target bar while dragging a folder chip
             Rectangle {
+                objectName: "folderStripDropIndicator"
                 visible: root.dragFromIndex >= 0 && root.dragIndicatorX >= 0
                 x: folderRow.x + root.dragIndicatorX
                 anchors.verticalCenter: parent.verticalCenter
