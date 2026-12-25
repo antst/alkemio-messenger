@@ -15,6 +15,18 @@ def validate_commands(commands: list[dict], strings: dict) -> list[str]:
     seen_ids: set[str] = set()
     seen_macos: set[tuple[str, str]] = set()
     seen_desktop: set[tuple[str, str]] = set()
+    app_formatting_macos: set[str] = set()
+    app_formatting_desktop: set[str] = set()
+
+    for entry in commands:
+        if entry.get("scope", "app") == "app" and entry.get("category") == "formatting":
+            for field, target in (("macos", app_formatting_macos), ("desktop", app_formatting_desktop)):
+                chord = entry.get(field)
+                if isinstance(chord, str):
+                    for binding in chord.split("|"):
+                        if binding:
+                            target.add(binding)
+
     for entry in commands:
         cid = entry.get("id")
         if not isinstance(cid, str) or not cid:
@@ -33,7 +45,10 @@ def validate_commands(commands: list[dict], strings: dict) -> list[str]:
             errors.append(f"command {cid!r} has invalid scope {scope!r}")
             continue
 
-        for field, seen_set in (("macos", seen_macos), ("desktop", seen_desktop)):
+        for field, seen_set, formatting_set in (
+            ("macos", seen_macos, app_formatting_macos),
+            ("desktop", seen_desktop, app_formatting_desktop),
+        ):
             chord = entry.get(field)
             if not isinstance(chord, str) or not chord:
                 errors.append(f"command {cid!r} missing {field} chord")
@@ -48,5 +63,9 @@ def validate_commands(commands: list[dict], strings: dict) -> list[str]:
                 seen_set.add(key)
                 if binding in FORBIDDEN_CHORDS or "Ctrl+Alt+" in binding:
                     errors.append(f"forbidden {field} chord {binding!r} on command {cid!r}")
+                if scope in ("spaces", "activity") and binding in formatting_set:
+                    errors.append(
+                        f"command {cid!r} in scope {scope!r} collides with app formatting chord {binding!r}"
+                    )
 
     return errors
