@@ -60,11 +60,56 @@ try {
         }
     }
 
+    function Copy-HeaderFile {
+        param(
+            [Parameter(Mandatory = $true)][string]$SourcePath,
+            [Parameter(Mandatory = $true)][string]$DestPath
+        )
+        $item = Get-Item -LiteralPath $SourcePath -ErrorAction Stop
+        $effectivePath = $SourcePath
+        $rawTarget = if ($item.LinkTarget) {
+            $item.LinkTarget
+        } elseif ($item.Target) {
+            @($item.Target)[0]
+        } else {
+            $null
+        }
+        if ($item.LinkType -and $rawTarget) {
+            $target = $rawTarget -replace '^\\\\\?\\', ''
+            if (-not [System.IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path $item.DirectoryName $target
+            }
+            $effectivePath = [System.IO.Path]::GetFullPath($target)
+        }
+        [System.IO.File]::Copy($effectivePath, $DestPath, $true)
+    }
+
     $IncludeDir = Join-Path $RepoRoot "target\cpp-bridge\include"
     New-Item -ItemType Directory -Force -Path (Join-Path $IncludeDir "rust") | Out-Null
-    Copy-Item -Force (Join-Path $RepoRoot "target\cxxbridge\alkemio-cpp-bridge\src\lib.rs.h") (Join-Path $IncludeDir "alkemio_cpp_bridge.h")
-    Copy-Item -Force (Join-Path $RepoRoot "target\cxxbridge\rust\cxx.h") (Join-Path $IncludeDir "rust\cxx.h")
-    Copy-Item -Force (Join-Path $RepoRoot "crates\alkemio-cpp-bridge\include\alkemio_cpp_bridge_host.h") (Join-Path $IncludeDir "alkemio_cpp_bridge_host.h")
+
+    # Cargo 1.101+ nests build script outputs under `target\release\build\<pkg>\<hash>\out\...`;
+    # resolve the real generated header directly from `OUT_DIR` (falling back to `target\cxxbridge`
+    # with explicit symlink dereferencing) so Windows `Copy-Item` never trips on relative symlinks.
+    $ReleaseBuildDir = Join-Path $RepoRoot "target\release\build"
+    $BridgeHeader = Get-ChildItem -Path $ReleaseBuildDir -Recurse -File -Filter "lib.rs.h" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like "*\alkemio-cpp-bridge*\out\cxxbridge\include\alkemio-cpp-bridge\src\lib.rs.h" } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (-not $BridgeHeader) {
+        $BridgeHeader = Join-Path $RepoRoot "target\cxxbridge\alkemio-cpp-bridge\src\lib.rs.h"
+    }
+
+    $CxxHeader = Get-ChildItem -Path $ReleaseBuildDir -Recurse -Filter "cxx.h" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like "*\alkemio-cpp-bridge*\out\cxxbridge\include\rust\cxx.h" } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (-not $CxxHeader) {
+        $CxxHeader = Join-Path $RepoRoot "target\cxxbridge\rust\cxx.h"
+    }
+
+    Copy-HeaderFile -SourcePath $BridgeHeader -DestPath (Join-Path $IncludeDir "alkemio_cpp_bridge.h")
+    Copy-HeaderFile -SourcePath $CxxHeader -DestPath (Join-Path $IncludeDir "rust\cxx.h")
+    Copy-HeaderFile -SourcePath (Join-Path $RepoRoot "crates\alkemio-cpp-bridge\include\alkemio_cpp_bridge_host.h") -DestPath (Join-Path $IncludeDir "alkemio_cpp_bridge_host.h")
 } finally {
     Pop-Location
 }
