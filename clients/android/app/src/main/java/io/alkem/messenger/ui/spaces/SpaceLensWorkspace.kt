@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,14 +20,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,7 +49,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,6 +64,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.alkem.messenger.core.AlkemioUiState
@@ -126,7 +133,7 @@ fun SpaceLensWorkspace(
     onSubmitPollVote: (String) -> Unit,
     onOpenDocument: (FfiSpaceDocumentSummary, String?, String?, String?) -> Unit,
     onDockMemo: ((FfiSpaceDocumentSummary) -> Unit)? = null,
-    dockedMemoContent: (@Composable (Modifier) -> Unit)? = null,
+    dockedMemoContent: (@Composable (modifier: Modifier, isOverlayDiscussionOpen: Boolean, onToggleOverlayDiscussion: (() -> Unit)?) -> Unit)? = null,
     onOpenLink: (String) -> Unit = {},
     onOpenComments: (FfiPostItem) -> Unit,
     onQuoteInDiscussion: (String, FfiPostItem) -> Unit,
@@ -151,18 +158,42 @@ fun SpaceLensWorkspace(
     val dockedMemoLayout = remember(windowWidthDp) {
         RustSpacesContractHelpers.resolveDockedMemoLayout(windowWidthDp.coerceAtLeast(0).toUInt())
     }
-    val hasDockedMemo = !isCompact && dockedMemoContent != null
+    val hasDockedMemo = isLandscapeTablet && dockedMemoContent != null
+    val usesOverlayDiscussionForMemo = hasDockedMemo &&
+        dockedMemoLayout == FfiDockedMemoLayoutMode.REFERENCE_STRIP_OVERLAY_DRAWER
     val activeSideDiscussion = uiState.activeDiscussion?.takeIf {
-        !isCompact && it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
+        isLandscapeTablet && it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
     }
+    val sheetDiscussion = uiState.activeDiscussion?.takeIf {
+        (isCompact || !isLandscapeTablet) &&
+            uiState.showPhoneDiscussionSheet &&
+            it.ownerTag != "updates" &&
+            it.ownerTag != "wopi" &&
+            it.ownerTag != "pdf"
+    }
+    // Hoisted working-list scroll state preserves position across Review Mode / Switcher / Back (Opus #10)
+    val workingListState = rememberLazyListState()
     var referenceExpandedInMemo by remember(uiState.dockedSpaceMemoId) { mutableStateOf(false) }
-    var overlayDiscussionVisibleInMemo by remember(uiState.dockedSpaceMemoId) { mutableStateOf(false) }
+    var overlayDiscussionVisibleInMemo by remember(uiState.dockedSpaceMemoId, usesOverlayDiscussionForMemo) {
+        mutableStateOf(usesOverlayDiscussionForMemo && activeSideDiscussion != null)
+    }
+    LaunchedEffect(activeSideDiscussion?.roomId, usesOverlayDiscussionForMemo) {
+        if (usesOverlayDiscussionForMemo && activeSideDiscussion != null) {
+            overlayDiscussionVisibleInMemo = true
+        }
+    }
+    var phoneDiscussionDetent by remember(sheetDiscussion?.roomId, uiState.phoneDiscussionDetentIndex) {
+        mutableIntStateOf(uiState.phoneDiscussionDetentIndex.coerceIn(0, 2))
+    }
 
     Box(modifier = modifier.fillMaxSize().background(colors.surfaceCanvas)) {
         if (isCompact || !isLandscapeTablet) {
-            // ---- Phone & Portrait Tablet single-column flow ----
+            // ---- Phone & Portrait Tablet (`600–899 dp`) single-column flow ----
             Column(modifier = Modifier.fillMaxSize()) {
-                if (activePost == null) {
+                if (!isCompact && uiState.showTabletSpacesSwitcher && sidebarSwitcherContent != null) {
+                    // Portrait Tablet Switcher (B2)
+                    sidebarSwitcherContent(Modifier.weight(1f).fillMaxWidth())
+                } else if (activePost == null) {
                     SpaceLensCompactHeader(
                         spaceSummary = spaceSummary,
                         showBack = true,
@@ -175,6 +206,7 @@ fun SpaceLensWorkspace(
                         visibleStages = visibleStages,
                         isCompact = isCompact,
                         selectedPostId = null,
+                        listState = workingListState,
                         onSelectScope = onSelectScope,
                         onSelectStage = onSelectStage,
                         onExpandNeedsYou = onExpandNeedsYou,
@@ -197,7 +229,7 @@ fun SpaceLensWorkspace(
                         onOpenDocument = { doc ->
                             onOpenDocument(doc, activePost.room?.id, activePost.title, activePost.url)
                         },
-                        onDockMemo = if (!isCompact) onDockMemo else null,
+                        onDockMemo = null,
                         onOpenComments = {
                             val resp = uiState.reviewModeResponses.getOrNull(uiState.activeResponseIndex)
                             onOpenComments(resp ?: activePost)
@@ -228,7 +260,7 @@ fun SpaceLensWorkspace(
                         onOpenDocument = { doc ->
                             onOpenDocument(doc, activePost.room?.id, activePost.title, activePost.url)
                         },
-                        onDockMemo = if (!isCompact) onDockMemo else null,
+                        onDockMemo = null,
                         onOpenComments = { onOpenComments(activePost) },
                         onQuoteInDiscussion = { excerpt -> onQuoteInDiscussion(excerpt, activePost) },
                         onSelectSpaceLens = onSelectSpaceLens,
@@ -236,11 +268,22 @@ fun SpaceLensWorkspace(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
                 }
+
+                // In-layout unscrimmed Peek Comments bar (`72–96 dp`) so `‹ Previous · 1 / 2 · Next ›`
+                // stays 100% visible above it with zero grey scrim (`ui-qa #1`, `#2`)!
+                if (sheetDiscussion != null && phoneDiscussionDetent == 0) {
+                    DiscussionPeekBar(
+                        discussion = sheetDiscussion,
+                        onExpand = { phoneDiscussionDetent = 1 },
+                        onDismiss = { onSetPhoneDiscussionSheetVisible(false) },
+                    )
+                }
             }
         } else {
             // ---- Tablet Landscape: Rail (outside) + 360 dp Working List / Sidebar-Swap + Reader + Discussion ----
             val hideWorkingListForMemo = hasDockedMemo &&
-                dockedMemoLayout != FfiDockedMemoLayoutMode.FULL_WORKBENCH
+                dockedMemoLayout != FfiDockedMemoLayoutMode.FULL_WORKBENCH &&
+                !uiState.showTabletSpacesSwitcher
             val showFullReferenceBesideMemo = !hasDockedMemo ||
                 dockedMemoLayout == FfiDockedMemoLayoutMode.FULL_WORKBENCH ||
                 dockedMemoLayout == FfiDockedMemoLayoutMode.AUTO_HIDE_SIDEBAR
@@ -250,6 +293,10 @@ fun SpaceLensWorkspace(
                     dockedMemoLayout != FfiDockedMemoLayoutMode.REFERENCE_STRIP_OVERLAY_DRAWER
                 )
             val displayPost = activePost ?: uiState.filteredSpacePosts.firstOrNull()
+            val memoOwnerPost = uiState.dockedSpaceMemoOwnerId?.let { ownerId ->
+                uiState.spacePosts.firstOrNull { it.id == ownerId }
+                    ?: uiState.reviewModeResponses.firstOrNull { it.id == ownerId }
+            } ?: displayPost
 
             Row(modifier = Modifier.fillMaxSize()) {
                 // Column 2 (360 dp): Sidebar-only Switcher OR Review Queue (sidebar-swap) OR Working List
@@ -289,6 +336,7 @@ fun SpaceLensWorkspace(
                                     visibleStages = visibleStages,
                                     isCompact = false,
                                     selectedPostId = displayPost?.id,
+                                    listState = workingListState,
                                     onSelectScope = onSelectScope,
                                     onSelectStage = onSelectStage,
                                     onExpandNeedsYou = onExpandNeedsYou,
@@ -409,18 +457,26 @@ fun SpaceLensWorkspace(
                             .fillMaxHeight(),
                     ) {
                         if (showReferenceStripAboveMemo) {
-                            val refTitle = displayPost?.title
+                            val refTitle = memoOwnerPost?.title
                                 ?: spaceSummary?.displayName
                                 ?: ClarityStrings.spacesTitle
                             DockedMemoReferenceStrip(
                                 referenceTitle = refTitle,
-                                referenceBody = displayPost?.description?.takeIf { it.isNotBlank() }
-                                    ?: displayPost?.tagline,
+                                referenceBody = memoOwnerPost?.description?.takeIf { it.isNotBlank() }
+                                    ?: memoOwnerPost?.tagline,
                                 expanded = referenceExpandedInMemo,
                                 onToggleExpanded = { referenceExpandedInMemo = !referenceExpandedInMemo },
                             )
                         }
-                        dockedMemoContent!!(Modifier.weight(1f).fillMaxWidth())
+                        dockedMemoContent!!(
+                            Modifier.weight(1f).fillMaxWidth(),
+                            usesOverlayDiscussionForMemo && overlayDiscussionVisibleInMemo && activeSideDiscussion != null,
+                            if (usesOverlayDiscussionForMemo) {
+                                { overlayDiscussionVisibleInMemo = !overlayDiscussionVisibleInMemo }
+                            } else {
+                                null
+                            },
+                        )
                     }
                 }
 
@@ -511,7 +567,7 @@ fun SpaceLensWorkspace(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.28f))
+                        .background(Color.Black.copy(alpha = 0.38f))
                         .clickable { onOpenOutline(false) },
                 ) {
                     SpaceOutlineContent(
@@ -557,19 +613,14 @@ fun SpaceLensWorkspace(
             }
         }
 
-        // Phone & Portrait Tablet 3-step height Comments sheet (Peek without composer / Half / Full)
-        val sheetDiscussion = uiState.activeDiscussion?.takeIf {
-            (isCompact || !isLandscapeTablet) &&
-                uiState.showPhoneDiscussionSheet &&
-                it.ownerTag != "updates" &&
-                it.ownerTag != "wopi" &&
-                it.ownerTag != "pdf"
-        }
-        if (sheetDiscussion != null) {
+        // Phone & Portrait Tablet Half / Full Comments ModalBottomSheet (Peek renders in-layout above without scrim!)
+        if (sheetDiscussion != null && phoneDiscussionDetent > 0) {
             PhoneDiscussionBottomSheet(
                 discussion = sheetDiscussion,
                 mediaPathCache = uiState.mediaPathCache,
                 initialDetentIndex = uiState.phoneDiscussionDetentIndex,
+                detentIndexOverride = phoneDiscussionDetent,
+                onDetentIndexChanged = { phoneDiscussionDetent = it },
                 onDismiss = { onSetPhoneDiscussionSheetVisible(false) },
                 onOpenLink = onOpenLink,
                 onComposerTextChanged = onDiscussionComposerChanged,
@@ -664,6 +715,7 @@ private fun SpaceWorkingListColumn(
     visibleStages: List<FfiSpaceStage>,
     isCompact: Boolean,
     selectedPostId: String?,
+    listState: LazyListState,
     onSelectScope: (SpaceScope) -> Unit,
     onSelectStage: (String?) -> Unit,
     onExpandNeedsYou: (Boolean) -> Unit,
@@ -795,6 +847,7 @@ private fun SpaceWorkingListColumn(
                     }
                 } else {
                     LazyColumn(
+                        state = listState,
                         contentPadding = PaddingValues(vertical = 4.dp),
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     ) {
@@ -1070,15 +1123,15 @@ private fun SpaceWorkingListRow(
                 if (actionHint != null) {
                     Text(
                         text = actionHint,
-                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.accentText,
+                        style = type.badge.copy(fontWeight = FontWeight.Normal),
+                        color = colors.textSecondary,
                         maxLines = 1,
                     )
                 }
                 if (needsAttention) {
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
+                            .size(6.dp)
                             .clip(CircleShape)
                             .background(colors.accent),
                     )
@@ -1290,12 +1343,12 @@ fun PollCardModule(
     val isClosed = poll.status == FfiPollStatus.CLOSED
     val hasOptionCounts = poll.options.any { it.votes != null || it.percentage != null }
     val showOptionResults = RustSpacesContractHelpers.shouldShowPollResults(
-        hasVoted = hasVoted || isClosed,
+        hasVoted = hasVoted,
         resultsVisibility = poll.resultsVisibility ?: FfiPollResultsVisibility.VISIBLE,
         hasOptionCounts = hasOptionCounts,
     )
     val showTotalVotes = RustSpacesContractHelpers.shouldShowPollTotal(
-        hasVoted = hasVoted || isClosed,
+        hasVoted = hasVoted,
         resultsVisibility = poll.resultsVisibility ?: FfiPollResultsVisibility.VISIBLE,
         hasTotal = poll.totalVotes != null,
     )
@@ -1378,7 +1431,7 @@ fun PollCardModule(
                     text = option.value,
                     style = type.bodySmall,
                     color = colors.textPrimary,
-                    maxLines = if (compact) 1 else 3,
+                    maxLines = if (compact) 2 else 3,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -1932,6 +1985,7 @@ private fun TabletReviewQueueSidebar(
 private fun CollapsedParentReferenceStrip(
     calloutPost: FfiPostItem,
     expanded: Boolean,
+    maxExpandedHeight: Dp = 200.dp,
     onToggleExpanded: () -> Unit,
 ) {
     val colors = ClarityTheme.colors
@@ -1970,7 +2024,7 @@ private fun CollapsedParentReferenceStrip(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 200.dp)
+                    .heightIn(max = maxExpandedHeight)
                     .verticalScroll(rememberScrollState())
                     .padding(start = ClaritySpace.s16.dp, end = ClaritySpace.s16.dp, bottom = 12.dp),
             ) {
@@ -1986,7 +2040,7 @@ private fun CollapsedParentReferenceStrip(
 }
 
 /**
- * Tablet Landscape Response Canvas (collapsed parent strip + active response body).
+ * Tablet Landscape Response Canvas (collapsed parent strip capped at 40% height + active response body).
  */
 @Composable
 private fun TabletResponseCanvas(
@@ -2003,31 +2057,35 @@ private fun TabletResponseCanvas(
     val activeResponse = uiState.reviewModeResponses.getOrNull(uiState.activeResponseIndex)
     val parentExpanded = calloutPost.id in uiState.expandedReviewParentPostIds
 
-    Column(modifier = modifier.fillMaxSize()) {
-        CollapsedParentReferenceStrip(
-            calloutPost = calloutPost,
-            expanded = parentExpanded,
-            onToggleExpanded = onToggleParentExpanded,
-        )
-        ResponseContentBody(
-            response = activeResponse,
-            uiState = uiState,
-            isCompact = false,
-            onOpenDocument = onOpenDocument,
-            onDockMemo = onDockMemo,
-            onOpenComments = onOpenComments,
-            onQuoteInDiscussion = onQuoteInDiscussion,
-            onOpenLink = onOpenLink,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        )
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val parentCap = (maxHeight * 0.4f).coerceAtLeast(120.dp)
+        Column(modifier = Modifier.fillMaxSize()) {
+            CollapsedParentReferenceStrip(
+                calloutPost = calloutPost,
+                expanded = parentExpanded,
+                maxExpandedHeight = parentCap,
+                onToggleExpanded = onToggleParentExpanded,
+            )
+            ResponseContentBody(
+                response = activeResponse,
+                uiState = uiState,
+                isCompact = false,
+                onOpenDocument = onOpenDocument,
+                onDockMemo = onDockMemo,
+                onOpenComments = onOpenComments,
+                onQuoteInDiscussion = onQuoteInDiscussion,
+                onOpenLink = onOpenLink,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+        }
     }
 }
 
 /**
  * Phone & Portrait Tablet Response Reader (`§3.1 #8`, `§3.3`):
- * - Collapsed 1-line parent reference strip (`Responding to: … ⌄`)
+ * - Collapsed 1-line parent reference strip (`Responding to: … ⌄`, capped at 40% height)
  * - Full contribution body (ZERO author chips, ZERO mode toggle, ZERO horizontal swipe!)
- * - Bottom thumb bar: `‹ Previous · 2 / 3 · Next ›` + `Comments` trigger
+ * - Bottom thumb bar: `‹ Previous · 1 / 2 · Next ›` + `Comments` trigger
  */
 @Composable
 private fun PortraitResponseReaderScreen(
@@ -2047,100 +2105,104 @@ private fun PortraitResponseReaderScreen(
     val type = ClarityTheme.typography
     val responses = uiState.reviewModeResponses
     val activeResponse = responses.getOrNull(uiState.activeResponseIndex)
-    val total = responses.size.coerceAtLeast(1)
-    val current = (uiState.activeResponseIndex + 1).coerceIn(1, total)
-    val hasPrev = uiState.activeResponseIndex > 0
-    val hasNext = uiState.activeResponseIndex < responses.lastIndex
+    val total = responses.size
+    val current = if (total > 0) (uiState.activeResponseIndex + 1).coerceIn(1, total) else 0
+    val hasPrev = total > 0 && uiState.activeResponseIndex > 0
+    val hasNext = total > 0 && uiState.activeResponseIndex < responses.lastIndex
     val parentExpanded = calloutPost.id in uiState.expandedReviewParentPostIds
 
-    Column(modifier = modifier.fillMaxSize()) {
-        ReturnStrip(title = calloutPost.title, onClick = onBack)
-        CollapsedParentReferenceStrip(
-            calloutPost = calloutPost,
-            expanded = parentExpanded,
-            onToggleExpanded = onToggleParentExpanded,
-        )
-        ResponseContentBody(
-            response = activeResponse,
-            uiState = uiState,
-            isCompact = true,
-            onOpenDocument = onOpenDocument,
-            onDockMemo = onDockMemo,
-            onOpenComments = onOpenComments,
-            onQuoteInDiscussion = onQuoteInDiscussion,
-            onOpenLink = onOpenLink,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        )
-        HorizontalDivider(color = colors.separator)
-        // Bottom thumb stepping bar: `‹ Previous · 2 / 3 · Next ›` + Comments trigger
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.surfaceCanvas)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                    .clickable(enabled = hasPrev) { onSelectResponse(uiState.activeResponseIndex - 1) }
-                    .padding(horizontal = 10.dp),
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.ActionChevronLeft,
-                    size = 16.dp,
-                    tint = if (hasPrev) colors.accentText else colors.textTertiary,
-                )
-                Text(
-                    text = "Previous",
-                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (hasPrev) colors.accentText else colors.textTertiary,
-                )
-            }
-            Text(
-                text = "$current / $total",
-                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textSecondary,
-                modifier = Modifier.padding(horizontal = 6.dp),
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val parentCap = (maxHeight * 0.4f).coerceAtLeast(120.dp)
+        Column(modifier = Modifier.fillMaxSize()) {
+            ReturnStrip(title = calloutPost.title, onClick = onBack)
+            CollapsedParentReferenceStrip(
+                calloutPost = calloutPost,
+                expanded = parentExpanded,
+                maxExpandedHeight = parentCap,
+                onToggleExpanded = onToggleParentExpanded,
             )
+            ResponseContentBody(
+                response = activeResponse,
+                uiState = uiState,
+                isCompact = true,
+                onOpenDocument = onOpenDocument,
+                onDockMemo = onDockMemo,
+                onOpenComments = onOpenComments,
+                onQuoteInDiscussion = onQuoteInDiscussion,
+                onOpenLink = onOpenLink,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+            HorizontalDivider(color = colors.separator)
+            // Bottom thumb stepping bar: `‹ Previous · 1 / 2 · Next ›` + Comments trigger
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                    .clickable(enabled = hasNext) { onSelectResponse(uiState.activeResponseIndex + 1) }
-                    .padding(horizontal = 10.dp),
+                    .fillMaxWidth()
+                    .background(colors.surfaceCanvas)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                        .clickable(enabled = hasPrev) { onSelectResponse(uiState.activeResponseIndex - 1) }
+                        .padding(horizontal = 10.dp),
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionChevronLeft,
+                        size = 16.dp,
+                        tint = if (hasPrev) colors.accentText else colors.textTertiary,
+                    )
+                    Text(
+                        text = ClarityStrings.mediaPrevious,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (hasPrev) colors.accentText else colors.textTertiary,
+                    )
+                }
                 Text(
-                    text = ClarityStrings.activityQueueNext,
+                    text = if (total > 0) "$current / $total" else "—",
                     style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (hasNext) colors.accentText else colors.textTertiary,
+                    color = colors.textSecondary,
+                    modifier = Modifier.padding(horizontal = 6.dp),
                 )
-                ClarityIconView(
-                    icon = ClarityIcon.ActionChevronRight,
-                    size = 16.dp,
-                    tint = if (hasNext) colors.accentText else colors.textTertiary,
-                )
-            }
-            Spacer(Modifier.weight(1f))
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onOpenComments)
-                    .semantics { contentDescription = ClarityStrings.spacesComments },
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.SpacesDiscussion,
-                    size = 18.dp,
-                    tint = colors.accentText,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                        .clickable(enabled = hasNext) { onSelectResponse(uiState.activeResponseIndex + 1) }
+                        .padding(horizontal = 10.dp),
+                ) {
+                    Text(
+                        text = ClarityStrings.activityQueueNext,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (hasNext) colors.accentText else colors.textTertiary,
+                    )
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionChevronRight,
+                        size = 16.dp,
+                        tint = if (hasNext) colors.accentText else colors.textTertiary,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenComments)
+                        .semantics { contentDescription = ClarityStrings.spacesComments },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.SpacesDiscussion,
+                        size = 18.dp,
+                        tint = colors.accentText,
+                    )
+                }
             }
         }
     }
@@ -2251,6 +2313,7 @@ private fun ResponseContentBody(
  * Shows description, Subspaces, Stages, and Leads & Members BEFORE Space actions
  * (`Unpin`, `Join video meeting ↗`, `Open in browser ↗`).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SpaceOutlineContent(
     detail: FfiSpaceDetail,
@@ -2271,10 +2334,11 @@ private fun SpaceOutlineContent(
     val visibleStages = detail.stages.filter { !it.isHidden }.sortedBy { it.sortOrder }
 
     Column(
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
             .verticalScroll(rememberScrollState())
-            .padding(ClaritySpace.s16.dp),
+            .navigationBarsPadding()
+            .padding(horizontal = ClaritySpace.s16.dp, vertical = 12.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -2447,56 +2511,72 @@ private fun SpaceOutlineContent(
             }
         }
 
-        // Leads & Members
-        if (detail.leads.isNotEmpty()) {
+        // Leads & Members (compact FlowRow chips so Space Actions stay cleanly visible without clipping!)
+        if (detail.leads.isNotEmpty() || members.isNotEmpty()) {
             HorizontalDivider(color = colors.separator)
-            Text(
-                text = ClarityStrings.spacesLeads.uppercase(),
-                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textSecondary,
-            )
-            detail.leads.forEach { lead ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+            if (detail.leads.isNotEmpty()) {
+                Text(
+                    text = ClarityStrings.spacesLeads.uppercase(),
+                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textSecondary,
+                )
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    ClarityAvatar(
-                        monogram = lead.avatarMonogram,
-                        colorIndex = lead.avatarColorIndex,
-                        size = 26.dp,
-                        presenceBorderColor = colors.surfaceOverlay,
-                    )
-                    Text(text = lead.displayName, style = type.bodySmall, color = colors.textPrimary)
+                    detail.leads.forEach { lead ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceRaised)
+                                .border(1.dp, colors.separator, CircleShape)
+                                .padding(start = 4.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+                        ) {
+                            ClarityAvatar(
+                                monogram = lead.avatarMonogram,
+                                colorIndex = lead.avatarColorIndex,
+                                size = 22.dp,
+                                presenceBorderColor = colors.surfaceRaised,
+                            )
+                            Text(text = lead.displayName, style = type.caption, color = colors.textPrimary)
+                        }
+                    }
                 }
             }
-        }
-
-        if (members.isNotEmpty()) {
-            HorizontalDivider(color = colors.separator)
-            Text(
-                text = "${ClarityStrings.spacesMembers.uppercase()} (${members.size})",
-                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textSecondary,
-            )
-            members.take(12).forEach { member ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+            if (members.isNotEmpty()) {
+                Text(
+                    text = "${ClarityStrings.spacesMembers.uppercase()} (${members.size})",
+                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textSecondary,
+                )
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    ClarityAvatar(
-                        monogram = member.actor.avatarMonogram,
-                        colorIndex = member.actor.avatarColorIndex,
-                        size = 24.dp,
-                        presenceBorderColor = colors.surfaceOverlay,
-                    )
-                    Text(
-                        text = member.actor.displayName,
-                        style = type.bodySmall,
-                        color = colors.textPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    member.roles.firstOrNull()?.let { role ->
-                        Text(text = role, style = type.badge, color = colors.textSecondary)
+                    members.take(12).forEach { member ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceRaised)
+                                .border(1.dp, colors.separator, CircleShape)
+                                .padding(start = 4.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+                        ) {
+                            ClarityAvatar(
+                                monogram = member.actor.avatarMonogram,
+                                colorIndex = member.actor.avatarColorIndex,
+                                size = 20.dp,
+                                presenceBorderColor = colors.surfaceRaised,
+                            )
+                            Text(
+                                text = member.actor.displayName,
+                                style = type.caption,
+                                color = colors.textPrimary,
+                            )
+                        }
                     }
                 }
             }
@@ -2504,7 +2584,7 @@ private fun SpaceOutlineContent(
 
         // Space Actions BELOW Space structure (`Unpin`, `Join video meeting ↗`, `Open in browser ↗`, §3.5)
         HorizontalDivider(color = colors.separator)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(
                 onClick = onTogglePin,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -2547,7 +2627,7 @@ private fun SpaceOutlineContent(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(24.dp))
     }
 }
 

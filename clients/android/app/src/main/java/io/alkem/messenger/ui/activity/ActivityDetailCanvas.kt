@@ -97,21 +97,23 @@ fun ActivityDetailCanvas(
     onSubmitPollVote: (postId: String) -> Unit = {},
     onOpenCommentContext: (roomId: String, messageId: String, title: String, notificationId: String) -> Unit = { _, _, _, _ -> },
     onOpenSpaceTarget: (spaceId: String, postId: String?, notificationId: String) -> Unit = { _, _, _ -> },
-    onQueueNext: () -> Unit = {},
-    onQueueDone: () -> Unit = {},
+    onStepQueue: () -> Unit = {},
     onExitQueue: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val selected = uiState.selectedNotification
-    val queueItems = uiState.activityBriefing.needsYouQueue
-    val inQueue = uiState.activityQueueActive && queueItems.isNotEmpty()
-    val queuePos = (uiState.activityQueueIndex + 1).coerceIn(1, queueItems.size.coerceAtLeast(1))
-    val isLastQueueItem = uiState.activityQueueIndex >= queueItems.lastIndex
-    val queueHeaderLabel = ClarityStrings.activityQueueHeader
-        .replace("{current}", queuePos.toString())
-        .replace("{total}", queueItems.size.toString())
+    val queueProgress = uiState.activeActivityQueueProgress
+    val inQueue = queueProgress != null
+    val isLastQueueItem = uiState.isOnLastActivityQueueItem
+    val queueHeaderLabel = if (queueProgress != null) {
+        ClarityStrings.activityQueueHeader
+            .replace("{current}", queueProgress.first.toString())
+            .replace("{total}", queueProgress.second.toString())
+    } else {
+        ClarityStrings.navActivity
+    }
 
     Column(
         modifier = modifier
@@ -137,7 +139,7 @@ fun ActivityDetailCanvas(
                             if (inQueue) onExitQueue()
                             onBack()
                         }
-                        .semantics { contentDescription = "Back" },
+                        .semantics { contentDescription = ClarityStrings.spacesCmdJourneyBack },
                 ) {
                     ClarityIconView(
                         icon = ClarityIcon.ActionChevronLeft,
@@ -156,14 +158,14 @@ fun ActivityDetailCanvas(
             }
             HorizontalDivider(color = colors.separator)
         } else if (inQueue) {
-            // Tablet/Desktop Queue Reader Header: `Needs you · 2 / 3` + ONE button (`Next` -> `Done`, §3.4)
+            // Tablet/Desktop Queue Reader Header: `Needs you · 2 / 3` + ONE button (`Next` -> `Done`) + exit `×` (§3.4)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceSidebar)
-                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 4.dp),
+                    .padding(start = ClaritySpace.s16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             ) {
                 Text(
                     text = queueHeaderLabel,
@@ -175,7 +177,7 @@ fun ActivityDetailCanvas(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable { if (isLastQueueItem) onQueueDone() else onQueueNext() },
+                        .clickable(onClick = onStepQueue),
                 ) {
                     Text(
                         text = if (isLastQueueItem) ClarityStrings.activityQueueDone else ClarityStrings.activityQueueNext,
@@ -185,6 +187,20 @@ fun ActivityDetailCanvas(
                             .clip(CircleShape)
                             .background(colors.accent)
                             .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onExitQueue)
+                        .semantics { contentDescription = ClarityStrings.inspectorClose },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionClose,
+                        size = 16.dp,
+                        tint = colors.textSecondary,
                     )
                 }
             }
@@ -268,7 +284,7 @@ fun ActivityDetailCanvas(
                     .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
             ) {
                 Button(
-                    onClick = { if (isLastQueueItem) onQueueDone() else onQueueNext() },
+                    onClick = onStepQueue,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
                         contentColor = colors.textOnAccent,
@@ -587,10 +603,11 @@ private fun ActivityDetailCard(
             )
         }
 
-        // Strict Detail CTA Order (§3.4):
-        // 1. Item action first (`Accept`/`Decline`, `Comments`, or native Document/Chat)
+        // Strict Detail CTA Order (§3.4) — at most ONE filled primary button per card:
+        // 1. Item action first (`Accept`/`Decline`, `Reply`, or native Document/Chat)
         // 2. `Open in <Space>` primary navigation (filled when no item action applies, tonal otherwise)
         // 3. `Open in browser ↗` lives strictly in `⋯` overflow above — NEVER filled!
+        var primaryUsed = showSpaceInviteActions || inlinePollPost?.poll != null
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -605,7 +622,7 @@ private fun ActivityDetailCard(
                         contentColor = colors.textOnAccent,
                     ),
                     shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                    modifier = Modifier.minimumInteractiveComponentSize(),
+                    modifier = Modifier.heightIn(min = 48.dp).minimumInteractiveComponentSize(),
                 ) {
                     ClarityIconView(icon = ClarityIcon.ActionCheck, size = 15.dp, tint = colors.textOnAccent)
                     Spacer(Modifier.width(6.dp))
@@ -615,7 +632,7 @@ private fun ActivityDetailCard(
                     onClick = onDeclineInvitation,
                     enabled = !isRespondingInvitation,
                     shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                    modifier = Modifier.minimumInteractiveComponentSize(),
+                    modifier = Modifier.heightIn(min = 48.dp).minimumInteractiveComponentSize(),
                 ) {
                     ClarityIconView(icon = ClarityIcon.ActionClose, size = 15.dp, tint = colors.textPrimary)
                     Spacer(Modifier.width(6.dp))
@@ -624,51 +641,36 @@ private fun ActivityDetailCard(
             }
 
             if (commentRoomId != null && commentMsgId != null) {
-                Button(
+                val isPrimary = !primaryUsed
+                primaryUsed = true
+                ActivityDetailActionButton(
+                    label = ClarityStrings.timelineReply,
+                    icon = ClarityIcon.SpacesDiscussion,
+                    isPrimary = isPrimary,
                     onClick = { onOpenCommentContext(commentRoomId, commentMsgId) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accent,
-                        contentColor = colors.textOnAccent,
-                    ),
-                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    ClarityIconView(icon = ClarityIcon.SpacesDiscussion, size = 16.dp, tint = colors.textOnAccent)
-                    Spacer(Modifier.width(8.dp))
-                    Text(text = ClarityStrings.spacesComments, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                }
+                )
             }
 
             when {
                 docTarget != null && docTarget.kind == DocumentKind.MEMO -> {
-                    Button(
+                    val isPrimary = !primaryUsed
+                    primaryUsed = true
+                    ActivityDetailActionButton(
+                        label = ClarityStrings.feedOpenMemo,
+                        icon = ClarityIcon.DocPopOut,
+                        isPrimary = isPrimary,
                         onClick = { onOpenDocument(docTarget) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.textOnAccent,
-                        ),
-                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        ClarityIconView(icon = ClarityIcon.DocPopOut, size = 16.dp, tint = colors.textOnAccent)
-                        Spacer(Modifier.width(8.dp))
-                        Text(text = ClarityStrings.feedOpenMemo, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
+                    )
                 }
                 docTarget != null && docTarget.kind == DocumentKind.WHITEBOARD -> {
-                    Button(
+                    val isPrimary = !primaryUsed
+                    primaryUsed = true
+                    ActivityDetailActionButton(
+                        label = ClarityStrings.feedOpenWhiteboard,
+                        icon = ClarityIcon.DocWhiteboard,
+                        isPrimary = isPrimary,
                         onClick = { onOpenDocument(docTarget) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.textOnAccent,
-                        ),
-                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        ClarityIconView(icon = ClarityIcon.DocWhiteboard, size = 16.dp, tint = colors.textOnAccent)
-                        Spacer(Modifier.width(8.dp))
-                        Text(text = ClarityStrings.feedOpenWhiteboard, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
+                    )
                 }
                 docTarget != null && docTarget.kind in setOf(
                     DocumentKind.OFFICE_TEXT,
@@ -682,104 +684,92 @@ private fun ActivityDetailCard(
                         DocumentKind.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
                         else -> ClarityIcon.DocOfficeText
                     }
-                    Button(
+                    val isPrimary = !primaryUsed
+                    primaryUsed = true
+                    ActivityDetailActionButton(
+                        label = ClarityStrings.officeOpenDocument,
+                        icon = officeIcon,
+                        isPrimary = isPrimary,
                         onClick = { onOpenDocument(docTarget) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.textOnAccent,
-                        ),
-                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        ClarityIconView(icon = officeIcon, size = 16.dp, tint = colors.textOnAccent)
-                        Spacer(Modifier.width(8.dp))
-                        Text(text = ClarityStrings.officeOpenDocument, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
+                    )
                 }
                 docTarget != null && docTarget.kind == DocumentKind.PDF -> {
-                    Button(
+                    val isPrimary = !primaryUsed
+                    primaryUsed = true
+                    ActivityDetailActionButton(
+                        label = ClarityStrings.pdfOpenDocument,
+                        icon = ClarityIcon.ComposerFile,
+                        isPrimary = isPrimary,
                         onClick = { onOpenDocument(docTarget) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.textOnAccent,
-                        ),
-                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        ClarityIconView(icon = ClarityIcon.ComposerFile, size = 16.dp, tint = colors.textOnAccent)
-                        Spacer(Modifier.width(8.dp))
-                        Text(text = ClarityStrings.pdfOpenDocument, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
+                    )
                 }
                 chatRoomId != null -> {
-                    Button(
+                    val isPrimary = !primaryUsed
+                    primaryUsed = true
+                    ActivityDetailActionButton(
+                        label = ClarityStrings.feedOpenChat,
+                        icon = ClarityIcon.NavChats,
+                        isPrimary = isPrimary,
                         onClick = { onOpenChat(chatRoomId) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.textOnAccent,
-                        ),
-                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        ClarityIconView(icon = ClarityIcon.NavChats, size = 16.dp, tint = colors.textOnAccent)
-                        Spacer(Modifier.width(8.dp))
-                        Text(text = ClarityStrings.feedOpenChat, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
+                    )
                 }
             }
 
             // Primary Space Navigation: `Open in <Space>` — filled when no item action applies, tonal otherwise!
             if (targetSpaceId != null) {
-                if (!hasItemAction) {
-                    Button(
-                        onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = colors.textOnAccent,
-                        ),
-                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.textOnAccent)
-                        Spacer(Modifier.width(6.dp))
-                        Text(text = openInSpaceLabel, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
-                } else {
-                    Button(
-                        onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.surfaceSelected,
-                            contentColor = colors.accentText,
-                        ),
-                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(ClarityRadius.r10.dp)),
-                    ) {
-                        ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.accentText)
-                        Spacer(Modifier.width(6.dp))
-                        Text(text = openInSpaceLabel, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
-                    }
-                }
+                val isPrimary = !hasItemAction && !primaryUsed
+                ActivityDetailActionButton(
+                    label = openInSpaceLabel,
+                    icon = ClarityIcon.NavSpaces,
+                    isPrimary = isPrimary,
+                    onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
+                )
             }
         }
     }
 }
 
-internal fun notificationKindLabel(item: FfiAlkemioNotificationItem): String = when {
-    item.documentTarget?.kind == DocumentKind.MEMO -> ClarityStrings.feedKindMemo
-    item.documentTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
-    item.documentTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
-    item.documentTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
-    item.documentTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
-    item.documentTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityStrings.officeTypeText
-    item.documentTarget?.kind == DocumentKind.PDF -> ClarityStrings.pdfKindLabel
-    item.kind.contains("mention", ignoreCase = true) -> ClarityStrings.feedKindMention
-    item.kind.contains("invit", ignoreCase = true) -> ClarityStrings.feedKindInvitation
-    item.kind.contains("comment", ignoreCase = true) -> ClarityStrings.spacesComments
-    item.kind.contains("reply", ignoreCase = true) -> ClarityStrings.spacesComments
-    item.kind.contains("post", ignoreCase = true) -> ClarityStrings.spacesScopePosts
-    else -> ClarityStrings.feedKindUpdate
+@Composable
+private fun ActivityDetailActionButton(
+    label: String,
+    icon: ClarityIcon,
+    isPrimary: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val shape = RoundedCornerShape(ClarityRadius.r10.dp)
+    if (isPrimary) {
+        Button(
+            onClick = onClick,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.accent,
+                contentColor = colors.textOnAccent,
+            ),
+            shape = shape,
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            ClarityIconView(icon = icon, size = 15.dp, tint = colors.textOnAccent)
+            Spacer(Modifier.width(6.dp))
+            Text(text = label, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+        }
+    } else {
+        Button(
+            onClick = onClick,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.surfaceSelected,
+                contentColor = colors.accentText,
+            ),
+            shape = shape,
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .border(1.dp, colors.accent.copy(alpha = 0.45f), shape),
+        ) {
+            ClarityIconView(icon = icon, size = 15.dp, tint = colors.accentText)
+            Spacer(Modifier.width(6.dp))
+            Text(text = label, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+        }
+    }
 }
 
 internal fun isSafeHttpUrl(raw: String?): Boolean {

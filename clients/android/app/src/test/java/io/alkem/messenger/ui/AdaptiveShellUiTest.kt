@@ -274,4 +274,45 @@ class AdaptiveShellUiTest {
         assertEquals(1, store.uiState.value.stagedAttachments.size)
         assertEquals("video/quicktime", store.uiState.value.stagedAttachments.first().mimeType)
     }
+
+    @Test
+    fun portraitTabletCanReachSwitcherAndShrinkFromDockedMemoExpandsCleanly() {
+        val store = createDemoStore("tablet-space-docked-memo")
+        var widthDp by mutableIntStateOf(1280)
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = widthDp)
+        }
+        composeRule.waitForIdle()
+        assertEquals("doc-memo-policy", store.uiState.value.dockedSpaceMemoId)
+
+        // Rotating from landscape (1280 dp) to portrait tablet (768 dp) promotes docked Memo cleanly (B4)
+        widthDp = 768
+        composeRule.waitForIdle()
+        assertNull("Docked memo must not stay orphaned below 900 dp", store.uiState.value.dockedSpaceMemoId)
+        assertEquals("doc-memo-policy", store.uiState.value.activePhoneMemoId)
+
+        // Close full-screen memo -> Portrait tablet Switcher must be reachable (B2)
+        store.closeMemoDocument("doc-memo-policy")
+        store.setTabletSpacesSwitcherVisible(true)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(ClarityStrings.spacesContinueWorking.uppercase()).assertIsDisplayed()
+    }
+
+    @Test
+    fun tabletBackExitsActivityQueueCleanly() {
+        val store = createDemoStore("tablet-activity-grouped")
+        var triggerBack: (() -> Unit)? = null
+        composeRule.setContent {
+            val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            triggerBack = { backDispatcher?.onBackPressed() }
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        assertTrue(store.uiState.value.activityQueueActive)
+
+        // System Back exits Queue cleanly (B6)
+        composeRule.runOnUiThread { triggerBack?.invoke() }
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.activityQueueActive)
+    }
 }

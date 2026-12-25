@@ -342,10 +342,10 @@ private fun SignedInAdaptiveWorkspace(
         }
     }
 
-    // Tear down any Tablet docked Memo split view cleanly if the window shrinks to compact width.
-    LaunchedEffect(breakpoint.isCompact, uiState.dockedSpaceMemoId) {
-        if (breakpoint.isCompact && uiState.dockedSpaceMemoId != null) {
-            store.closeDockedSpaceMemo()
+    // Promote any Tablet docked Memo cleanly to full-screen if the window shrinks below 900 dp (B4).
+    LaunchedEffect(breakpoint.isCompact, totalWidthDp, uiState.dockedSpaceMemoId) {
+        if ((breakpoint.isCompact || totalWidthDp < 900.dp) && uiState.dockedSpaceMemoId != null) {
+            store.expandDockedSpaceMemo()
         }
     }
 
@@ -440,7 +440,10 @@ private fun SignedInAdaptiveWorkspace(
                     isInPushedSpace && uiState.activeSpacePost != null -> store.closeSpacePost()
                     isInPushedSpace -> store.clearSpaceLens()
                     isInPushedChat -> store.deselectRoom()
-                    isInPushedActivityDetail -> store.clearNotificationSelection()
+                    isInPushedActivityDetail -> {
+                        if (uiState.activityQueueActive) store.exitActivityQueue()
+                        store.clearNotificationSelection()
+                    }
                     uiState.showActivityEarlierScreen -> store.setActivityEarlierScreenVisible(false)
                     uiState.activeCompactTab != MobileRootTab.Chats -> store.selectCompactTab(MobileRootTab.Chats)
                 }
@@ -664,8 +667,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onOpenSpaceTarget = { sId, pId, nId ->
                                             store.openNotificationSpaceTarget(sId, pId, nId)
                                         },
-                                        onQueueNext = { store.nextActivityQueueItem() },
-                                        onQueueDone = { store.completeCurrentActivityQueueItem() },
+                                        onStepQueue = { store.stepActivityQueue() },
                                         onExitQueue = { store.exitActivityQueue() },
                                     )
                                 } else {
@@ -684,6 +686,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onSelectNotification = { store.selectNotification(it) },
                                         onOpenNotification = { openNotificationTarget(it) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                        onToggleRead = { store.toggleNotificationRead(it) },
                                         onRespondInvitation = { reqId, ev, nId ->
                                             store.respondToMembershipRequest(reqId, ev, nId)
                                         },
@@ -692,6 +695,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onStartQueue = { store.startActivityQueue() },
                                         onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
                                         onMarkGroupRead = { store.markActivityGroupRead(it) },
+                                        onReachedFinishLine = { store.markBriefingReachedFinishLine() },
                                     )
                                 }
                             }
@@ -767,14 +771,26 @@ private fun SignedInAdaptiveWorkspace(
         } else {
             // Medium (600–1099 dp) & Wide (>= 1100 dp) Tablet Workspace (ADR-0016 section-owned Column 3)
             val isMasterDetailActivity = breakpoint.usesMasterDetailActivity(totalWidthDp)
+            val isLandscapeTablet = totalWidthDp >= 900.dp
 
             BackHandler(
                 enabled = (!uiState.showTabletActivityFeed && uiState.inspectorMode != InspectorMode.None) ||
-                    (uiState.showTabletActivityFeed && uiState.selectedNotificationId != null),
+                    (uiState.showTabletActivityFeed && (uiState.activityQueueActive || uiState.showActivityEarlierScreen || uiState.selectedNotificationId != null)) ||
+                    (uiState.showTabletSpaces && (uiState.reviewModeActive || uiState.showTabletSpacesSwitcher || (!isLandscapeTablet && uiState.activeSpacePost != null))),
             ) {
                 when {
+                    uiState.showTabletActivityFeed && uiState.activityQueueActive ->
+                        store.exitActivityQueue()
+                    uiState.showTabletActivityFeed && uiState.showActivityEarlierScreen ->
+                        store.setActivityEarlierScreenVisible(false)
                     uiState.showTabletActivityFeed && uiState.selectedNotificationId != null ->
                         store.clearNotificationSelection()
+                    uiState.showTabletSpaces && uiState.reviewModeActive ->
+                        store.setReviewModeActive(false)
+                    uiState.showTabletSpaces && uiState.showTabletSpacesSwitcher ->
+                        store.setTabletSpacesSwitcherVisible(false)
+                    uiState.showTabletSpaces && !isLandscapeTablet && uiState.activeSpacePost != null ->
+                        store.closeSpacePost()
                     uiState.inspectorMode != InspectorMode.None ->
                         store.setInspectorMode(InspectorMode.None)
                 }
@@ -853,11 +869,46 @@ private fun SignedInAdaptiveWorkspace(
                                     }
                                 }
                                 event.key == Key.Escape && !event.isCtrlPressed -> {
-                                    if (uiState.selectedNotificationId != null) {
-                                        store.clearNotificationSelection()
-                                        return@onPreviewKeyEvent true
+                                    when {
+                                        uiState.activityQueueActive -> {
+                                            store.exitActivityQueue()
+                                            return@onPreviewKeyEvent true
+                                        }
+                                        uiState.showActivityEarlierScreen -> {
+                                            store.setActivityEarlierScreenVisible(false)
+                                            return@onPreviewKeyEvent true
+                                        }
+                                        uiState.selectedNotificationId != null -> {
+                                            store.clearNotificationSelection()
+                                            return@onPreviewKeyEvent true
+                                        }
                                     }
                                 }
+                            }
+                        }
+
+                        // Spaces Review Mode hardware keyboard shortcuts (`J`/`K` step responses, `Esc` exit; §3.2, Opus #10)
+                        val reviewShortcutsActive = uiState.showTabletSpaces &&
+                            uiState.reviewModeActive &&
+                            !uiState.showQuickSwitcher &&
+                            !uiState.showTabletSettingsDialog &&
+                            uiState.activeCall?.stageExpanded != true
+                        if (reviewShortcutsActive && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && !event.isShiftPressed) {
+                            when (event.key) {
+                                Key.J, Key.DirectionDown -> {
+                                    val maxIdx = (uiState.reviewModeResponses.size - 1).coerceAtLeast(0)
+                                    store.selectReviewResponse((uiState.activeResponseIndex + 1).coerceAtMost(maxIdx))
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.K, Key.DirectionUp -> {
+                                    store.selectReviewResponse((uiState.activeResponseIndex - 1).coerceAtLeast(0))
+                                    return@onPreviewKeyEvent true
+                                }
+                                Key.Escape -> {
+                                    store.setReviewModeActive(false)
+                                    return@onPreviewKeyEvent true
+                                }
+                                else -> Unit
                             }
                         }
                         false
@@ -895,6 +946,10 @@ private fun SignedInAdaptiveWorkspace(
                                 // and can be toggled in the sidebar only while keeping the current Reader open!
                                 val dockedMemo = uiState.dockedSpaceMemoId?.let { uiState.openMemos[it] }
                                 val activeSpacePost = uiState.activeSpacePost ?: uiState.filteredSpacePosts.firstOrNull()
+                                val memoOwnerPost = uiState.dockedSpaceMemoOwnerId?.let { ownerId ->
+                                    uiState.spacePosts.firstOrNull { it.id == ownerId }
+                                        ?: uiState.reviewModeResponses.firstOrNull { it.id == ownerId }
+                                } ?: activeSpacePost
                                 val openDiscussion = uiState.activeDiscussion?.takeIf {
                                     it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
                                 }
@@ -940,33 +995,62 @@ private fun SignedInAdaptiveWorkspace(
                                             isTablet = isTabletDevice,
                                         )
                                     },
-                                    onDockMemo = { doc ->
-                                        store.toggleDockSpaceMemo(
-                                            documentId = doc.id,
-                                            title = doc.title,
-                                            browserUrl = doc.url,
-                                        )
+                                    onDockMemo = if (isLandscapeTablet) {
+                                        { doc ->
+                                            val ownerId = uiState.spacePosts.firstOrNull { it.document?.id == doc.id }?.id
+                                                ?: uiState.reviewModeResponses.firstOrNull { it.document?.id == doc.id }?.id
+                                                ?: activeSpacePost?.id
+                                            store.toggleDockSpaceMemo(
+                                                documentId = doc.id,
+                                                title = doc.title,
+                                                browserUrl = doc.url,
+                                                ownerPostId = ownerId,
+                                            )
+                                        }
+                                    } else {
+                                        null
                                     },
                                     dockedMemoContent = if (dockedMemo != null) {
-                                        { mod ->
+                                        { mod, isOverlayDiscussionOpen, onToggleOverlayDiscussion ->
                                             MemoEditorScreen(
                                                 memo = dockedMemo,
                                                 store = store,
                                                 isTablet = true,
                                                 isDocked = true,
                                                 discussionCount = openDiscussion?.timeline?.size
-                                                    ?: activeSpacePost?.room?.messageCount?.toInt(),
-                                                isDiscussionVisible = openDiscussion != null,
+                                                    ?: memoOwnerPost?.room?.messageCount?.toInt(),
+                                                isDiscussionVisible = if (onToggleOverlayDiscussion != null) {
+                                                    isOverlayDiscussionOpen
+                                                } else {
+                                                    openDiscussion != null
+                                                },
                                                 onToggleDiscussion = {
-                                                    if (openDiscussion != null) {
+                                                    if (onToggleOverlayDiscussion != null) {
+                                                        if (openDiscussion == null) {
+                                                            val room = memoOwnerPost?.room
+                                                            if (room != null) {
+                                                                store.openDiscussionRoom(
+                                                                    roomId = room.id,
+                                                                    kind = room.kind,
+                                                                    title = memoOwnerPost.title,
+                                                                    canSend = room.canCreateMessage,
+                                                                    canReact = room.canReact,
+                                                                    openPhoneSheet = false,
+                                                                    ownerTag = "post",
+                                                                )
+                                                            }
+                                                        } else {
+                                                            onToggleOverlayDiscussion()
+                                                        }
+                                                    } else if (openDiscussion != null) {
                                                         store.closeDiscussionRoom()
                                                     } else {
-                                                        val room = activeSpacePost?.room
+                                                        val room = memoOwnerPost?.room
                                                         if (room != null) {
                                                             store.openDiscussionRoom(
                                                                 roomId = room.id,
                                                                 kind = room.kind,
-                                                                title = activeSpacePost.title,
+                                                                title = memoOwnerPost.title,
                                                                 canSend = room.canCreateMessage,
                                                                 canReact = room.canReact,
                                                                 openPhoneSheet = false,
@@ -1012,8 +1096,8 @@ private fun SignedInAdaptiveWorkspace(
                                                 title = post.title,
                                                 canSend = room.canCreateMessage,
                                                 canReact = room.canReact,
-                                                openPhoneSheet = false,
-                                                ownerTag = "post",
+                                                openPhoneSheet = !isLandscapeTablet,
+                                                ownerTag = if (uiState.reviewModeActive) "response" else "post",
                                             )
                                         }
                                     },
@@ -1023,7 +1107,7 @@ private fun SignedInAdaptiveWorkspace(
                                             roomId = post.room?.id,
                                             kind = post.room?.kind ?: FfiRoomKind.COMMENTS,
                                             title = post.title,
-                                            openPhoneSheet = false,
+                                            openPhoneSheet = !isLandscapeTablet,
                                         )
                                     },
                                     onCloseDiscussion = { store.closeDiscussionRoom() },
@@ -1079,7 +1163,11 @@ private fun SignedInAdaptiveWorkspace(
                                             color = colors.textPrimary,
                                         )
                                         Text(
-                                            text = ClarityStrings.spacesAllMySpaces,
+                                            text = if (uiState.pinnedSpaces.isNotEmpty()) {
+                                                ClarityStrings.spacesOtherSpaces
+                                            } else {
+                                                ClarityStrings.spacesAllMySpaces
+                                            },
                                             style = ClarityTheme.typography.secondary,
                                             color = colors.textSecondary,
                                         )
@@ -1109,6 +1197,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onSelectNotification = { store.selectNotification(it) },
                                         onOpenNotification = { openNotificationTarget(it) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                        onToggleRead = { store.toggleNotificationRead(it) },
                                         onRespondInvitation = { reqId, ev, nId ->
                                             store.respondToMembershipRequest(reqId, ev, nId)
                                         },
@@ -1117,6 +1206,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onStartQueue = { store.startActivityQueue() },
                                         onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
                                         onMarkGroupRead = { store.markActivityGroupRead(it) },
+                                        onReachedFinishLine = { store.markBriefingReachedFinishLine() },
                                     )
                                 }
 
@@ -1152,8 +1242,7 @@ private fun SignedInAdaptiveWorkspace(
                                     onOpenSpaceTarget = { sId, pId, nId ->
                                         store.openNotificationSpaceTarget(sId, pId, nId)
                                     },
-                                    onQueueNext = { store.nextActivityQueueItem() },
-                                    onQueueDone = { store.completeCurrentActivityQueueItem() },
+                                    onStepQueue = { store.stepActivityQueue() },
                                     onExitQueue = { store.exitActivityQueue() },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
@@ -1198,6 +1287,7 @@ private fun SignedInAdaptiveWorkspace(
                                     onSelectNotification = { store.selectNotification(it) },
                                     onOpenNotification = { openNotificationTarget(it) },
                                     onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    onToggleRead = { store.toggleNotificationRead(it) },
                                     onRespondInvitation = { reqId, ev, nId ->
                                         store.respondToMembershipRequest(reqId, ev, nId)
                                     },
@@ -1206,6 +1296,7 @@ private fun SignedInAdaptiveWorkspace(
                                     onStartQueue = { store.startActivityQueue() },
                                     onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
                                     onMarkGroupRead = { store.markActivityGroupRead(it) },
+                                    onReachedFinishLine = { store.markBriefingReachedFinishLine() },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
                             }
@@ -1337,7 +1428,10 @@ private fun SignedInAdaptiveWorkspace(
                             uiState = uiState,
                             showBackButton = true,
                             resolveChatRoomId = { store.resolveNotificationChatRoomId(it) },
-                            onBack = { store.clearNotificationSelection() },
+                            onBack = {
+                                if (uiState.activityQueueActive) store.exitActivityQueue()
+                                store.clearNotificationSelection()
+                            },
                             onOpenDocument = { target, notifId ->
                                 store.markAlkemioNotificationRead(notifId)
                                 openDocumentTarget(target)
@@ -1352,6 +1446,19 @@ private fun SignedInAdaptiveWorkspace(
                             onOpenLink = handleOpenLink,
                             onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
                             onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                            onRespondInvitation = { reqId, ev, nId ->
+                                store.respondToMembershipRequest(reqId, ev, nId)
+                            },
+                            onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                            onSubmitPollVote = { store.submitPollVote(it) },
+                            onOpenCommentContext = { rId, mId, title, nId ->
+                                store.openNotificationCommentContext(rId, mId, title, nId)
+                            },
+                            onOpenSpaceTarget = { sId, pId, nId ->
+                                store.openNotificationSpaceTarget(sId, pId, nId)
+                            },
+                            onStepQueue = { store.stepActivityQueue() },
+                            onExitQueue = { store.exitActivityQueue() },
                             modifier = Modifier
                                 .align(Alignment.CenterEnd)
                                 .width((totalWidthDp * 0.78f).coerceIn(380.dp, 560.dp))

@@ -1451,7 +1451,7 @@ class AlkemioStoreTest {
         val md = store.memoExportMarkdown("doc-memo-policy")
         assertTrue(md.contains("[Mobile] "))
 
-        store.memoSetFindQuery("doc-memo-policy", "Clarity")
+        store.memoSetFindQuery("doc-memo-policy", "Telemetry")
         assertTrue(store.memoFindNext("doc-memo-policy") >= 0)
 
         store.closeMemoDocument("doc-memo-policy")
@@ -5938,8 +5938,169 @@ class AlkemioStoreTest {
         store.clearDiscussionQuote()
         assertNull(store.uiState.value.activeDiscussion?.quotedExcerpt)
 
-        // Demo fixtures must contain realistic domain text (no build command jargon)
+        // Demo fixtures must contain realistic domain text (no build command jargon or real personal names)
         val memoText = (DemoFixtureFactory.sampleMemoSnapshot().segments.first() as uniffi.alkemio_ffi.MemoSegment.Flow).flow.text
         assertFalse(memoText.contains("./gradlew"))
+        assertFalse(memoText.contains("Anton", ignoreCase = true))
+    }
+
+    @Test
+    fun activityQueueAnchoringDoesNotSkipAfterResolvingAndDoneDoesNotMarkSkippedItemsRead() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+
+        val initialQueue = store.uiState.value.activityBriefing.needsYouQueue
+        assertTrue("Expected at least 2 Needs you items in fixture queue", initialQueue.size >= 2)
+        val itemA = initialQueue[0]
+        val itemB = initialQueue[1]
+
+        // 1. Start queue -> anchored on itemA (`1 / N`)
+        store.startActivityQueue()
+        assertTrue(store.uiState.value.activityQueueActive)
+        assertEquals(itemA.id, store.uiState.value.selectedNotificationId)
+        assertEquals(1 to initialQueue.size, store.uiState.value.activeActivityQueueProgress)
+
+        // 2. Resolving itemA (e.g., marking read) removes it from queue; stepping Next must land on itemB (NOT skip itemB!)
+        store.markAlkemioNotificationRead(itemA.id)
+        advanceUntilIdle()
+        store.stepActivityQueue()
+        assertEquals(
+            "Stepping Next after resolving A must land on B without skipping it",
+            itemB.id,
+            store.uiState.value.selectedNotificationId,
+        )
+
+        // 3. Re-test skipping: reset notifications so we have >= 2 unread items again
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+        val freshQueue = store.uiState.value.activityBriefing.needsYouQueue
+        assertTrue(freshQueue.size >= 2)
+        val firstId = freshQueue.first().id
+        val lastId = freshQueue.last().id
+
+        store.startActivityQueue()
+        // Step through to the last item without resolving earlier items
+        repeat(freshQueue.size - 1) {
+            store.stepActivityQueue()
+        }
+        assertEquals(lastId, store.uiState.value.selectedNotificationId)
+        assertTrue(store.uiState.value.isOnLastActivityQueueItem)
+
+        // Tapping Done on the last item exits cleanly AND must NEVER mark the skipped first item read!
+        store.stepActivityQueue()
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.activityQueueActive)
+        val firstAfterDone = store.uiState.value.alkemioNotifications.first { it.id == firstId }
+        assertFalse("Skipped queue item must remain unread when finishing queue on last item", firstAfterDone.isRead)
+
+        // 4. Resolving the LAST item while on it: stepping Done exits cleanly instead of getting stuck on null
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+        store.startActivityQueue()
+        val q2 = store.uiState.value.activityBriefing.needsYouQueue
+        repeat(q2.size - 1) { store.stepActivityQueue() }
+        val lastItemId = q2.last().id
+        store.markAlkemioNotificationRead(lastItemId)
+        advanceUntilIdle()
+        store.stepActivityQueue()
+        assertFalse("Done after resolving last item must exit queue cleanly", store.uiState.value.activityQueueActive)
+    }
+
+    @Test
+    fun round2SpacesReviewFollowsResponseDiscussionMemoOwnerAndFixturePrivacy() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Selecting a Space then re-selecting the SAME Space dismisses Switcher without resetting post/review state (Opus #11)
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        val callout = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
+        store.openSpacePost(callout, enterReviewMode = true)
+        advanceUntilIdle()
+        // Open Discussion on response 0 (Rotterdam) -> switching to response 1 (Utrecht) MUST follow response room & title!
+        val resp0 = store.uiState.value.reviewModeResponses[0]
+        val resp1 = store.uiState.value.reviewModeResponses[1]
+        store.openDiscussionRoom(
+            roomId = resp0.room!!.id,
+            kind = resp0.room!!.kind,
+            title = resp0.title,
+            canSend = true,
+            canReact = true,
+            openPhoneSheet = false,
+            ownerTag = "response",
+        )
+        advanceUntilIdle()
+        assertEquals("room-resp-rotterdam", store.uiState.value.activeDiscussion?.roomId)
+        assertEquals(resp0.title, store.uiState.value.activeDiscussion?.title)
+
+        store.selectReviewResponse(1)
+        advanceUntilIdle()
+        assertEquals("room-resp-utrecht", store.uiState.value.activeDiscussion?.roomId)
+        assertEquals(resp1.title, store.uiState.value.activeDiscussion?.title)
+
+        // Re-selecting the active Space keeps Review Mode & activePost intact
+        store.setTabletSpacesSwitcherVisible(true)
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.showTabletSpacesSwitcher)
+        assertTrue(store.uiState.value.reviewModeActive)
+        assertEquals(callout.id, store.uiState.value.activeSpacePost?.id)
+
+        // 2. Docked Memo tracks explicit ownerPostId and expandDockedSpaceMemo transfers cleanly
+        store.dockSpaceMemo(
+            documentId = "doc-memo-policy",
+            title = "Climate Lab Policy Sprint",
+            ownerPostId = "post-doc-memo-1",
+        )
+        advanceUntilIdle()
+        assertEquals("post-doc-memo-1", store.uiState.value.dockedSpaceMemoOwnerId)
+        store.expandDockedSpaceMemo()
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+        assertNull(store.uiState.value.dockedSpaceMemoOwnerId)
+        assertEquals("doc-memo-policy", store.uiState.value.activePhoneMemoId)
+
+        // 3. Earlier screen resets when navigating away from Activity (Opus #2)
+        store.selectCompactTab(MobileRootTab.Activity)
+        store.setActivityEarlierScreenVisible(true)
+        assertTrue(store.uiState.value.showActivityEarlierScreen)
+        store.selectCompactTab(MobileRootTab.Chats)
+        assertFalse(store.uiState.value.showActivityEarlierScreen)
+
+        // 4. Dynamic `Since …` helper + Peek quote stripper (`ui-qa #2`) + Privacy hygiene
+        val nowMs = 1_776_000_000_000L
+        assertEquals(ClarityStrings.activitySinceYesterday, formatActivitySinceLabel(null, nowMs))
+        assertEquals(ClarityStrings.activitySinceThisMorning, formatActivitySinceLabel(nowMs - 60_000L, nowMs))
+        assertEquals(
+            "Estimated 18-month grid payback once off-peak tariff kicks in.",
+            io.alkem.messenger.ui.spaces.formatDiscussionPeekExcerpt(
+                "> Corridor charging timeline\nEstimated 18-month grid payback once off-peak tariff kicks in.",
+            ),
+        )
+        val memoDump = DemoFixtureFactory.sampleMemoSnapshot().toString()
+        assertFalse("Demo memo snapshot must not contain personal name", memoDump.contains("Anton", ignoreCase = true))
+        assertFalse("Demo memo snapshot must not contain build commands", memoDump.contains("./gradlew", ignoreCase = true))
+        assertTrue(DemoFixtureFactory.groupedActivityNotifications().none { it.title.startsWith("Poll · ") || it.title.startsWith("Invitation · ") })
     }
 }

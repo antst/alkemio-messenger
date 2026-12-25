@@ -30,11 +30,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,14 +51,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import io.alkem.messenger.core.ActivityBriefingGroupView
 import io.alkem.messenger.core.ActivityFeedFilter
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.formatActivityGroupReason
+import io.alkem.messenger.core.formatActivitySinceLabel
 import io.alkem.messenger.core.formatActivitySinceSubtitle
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
@@ -79,6 +87,7 @@ import uniffi.alkemio_ffi.FfiPostItem
  * - Finish line: `✓ That's everything`, followed by one quiet line `Still open (n) · Earlier ›`.
  * - Phone thumb-zone `Next (n)` floating pill above tab bar; Tablet polls vote ONLY in detail pane.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ActivityFeedScreen(
     uiState: AlkemioUiState,
@@ -95,12 +104,14 @@ fun ActivityFeedScreen(
     onSelectNotification: (String) -> Unit,
     onOpenNotification: (FfiAlkemioNotificationItem) -> Unit,
     onMarkAllRead: () -> Unit,
+    onToggleRead: (String) -> Unit = {},
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit = { _, _, _ -> },
     onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
     onSubmitPollVote: (postId: String) -> Unit = {},
     onStartQueue: () -> Unit = {},
     onToggleGroupExpanded: (groupId: String) -> Unit = {},
     onMarkGroupRead: (itemIds: List<String>) -> Unit = {},
+    onReachedFinishLine: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -133,7 +144,7 @@ fun ActivityFeedScreen(
                         .size(48.dp)
                         .clip(CircleShape)
                         .clickable { onSetEarlierScreenVisible(false) }
-                        .semantics { contentDescription = "Back" },
+                        .semantics { contentDescription = ClarityStrings.spacesCmdJourneyBack },
                 ) {
                     ClarityIconView(
                         icon = ClarityIcon.ActionChevronLeft,
@@ -178,6 +189,7 @@ fun ActivityFeedScreen(
                             onRespondInvitation = onRespondInvitation,
                             onToggleGroupExpanded = onToggleGroupExpanded,
                             onMarkGroupRead = onMarkGroupRead,
+                            onToggleRead = onToggleRead,
                         )
                     }
                 }
@@ -209,7 +221,10 @@ fun ActivityFeedScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = formatActivitySinceSubtitle(summary.distinctSpaceCount),
+                        text = formatActivitySinceSubtitle(
+                            distinctSpaceCount = summary.distinctSpaceCount,
+                            sinceLabel = formatActivitySinceLabel(uiState.lastBriefingCaughtUpMs),
+                        ),
                         style = type.caption,
                         color = colors.textSecondary,
                         maxLines = 1,
@@ -228,7 +243,7 @@ fun ActivityFeedScreen(
                                 onSearchQueryChanged("")
                             }
                         }
-                        .semantics { contentDescription = "Search" },
+                        .semantics { contentDescription = ClarityStrings.inspectorSearch },
                 ) {
                     ClarityIconView(
                         icon = ClarityIcon.ActionSearch,
@@ -416,7 +431,14 @@ fun ActivityFeedScreen(
 
             HorizontalDivider(color = colors.separator)
 
-            // Feed Body
+            // Feed Body with Pull-to-Refresh (§3.4, B7)
+            PullToRefreshBox(
+                isRefreshing = uiState.isLoadingAlkemioNotifications && displayedItems.isNotEmpty(),
+                onRefresh = onRefresh,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
             when {
                 !uiState.alkemioNotificationsError.isNullOrBlank() && displayedItems.isEmpty() -> {
                     Box(
@@ -495,39 +517,7 @@ fun ActivityFeedScreen(
                     ) {
                         if (briefing.needsYouGroups.isNotEmpty()) {
                             item(key = "section-needs-you") {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                                ) {
-                                    Text(
-                                        text = ClarityStrings.activityNeedsYou.uppercase(),
-                                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.accentText,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    // Tablet keeps queue trigger in section header; Phone places `Next (n)` in bottom-right thumb zone (§3.1 #1)
-                                    if (!isCompact) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                                .clickable(onClick = onStartQueue),
-                                        ) {
-                                            Text(
-                                                text = "${ClarityStrings.activityQueueNext} (${summary.needsYouBadgeCount})",
-                                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                                color = colors.textOnAccent,
-                                                modifier = Modifier
-                                                    .clip(CircleShape)
-                                                    .background(colors.accent)
-                                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                            )
-                                        }
-                                    }
-                                }
+                                BriefingSectionLabel(label = ClarityStrings.activityNeedsYou)
                             }
                             items(items = briefing.needsYouGroups, key = { "ny-${it.groupId}" }) { groupView ->
                                 BriefingGroupOrRow(
@@ -544,6 +534,7 @@ fun ActivityFeedScreen(
                                     onSubmitPollVote = onSubmitPollVote,
                                     onToggleGroupExpanded = onToggleGroupExpanded,
                                     onMarkGroupRead = onMarkGroupRead,
+                                    onToggleRead = onToggleRead,
                                 )
                             }
                         }
@@ -564,12 +555,16 @@ fun ActivityFeedScreen(
                                     onRespondInvitation = onRespondInvitation,
                                     onToggleGroupExpanded = onToggleGroupExpanded,
                                     onMarkGroupRead = onMarkGroupRead,
+                                    onToggleRead = onToggleRead,
                                 )
                             }
                         }
 
                         // Calm finite finish line: `✓ That's everything` (§3.4)
                         item(key = "divider-all-caught-up") {
+                            LaunchedEffect(Unit) {
+                                onReachedFinishLine()
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -674,6 +669,7 @@ fun ActivityFeedScreen(
                                     onRespondInvitation = onRespondInvitation,
                                     onToggleGroupExpanded = onToggleGroupExpanded,
                                     onMarkGroupRead = onMarkGroupRead,
+                                    onToggleRead = onToggleRead,
                                 )
                             }
                         }
@@ -701,6 +697,7 @@ fun ActivityFeedScreen(
                         }
                     }
                 }
+            }
             }
         }
 
@@ -764,10 +761,11 @@ private fun BriefingGroupOrRow(
     onSubmitPollVote: (postId: String) -> Unit = {},
     onToggleGroupExpanded: (String) -> Unit,
     onMarkGroupRead: (List<String>) -> Unit,
+    onToggleRead: (String) -> Unit = {},
 ) {
     if (!groupView.isGrouped) {
         BriefingNotificationRow(
-            item = groupView.primaryItem,
+            groupView = groupView,
             uiState = uiState,
             isCompact = isCompact,
             allowInlinePoll = allowInlinePoll,
@@ -777,6 +775,7 @@ private fun BriefingGroupOrRow(
             onRespondInvitation = onRespondInvitation,
             onTogglePollOption = onTogglePollOption,
             onSubmitPollVote = onSubmitPollVote,
+            onToggleRead = onToggleRead,
         )
         return
     }
@@ -792,7 +791,6 @@ private fun BriefingGroupOrRow(
     val cardBorder = if (hasSelectedChild && !isExpanded) colors.accent else colors.separator
     val secondaryInk = if (hasSelectedChild && !isExpanded) colors.textPrimary else colors.textSecondary
     val workTitle = group.targetTitle?.takeIf { it.isNotBlank() } ?: primary.title
-    val newCount = if (group.unreadCount > 0u) group.unreadCount else group.totalCount
     val spaceName = group.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() && !it.equals("Spaces", ignoreCase = true) }
     val reasonLine = formatActivityGroupReason(group, fallbackBody = primary.body)
     var showContextMenu by remember { mutableStateOf(false) }
@@ -823,26 +821,26 @@ private fun BriefingGroupOrRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                // Up to 3 overlapped avatars (+ `+N` chip) + unread dot
+                // Up to 3 gently overlapped avatars (+ `+N` chip) with primary on top so monograms never clip
                 Box {
                     val distinctItems = groupView.items.distinctBy { it.actorName ?: it.id }
                     val shown = distinctItems.take(3)
                     val extra = (distinctItems.size - 3).coerceAtLeast(0)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy((-10).dp),
+                        horizontalArrangement = Arrangement.spacedBy((-4).dp),
                     ) {
-                        shown.forEach { member ->
+                        shown.forEachIndexed { idx, member ->
                             Box(
                                 modifier = Modifier
+                                    .zIndex((shown.size - idx).toFloat())
                                     .clip(CircleShape)
-                                    .border(1.5.dp, cardBg, CircleShape)
-                                    .padding(1.dp),
+                                    .border(1.5.dp, cardBg, CircleShape),
                             ) {
                                 ClarityAvatar(
                                     monogram = member.actorAvatarMonogram,
                                     colorIndex = member.actorAvatarColorIndex,
-                                    size = 24.dp,
+                                    size = 26.dp,
                                     localImagePath = member.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                                     presenceBorderColor = cardBg,
                                 )
@@ -852,7 +850,7 @@ private fun BriefingGroupOrRow(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(24.dp)
+                                    .size(26.dp)
                                     .clip(CircleShape)
                                     .background(colors.surfaceRaised)
                                     .border(1.5.dp, cardBg, CircleShape),
@@ -869,6 +867,7 @@ private fun BriefingGroupOrRow(
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
+                                .zIndex(10f)
                                 .offset(x = (-1).dp, y = (-1).dp)
                                 .size(6.dp)
                                 .clip(CircleShape)
@@ -882,7 +881,7 @@ private fun BriefingGroupOrRow(
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    // Line 1: `<Work title>` (truncates before count!) + `· N new` + time
+                    // Line 1: `<Work title>` (truncates before count!) + `· N new` (strictly when unread > 0!) + time
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -902,15 +901,17 @@ private fun BriefingGroupOrRow(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            val countSuffix = ClarityStrings.activityGroupNewCount
-                                .substringAfter("{title}", " · {count} new")
-                                .replace("{count}", newCount.toString())
-                            Text(
-                                text = countSuffix,
-                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.accentText,
-                                maxLines = 1,
-                            )
+                            if (group.unreadCount > 0u) {
+                                val countSuffix = ClarityStrings.activityGroupNewCount
+                                    .substringAfter("{title}", " · {count} new")
+                                    .replace("{count}", group.unreadCount.toString())
+                                Text(
+                                    text = countSuffix,
+                                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.accentText,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                         Text(
                             text = formatCompactTimestamp(group.latestCreatedAtMs),
@@ -920,32 +921,36 @@ private fun BriefingGroupOrRow(
                         )
                     }
 
-                    // Line 2: `<Real Space name>` (<= 40% width) · `<reason>`
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        if (spaceName != null) {
-                            Text(
-                                text = spaceName,
-                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.accentText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = if (isCompact) 110.dp else 96.dp),
-                            )
-                            Text(text = "·", style = type.caption, color = secondaryInk)
-                        }
-                        Text(
-                            text = reasonLine,
-                            style = type.secondary,
-                            color = secondaryInk,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                    // Line 2: `<Real Space name>` · `<reason>` flowing cleanly across up to 2 lines so mentions never clip
+                    val clampedSpace = spaceName?.let { name ->
+                        if (name.length > 22) name.take(21).trimEnd() + "…" else name
                     }
+                    Text(
+                        text = buildAnnotatedString {
+                            if (clampedSpace != null) {
+                                withStyle(
+                                    SpanStyle(
+                                        color = if (hasSelectedChild && !isExpanded) colors.textPrimary else colors.accentText,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                ) {
+                                    append(clampedSpace)
+                                }
+                                if (reasonLine.isNotBlank()) {
+                                    withStyle(SpanStyle(color = secondaryInk)) {
+                                        append(" · ")
+                                    }
+                                }
+                            }
+                            withStyle(SpanStyle(color = secondaryInk)) {
+                                append(reasonLine)
+                            }
+                        },
+                        style = type.secondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
 
                 // Trailing chevron expands/collapses group (48 dp target; NO inline buttons on collapsed card!)
@@ -1016,8 +1021,9 @@ private fun BriefingGroupOrRow(
                             .removePrefix("$author replied:")
                             .removePrefix("$author commented:")
                             .trim()
+                        val timeText = formatCompactTimestamp(child.createdAtMs)
                         Row(
-                            verticalAlignment = Alignment.Top,
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1036,40 +1042,36 @@ private fun BriefingGroupOrRow(
                                 localImagePath = child.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                                 presenceBorderColor = if (childSelected) colors.surfaceSelected else cardBg,
                             )
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = colors.textPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    ) {
+                                        append(author)
+                                    }
+                                    withStyle(SpanStyle(color = colors.textSecondary)) {
+                                        append(" · ")
+                                        append(timeText)
+                                    }
+                                    if (excerpt.isNotEmpty()) {
+                                        withStyle(
+                                            SpanStyle(
+                                                color = if (childSelected) colors.textPrimary else colors.textSecondary,
+                                            ),
+                                        ) {
+                                            append(" · ")
+                                            append(excerpt)
+                                        }
+                                    }
+                                },
+                                style = type.secondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        text = author,
-                                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        text = formatCompactTimestamp(child.createdAtMs),
-                                        style = type.badge,
-                                        color = colors.textSecondary,
-                                        maxLines = 1,
-                                    )
-                                }
-                                if (excerpt.isNotEmpty()) {
-                                    Text(
-                                        text = excerpt,
-                                        style = type.secondary,
-                                        color = if (childSelected) colors.textPrimary else colors.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
+                            )
                         }
                     }
                     if (overflowCount > 0) {
@@ -1114,7 +1116,7 @@ private fun BriefingGroupOrRow(
 
 @Composable
 private fun BriefingNotificationRow(
-    item: FfiAlkemioNotificationItem,
+    groupView: ActivityBriefingGroupView,
     uiState: AlkemioUiState,
     isCompact: Boolean,
     allowInlinePoll: Boolean = false,
@@ -1124,7 +1126,10 @@ private fun BriefingNotificationRow(
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit,
     onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
     onSubmitPollVote: (postId: String) -> Unit = {},
+    onToggleRead: (String) -> Unit = {},
 ) {
+    val item = groupView.primaryItem
+    val reasonLine = formatActivityGroupReason(groupView.group, fallbackBody = item.body)
     val chatRoomId = resolveChatRoomId(item)
     val isSelectedRow = !isCompact && uiState.selectedNotificationId == item.id
     val inviteAction = uiState.activeInvitationActionFor(item)
@@ -1138,8 +1143,8 @@ private fun BriefingNotificationRow(
 
     NotificationCard(
         item = item,
+        reasonLine = reasonLine,
         isSelected = isSelectedRow,
-        isCompact = isCompact,
         avatarPath = item.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
         showInlineInviteActions = showInviteActions,
         isRespondingInvite = isResponding,
@@ -1162,6 +1167,7 @@ private fun BriefingNotificationRow(
         onSubmitPollVote = {
             if (inlinePollPost != null) onSubmitPollVote(inlinePollPost.id)
         },
+        onToggleRead = { onToggleRead(item.id) },
         onClick = {
             if (isCompact) {
                 if (item.documentTarget != null ||
@@ -1190,8 +1196,8 @@ private fun BriefingNotificationRow(
 @Composable
 private fun NotificationCard(
     item: FfiAlkemioNotificationItem,
+    reasonLine: String,
     isSelected: Boolean,
-    isCompact: Boolean,
     avatarPath: String?,
     showInlineInviteActions: Boolean = false,
     isRespondingInvite: Boolean = false,
@@ -1202,6 +1208,7 @@ private fun NotificationCard(
     isSubmittingPoll: Boolean = false,
     onTogglePollOption: (String) -> Unit = {},
     onSubmitPollVote: () -> Unit = {},
+    onToggleRead: () -> Unit = {},
     onClick: () -> Unit,
     onDoubleClick: () -> Unit,
 ) {
@@ -1213,7 +1220,9 @@ private fun NotificationCard(
     val secondaryInk = if (isSelected) colors.textPrimary else colors.textSecondary
     val subjectTitle = item.documentTarget?.title?.takeIf { it.isNotBlank() } ?: item.title
     val spaceName = item.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() && !it.equals("Spaces", ignoreCase = true) }
+    var showContextMenu by remember { mutableStateOf(false) }
 
+    Box(modifier = Modifier.fillMaxWidth()) {
     Row(
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1226,6 +1235,7 @@ private fun NotificationCard(
             .combinedClickable(
                 onClick = onClick,
                 onDoubleClick = onDoubleClick,
+                onLongClick = { showContextMenu = true },
             )
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
@@ -1277,35 +1287,37 @@ private fun NotificationCard(
                 )
             }
 
-            // Line 2: `<Real Space name>` (<= 40% width) · `<reason or excerpt>`
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (spaceName != null) {
-                    Text(
-                        text = spaceName,
-                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (isSelected) colors.textPrimary else colors.accentText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = if (isCompact) 115.dp else 100.dp),
-                    )
-                    if (item.body.isNotBlank()) {
-                        Text(text = "·", style = type.caption, color = secondaryInk)
-                    }
-                }
-                if (item.body.isNotBlank()) {
-                    Text(
-                        text = item.body,
-                        style = type.secondary,
-                        color = secondaryInk,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+            // Line 2: `<Real Space name>` · `<reason or excerpt>` flowing cleanly across up to 2 lines
+            val clampedSpace = spaceName?.let { name ->
+                if (name.length > 22) name.take(21).trimEnd() + "…" else name
+            }
+            if (clampedSpace != null || reasonLine.isNotBlank()) {
+                Text(
+                    text = buildAnnotatedString {
+                        if (clampedSpace != null) {
+                            withStyle(
+                                SpanStyle(
+                                    color = if (isSelected) colors.textPrimary else colors.accentText,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            ) {
+                                append(clampedSpace)
+                            }
+                            if (reasonLine.isNotBlank()) {
+                                withStyle(SpanStyle(color = secondaryInk)) {
+                                    append(" · ")
+                                }
+                            }
+                        }
+                        withStyle(SpanStyle(color = secondaryInk)) {
+                            append(reasonLine)
+                        }
+                    },
+                    style = type.secondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             if (showInlineInviteActions) {
@@ -1362,5 +1374,33 @@ private fun NotificationCard(
                 )
             }
         }
+    }
+
+    DropdownMenu(
+        expanded = showContextMenu,
+        onDismissRequest = { showContextMenu = false },
+        containerColor = colors.surfaceOverlay,
+    ) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = if (item.isRead) ClarityStrings.feedMarkUnread else ClarityStrings.feedMarkRead,
+                    style = type.bodySmall,
+                    color = colors.textPrimary,
+                )
+            },
+            leadingIcon = {
+                ClarityIconView(
+                    icon = if (item.isRead) ClarityIcon.NavActivity else ClarityIcon.ActionCheck,
+                    size = 15.dp,
+                    tint = colors.accentText,
+                )
+            },
+            onClick = {
+                showContextMenu = false
+                onToggleRead()
+            },
+        )
+    }
     }
 }

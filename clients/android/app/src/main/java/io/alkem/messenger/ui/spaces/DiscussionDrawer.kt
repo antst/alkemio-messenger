@@ -33,6 +33,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -70,114 +71,99 @@ import uniffi.alkemio_ffi.FfiTimelineItem
 private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.14f, 0.58f, 0.94f)
 
 /**
- * 3-step height Phone Discussion bottom sheet (`Peek` 72–96 dp without composer / `Half` / `Full`)
- * with matching `surfaceSidebar` container (zero white handle seam), `imePadding()` +
- * `navigationBarsPadding()` so the composer grows 1–5 lines cleanly and quotes render as a
- * removable 1-line chip (`docs/SPACES-UX-CONCEPT.md` §3.1 #9).
+ * Strips leading Markdown quote lines (`> ...`) so the 1-line peek preview shows the actual
+ * reply prose rather than raw quote syntax (`> Estimated...`).
  */
-@OptIn(ExperimentalMaterial3Api::class)
+internal fun formatDiscussionPeekExcerpt(bodyPlain: String): String {
+    val lines = bodyPlain.lines()
+    val nonQuote = lines
+        .dropWhile { it.trimStart().startsWith(">") }
+        .joinToString(" ") { it.trim() }
+        .trim()
+    if (nonQuote.isNotEmpty()) return nonQuote
+    return lines
+        .joinToString(" ") { it.trimStart().removePrefix(">").trim() }
+        .trim()
+}
+
+/**
+ * Unscrimmed 72–96 dp Peek Comments bar (`docs/SPACES-UX-CONCEPT.md` §3.1 #9):
+ * Shows discussion subject + latest cleaned excerpt with NO composer and NO grey scrim dimming
+ * the reader above. Dragging up or tapping transitions cleanly to Half height; dragging down dismisses.
+ */
 @Composable
-fun PhoneDiscussionBottomSheet(
+fun DiscussionPeekBar(
     discussion: ActiveDiscussionState,
-    mediaPathCache: Map<String, String>,
-    initialDetentIndex: Int = 1,
+    onExpand: () -> Unit,
     onDismiss: () -> Unit,
-    onOpenLink: (String) -> Unit = {},
-    onComposerTextChanged: (String) -> Unit,
-    onClearQuote: () -> Unit = {},
-    onSend: () -> Unit,
-    onToggleReaction: (FfiTimelineItem, String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
-    var detentIndex by remember(discussion.roomId, initialDetentIndex) {
-        mutableIntStateOf(initialDetentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex))
-    }
-    val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)]
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val density = LocalDensity.current
-    val stepThresholdPx = with(density) { 48.dp.toPx() }
-    val dismissThresholdPx = with(density) { 72.dp.toPx() }
-
-    fun stepDetentByDrag(totalDragY: Float) {
-        when {
-            totalDragY < -stepThresholdPx && detentIndex < PHONE_SHEET_HEIGHT_DETENTS.lastIndex -> {
-                detentIndex += 1
-            }
-            totalDragY > stepThresholdPx && detentIndex > 0 -> {
-                detentIndex -= 1
-            }
-            totalDragY > dismissThresholdPx && detentIndex == 0 -> {
-                onDismiss()
-            }
-        }
+    val stepThresholdPx = with(density) { 36.dp.toPx() }
+    val dismissThresholdPx = with(density) { 56.dp.toPx() }
+    val latest = discussion.timeline.lastOrNull()
+    val latestExcerpt = if (latest != null) {
+        val author = latest.senderName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson
+        val cleaned = formatDiscussionPeekExcerpt(latest.bodyPlain)
+        if (cleaned.isNotEmpty()) "$author: $cleaned" else author
+    } else if (discussion.isConnecting) {
+        ClarityStrings.spacesUpdatesConnecting
+    } else {
+        ClarityStrings.spacesEmptyList
     }
+    val shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.surfaceSidebar,
-        dragHandle = {
-            // Supports both vertical drag gestures (Peek <-> Half <-> Full, swipe-down from Peek dismisses)
-            // and tap-to-cycle across all 3 sheet heights with zero white handle seam.
+    Surface(
+        shape = shape,
+        color = colors.surfaceSidebar,
+        shadowElevation = 6.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, colors.separator, shape)
+            .navigationBarsPadding(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(82.dp)
+                .clickable(onClick = onExpand)
+                .pointerInput(discussion.roomId) {
+                    var accumulatedY = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { accumulatedY = 0f },
+                        onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                        onDragEnd = {
+                            when {
+                                accumulatedY < -stepThresholdPx -> onExpand()
+                                accumulatedY > dismissThresholdPx -> onDismiss()
+                            }
+                        },
+                    )
+                }
+                .padding(horizontal = ClaritySpace.s16.dp, vertical = 6.dp),
+        ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(colors.surfaceSidebar)
-                    .sizeIn(minHeight = 32.dp)
-                    .pointerInput(detentIndex) {
-                        var accumulatedY = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = { accumulatedY = 0f },
-                            onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
-                            onDragEnd = { stepDetentByDrag(accumulatedY) },
-                        )
-                    }
-                    .clickable {
-                        detentIndex = (detentIndex + 1) % PHONE_SHEET_HEIGHT_DETENTS.size
-                    }
-                    .semantics { contentDescription = "Resize discussion sheet" },
+                    .padding(bottom = 6.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .width(36.dp)
+                        .width(34.dp)
                         .height(4.dp)
                         .clip(CircleShape)
                         .background(colors.textTertiary.copy(alpha = 0.45f)),
                 )
-            }
-        },
-    ) {
-        if (detentIndex == 0) {
-            // Peek height (72–96 dp): discussion subject + latest excerpt with NO composer (§3.1 #9).
-            val latest = discussion.timeline.lastOrNull()
-            val latestExcerpt = if (latest != null) {
-                val author = latest.senderName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson
-                "$author: ${latest.bodyPlain.trim()}"
-            } else if (discussion.isConnecting) {
-                ClarityStrings.spacesUpdatesConnecting
-            } else {
-                ClarityStrings.spacesEmptyList
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(84.dp)
-                    .background(colors.surfaceSidebar)
-                    .clickable { detentIndex = 1 }
-                    .pointerInput(detentIndex) {
-                        var accumulatedY = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = { accumulatedY = 0f },
-                            onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
-                            onDragEnd = { stepDetentByDrag(accumulatedY) },
-                        )
-                    }
-                    .navigationBarsPadding()
-                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 10.dp),
+                    .weight(1f),
             ) {
                 ClarityIconView(
                     icon = ClarityIcon.SpacesDiscussion,
@@ -185,7 +171,7 @@ fun PhoneDiscussionBottomSheet(
                     tint = colors.accentText,
                 )
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(
@@ -209,33 +195,133 @@ fun PhoneDiscussionBottomSheet(
                     tint = colors.textSecondary,
                 )
             }
-        } else {
-            DiscussionPanel(
+        }
+    }
+}
+
+/**
+ * 3-step height Phone Discussion bottom sheet (`Peek` 72–96 dp without composer or scrim / `Half` / `Full`)
+ * with matching `surfaceSidebar` container (zero white handle seam), `imePadding()` +
+ * `navigationBarsPadding()` so the composer grows 1–5 lines cleanly and quotes render as a
+ * removable 1-line chip (`docs/SPACES-UX-CONCEPT.md` §3.1 #9).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PhoneDiscussionBottomSheet(
+    discussion: ActiveDiscussionState,
+    mediaPathCache: Map<String, String>,
+    initialDetentIndex: Int = 1,
+    detentIndexOverride: Int? = null,
+    onDetentIndexChanged: ((Int) -> Unit)? = null,
+    onDismiss: () -> Unit,
+    onOpenLink: (String) -> Unit = {},
+    onComposerTextChanged: (String) -> Unit,
+    onClearQuote: () -> Unit = {},
+    onSend: () -> Unit,
+    onToggleReaction: (FfiTimelineItem, String) -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    var internalDetentIndex by remember(discussion.roomId, initialDetentIndex) {
+        mutableIntStateOf(initialDetentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex))
+    }
+    val detentIndex = (detentIndexOverride ?: internalDetentIndex)
+        .coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)
+
+    fun updateDetent(next: Int) {
+        val clamped = next.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)
+        internalDetentIndex = clamped
+        onDetentIndexChanged?.invoke(clamped)
+    }
+
+    if (detentIndex == 0) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            DiscussionPeekBar(
                 discussion = discussion,
-                mediaPathCache = mediaPathCache,
-                showHeader = true,
-                showCloseButton = true,
-                onClose = onDismiss,
-                onOpenLink = onOpenLink,
-                onComposerTextChanged = onComposerTextChanged,
-                onClearQuote = onClearQuote,
-                onSend = onSend,
-                onToggleReaction = onToggleReaction,
-                headerDragModifier = Modifier.pointerInput(detentIndex) {
-                    var accumulatedY = 0f
-                    detectVerticalDragGestures(
-                        onDragStart = { accumulatedY = 0f },
-                        onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
-                        onDragEnd = { stepDetentByDrag(accumulatedY) },
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(heightFraction)
-                    .navigationBarsPadding()
-                    .imePadding(),
+                onExpand = { updateDetent(1) },
+                onDismiss = onDismiss,
+                modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
+        return
+    }
+
+    val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex]
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val density = LocalDensity.current
+    val stepThresholdPx = with(density) { 48.dp.toPx() }
+
+    fun stepDetentByDrag(totalDragY: Float) {
+        when {
+            totalDragY < -stepThresholdPx && detentIndex < PHONE_SHEET_HEIGHT_DETENTS.lastIndex -> {
+                updateDetent(detentIndex + 1)
+            }
+            totalDragY > stepThresholdPx && detentIndex > 0 -> {
+                updateDetent(detentIndex - 1)
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surfaceSidebar,
+        dragHandle = {
+            // Supports both vertical drag gestures (Peek <-> Half <-> Full) and tap-to-cycle
+            // across all 3 sheet heights with zero white handle seam.
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceSidebar)
+                    .sizeIn(minHeight = 32.dp)
+                    .pointerInput(detentIndex) {
+                        var accumulatedY = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { accumulatedY = 0f },
+                            onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                            onDragEnd = { stepDetentByDrag(accumulatedY) },
+                        )
+                    }
+                    .clickable {
+                        updateDetent((detentIndex + 1) % PHONE_SHEET_HEIGHT_DETENTS.size)
+                    }
+                    .semantics { contentDescription = "Resize discussion sheet" },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(colors.textTertiary.copy(alpha = 0.45f)),
+                )
+            }
+        },
+    ) {
+        DiscussionPanel(
+            discussion = discussion,
+            mediaPathCache = mediaPathCache,
+            showHeader = true,
+            showCloseButton = true,
+            onClose = onDismiss,
+            onOpenLink = onOpenLink,
+            onComposerTextChanged = onComposerTextChanged,
+            onClearQuote = onClearQuote,
+            onSend = onSend,
+            onToggleReaction = onToggleReaction,
+            headerDragModifier = Modifier.pointerInput(detentIndex) {
+                var accumulatedY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { accumulatedY = 0f },
+                    onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                    onDragEnd = { stepDetentByDrag(accumulatedY) },
+                )
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(heightFraction)
+                .navigationBarsPadding()
+                .imePadding(),
+        )
     }
 }
 

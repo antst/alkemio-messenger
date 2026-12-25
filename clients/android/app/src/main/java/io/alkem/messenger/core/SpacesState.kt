@@ -714,6 +714,26 @@ data class ActivityBriefingSections(
 }
 
 /**
+ * Computes the relative `"Since …"` label from the last time the user reached `✓ That's everything`
+ * (`this morning`, `yesterday`, or short weekday `Mon`–`Sun`, `docs/SPACES-UX-CONCEPT.md` §3.4).
+ */
+fun formatActivitySinceLabel(
+    lastCaughtUpMs: Long?,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    if (lastCaughtUpMs == null || lastCaughtUpMs <= 0L) return ClarityStrings.activitySinceYesterday
+    val zone = java.time.ZoneId.systemDefault()
+    val today = java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    val thenDate = java.time.Instant.ofEpochMilli(lastCaughtUpMs).atZone(zone).toLocalDate()
+    val days = java.time.temporal.ChronoUnit.DAYS.between(thenDate, today)
+    return when {
+        days <= 0L -> ClarityStrings.activitySinceThisMorning
+        days == 1L -> ClarityStrings.activitySinceYesterday
+        else -> thenDate.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.ENGLISH)
+    }
+}
+
+/**
  * Formats the quiet Activity header subtitle (`Since yesterday · N Spaces`, §3.4).
  */
 fun formatActivitySinceSubtitle(
@@ -733,6 +753,7 @@ fun formatActivitySinceSubtitle(
 /**
  * Formats the priority-ordered Line 2 reason for a subject-first Activity card (§3.4):
  * Mention -> Reply -> Comments on your response -> Latest excerpt.
+ * Strips redundant Space name suffix so Line 2 never repeats `<Space name> · … in <Space name>`.
  */
 fun formatActivityGroupReason(
     group: FfiActivityBriefingGroup,
@@ -741,12 +762,21 @@ fun formatActivityGroupReason(
     val actor = group.reasonActor?.trim()?.takeIf { it.isNotEmpty() }
         ?: group.actorNames.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
         ?: ClarityStrings.headerUnknownPerson
-    val rawExcerpt = (group.reasonExcerpt?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackBody.trim())
+    val spaceName = group.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() }
+    var rawExcerpt = (group.reasonExcerpt?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackBody.trim())
         .removePrefix("$actor mentioned you:")
         .removePrefix("$actor replied:")
         .removePrefix("$actor commented:")
         .trim()
         .trim('"')
+    if (spaceName != null) {
+        val redundantSuffix = " in $spaceName"
+        if (rawExcerpt.endsWith("$redundantSuffix.", ignoreCase = true)) {
+            rawExcerpt = rawExcerpt.dropLast(redundantSuffix.length + 1).trimEnd() + "."
+        } else if (rawExcerpt.endsWith(redundantSuffix, ignoreCase = true)) {
+            rawExcerpt = rawExcerpt.dropLast(redundantSuffix.length).trimEnd()
+        }
+    }
     return when (group.reasonKind) {
         FfiActivityGroupReasonKind.MENTION -> if (rawExcerpt.isNotEmpty()) {
             ClarityStrings.activityGroupReasonMentioned

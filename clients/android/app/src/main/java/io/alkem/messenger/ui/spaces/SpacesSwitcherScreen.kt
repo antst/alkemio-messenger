@@ -91,27 +91,12 @@ fun SpacesSwitcherScreen(
                 color = colors.textPrimary,
                 modifier = Modifier.weight(1f),
             )
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onRefresh)
-                    .semantics { contentDescription = "Refresh" },
-            ) {
-                if (uiState.isLoadingSpaces) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.accent,
-                    )
-                } else {
-                    ClarityIconView(
-                        icon = ClarityIcon.StatusRefresh,
-                        size = 18.dp,
-                        tint = colors.textSecondary,
-                    )
-                }
+            if (uiState.isLoadingSpaces) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = colors.accent,
+                )
             }
         }
 
