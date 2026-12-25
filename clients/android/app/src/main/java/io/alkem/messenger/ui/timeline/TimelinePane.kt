@@ -31,12 +31,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -45,10 +48,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -2103,7 +2108,7 @@ private fun DeliveryStatusGlyph(
 }
 
 @Composable
-private fun TelegramLongPressOverlay(
+internal fun TelegramLongPressOverlay(
     item: FfiTimelineItem,
     isOwn: Boolean,
     isGroup: Boolean,
@@ -2130,6 +2135,8 @@ private fun TelegramLongPressOverlay(
             .fillMaxSize()
             .background(Color.Black.copy(alpha = scrimAlpha))
             .clickable(onClick = onDismiss)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(ClaritySpace.s20.dp),
     ) {
         Column(
@@ -2137,6 +2144,7 @@ private fun TelegramLongPressOverlay(
             modifier = Modifier
                 .widthIn(max = 560.dp)
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .clickable(enabled = false, onClick = {}),
         ) {
             // Quick Reaction Strip (6 emojis from Rust topReactionEmojis + '+' picker)
@@ -2179,6 +2187,8 @@ private fun TelegramLongPressOverlay(
             }
 
             // Lifted Message Card — partial-text SelectionContainer lives ONLY here!
+            // Capped height with its own vertical scroll so long multi-paragraph messages never push
+            // Edit/Delete actions off-screen on compact or landscape phone viewports.
             Column(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
@@ -2193,12 +2203,19 @@ private fun TelegramLongPressOverlay(
                     style = type.caption.copy(fontWeight = FontWeight.SemiBold),
                     color = if (isOwn) colors.accent else colors.textSecondary,
                 )
-                SelectionContainer {
-                    Text(
-                        text = item.displayBodyPlain(),
-                        style = type.body,
-                        color = colors.textPrimary,
-                    )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = item.displayBodyPlain(),
+                            style = type.body,
+                            color = colors.textPrimary,
+                        )
+                    }
                 }
             }
 
