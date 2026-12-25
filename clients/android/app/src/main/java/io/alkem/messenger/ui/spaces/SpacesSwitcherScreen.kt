@@ -371,7 +371,7 @@ private fun SpaceSwitcherRow(
                 Text(
                     text = space.parentTitle!!,
                     style = type.badge,
-                    color = if (isSelected) colors.textSecondary else colors.textTertiary,
+                    color = colors.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

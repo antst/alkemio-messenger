@@ -223,6 +223,8 @@ class AlkemioStoreTest {
         var fetchDocumentPdfOverride: ((String) -> FfiCachedPdfDocument)? = null
         val evictedSpaces: MutableList<Pair<String, List<String>>> = mutableListOf()
         var notificationsOverride: List<uniffi.alkemio_ffi.FfiAlkemioNotificationItem>? = null
+        var initialNotificationsUnreadCountOverride: UInt? = null
+        var reloadDocumentPdfOverride: ((String) -> FfiCachedPdfDocument)? = null
 
         override suspend fun subscribeEvents(listener: FfiEventListener): EventSubscriptionHandle {
             this.listener = listener
@@ -400,7 +402,7 @@ class AlkemioStoreTest {
             val items = notificationsOverride ?: DemoFixtureFactory.notifications()
             return FfiAlkemioNotificationsPage(
                 items = items,
-                unreadCount = items.count { !it.isRead }.toUInt(),
+                unreadCount = initialNotificationsUnreadCountOverride ?: items.count { !it.isRead }.toUInt(),
                 endCursor = null,
                 hasNextPage = false,
             )
@@ -504,7 +506,7 @@ class AlkemioStoreTest {
             return if (spaceUuid == "space-open-energy") {
                 base.copy(
                     membership = base.membership.copy(
-                        requestId = "req-open-energy-1",
+                        requestId = DemoFixtureFactory.DEMO_REQ_OPEN_ENERGY_1_ID,
                         requestAvailableEvents = listOf("ACCEPT", "CANCEL", "REJECT"),
                     ),
                 )
@@ -621,6 +623,7 @@ class AlkemioStoreTest {
         }
         override suspend fun reloadDocumentPdf(documentUuid: String): FfiCachedPdfDocument {
             pdfReloadCalls.add(documentUuid)
+            reloadDocumentPdfOverride?.let { return it(documentUuid) }
             fetchDocumentPdfOverride?.let { return it(documentUuid) }
             return DemoFixtureFactory.cachedPdfDocument(documentId = documentUuid)
         }
@@ -1845,13 +1848,13 @@ class AlkemioStoreTest {
         assertNull(store.uiState.value.selectedNotificationId)
 
         // Select a notification, switch back to Chats, return to Activity -> both selections intact
-        store.selectNotification("notif-1", startDwellTimer = false)
-        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        store.selectNotification(DemoFixtureFactory.DEMO_NOTIF_1_ID, startDwellTimer = false)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_1_ID, store.uiState.value.selectedNotificationId)
         store.setTabletActivityFeedVisible(false)
         assertEquals("room-design", store.uiState.value.selectedRoomId)
-        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_1_ID, store.uiState.value.selectedNotificationId)
         store.setTabletActivityFeedVisible(true)
-        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_1_ID, store.uiState.value.selectedNotificationId)
     }
 
     @Test
@@ -1872,35 +1875,35 @@ class AlkemioStoreTest {
         advanceUntilIdle()
 
         // 1. Selecting unread notif-1 keeps it unread before 1s, then marks read at 1s
-        store.selectNotification("notif-1")
+        store.selectNotification(DemoFixtureFactory.DEMO_NOTIF_1_ID)
         advanceTimeBy(900L)
         runCurrent()
-        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_1_ID }.isRead)
         assertTrue(gateway.markedReadNotificationIds.isEmpty())
 
         advanceTimeBy(150L)
         runCurrent()
-        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
-        assertEquals(listOf("notif-1"), gateway.markedReadNotificationIds)
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_1_ID }.isRead)
+        assertEquals(listOf(DemoFixtureFactory.DEMO_NOTIF_1_ID), gateway.markedReadNotificationIds)
 
         // 2. Skimming notif-2 -> notif-4 before 1s cancels notif-2's timer so notif-2 stays unread
-        store.selectNotification("notif-2")
+        store.selectNotification(DemoFixtureFactory.DEMO_NOTIF_2_ID)
         advanceTimeBy(500L)
         runCurrent()
-        store.selectNotification("notif-4")
+        store.selectNotification(DemoFixtureFactory.DEMO_NOTIF_4_ID)
         advanceTimeBy(1_100L)
         runCurrent()
-        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
-        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-4" }.isRead)
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_2_ID }.isRead)
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_4_ID }.isRead)
 
         // 3. Leaving Activity before 1s cancels pending dwell timer
-        store.selectNotification("notif-2")
+        store.selectNotification(DemoFixtureFactory.DEMO_NOTIF_2_ID)
         advanceTimeBy(500L)
         runCurrent()
         store.setTabletActivityFeedVisible(false)
         advanceTimeBy(1_500L)
         runCurrent()
-        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_2_ID }.isRead)
     }
 
     @Test
@@ -1924,41 +1927,41 @@ class AlkemioStoreTest {
         assertEquals(3u, initialUnread)
 
         // Mark notif-1 read immediately
-        store.markAlkemioNotificationRead("notif-1")
+        store.markAlkemioNotificationRead(DemoFixtureFactory.DEMO_NOTIF_1_ID)
         advanceUntilIdle()
-        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_1_ID }.isRead)
         assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
 
         // Toggle back to unread via gateway — authoritative server count is applied on success
         gateway.nextNotificationUnreadCountOverride = 7u
-        store.toggleNotificationRead("notif-1")
+        store.toggleNotificationRead(DemoFixtureFactory.DEMO_NOTIF_1_ID)
         advanceUntilIdle()
-        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_1_ID }.isRead)
         assertEquals(7u, store.uiState.value.alkemioNotificationsUnreadCount)
-        assertEquals(listOf("notif-1"), gateway.markedUnreadNotificationIds)
+        assertEquals(listOf(DemoFixtureFactory.DEMO_NOTIF_1_ID), gateway.markedUnreadNotificationIds)
 
         // Mark read again -> server count (2u) reconciles cleanly, then fail next markUnread -> rolls back cleanly
-        store.markAlkemioNotificationRead("notif-1")
+        store.markAlkemioNotificationRead(DemoFixtureFactory.DEMO_NOTIF_1_ID)
         advanceUntilIdle()
         assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
 
         gateway.failNextMarkNotificationUnread = true
-        store.markAlkemioNotificationUnread("notif-1")
+        store.markAlkemioNotificationUnread(DemoFixtureFactory.DEMO_NOTIF_1_ID)
         advanceUntilIdle()
-        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_1_ID }.isRead)
         assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
         assertNotNull(store.uiState.value.errorBanner)
 
         // Marking unread cancels any pending dwell timer on the same item
-        store.selectNotification("notif-2")
+        store.selectNotification(DemoFixtureFactory.DEMO_NOTIF_2_ID)
         advanceTimeBy(400L)
         runCurrent()
-        store.markAlkemioNotificationRead("notif-2")
+        store.markAlkemioNotificationRead(DemoFixtureFactory.DEMO_NOTIF_2_ID)
         advanceUntilIdle()
-        store.markAlkemioNotificationUnread("notif-2")
+        store.markAlkemioNotificationUnread(DemoFixtureFactory.DEMO_NOTIF_2_ID)
         advanceTimeBy(1_200L)
         runCurrent()
-        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_2_ID }.isRead)
     }
 
     @Test
@@ -1984,29 +1987,29 @@ class AlkemioStoreTest {
         assertEquals(3, store.uiState.value.filteredAlkemioNotifications.size)
 
         store.setActivityFilter(ActivityFeedFilter.Mentions)
-        assertEquals(listOf("notif-1"), store.uiState.value.filteredAlkemioNotifications.map { it.id })
+        assertEquals(listOf(DemoFixtureFactory.DEMO_NOTIF_1_ID), store.uiState.value.filteredAlkemioNotifications.map { it.id })
 
         store.setActivityFilter(ActivityFeedFilter.Invitations)
-        assertEquals(listOf("notif-4"), store.uiState.value.filteredAlkemioNotifications.map { it.id })
+        assertEquals(listOf(DemoFixtureFactory.DEMO_NOTIF_4_ID), store.uiState.value.filteredAlkemioNotifications.map { it.id })
 
         // Keyboard stepping across All
         store.setActivityFilter(ActivityFeedFilter.All)
         store.stepNotificationSelection(+1)
-        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_1_ID, store.uiState.value.selectedNotificationId)
         store.stepNotificationSelection(+1)
-        assertEquals("notif-2", store.uiState.value.selectedNotificationId)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_2_ID, store.uiState.value.selectedNotificationId)
         store.stepNotificationSelection(-1)
-        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_1_ID, store.uiState.value.selectedNotificationId)
         store.clearNotificationSelection()
         assertNull(store.uiState.value.selectedNotificationId)
 
         // Opening a chat from notification marks it read immediately & switches to Chats
-        store.openChatFromNotification("room-sofia", "notif-2")
+        store.openChatFromNotification("room-sofia", DemoFixtureFactory.DEMO_NOTIF_2_ID)
         advanceUntilIdle()
         assertFalse(store.uiState.value.showTabletActivityFeed)
         assertEquals(MobileRootTab.Chats, store.uiState.value.activeCompactTab)
         assertEquals("room-sofia", store.uiState.value.selectedRoomId)
-        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_2_ID }.isRead)
     }
 
     @Test
@@ -4538,21 +4541,21 @@ class AlkemioStoreTest {
         advanceUntilIdle()
 
         // Tapping options updates draft only — NEVER auto-votes!
-        store.togglePollOptionDraft("post-poll-1", "opt-1")
-        store.togglePollOptionDraft("post-poll-1", "opt-2")
+        store.togglePollOptionDraft(DemoFixtureFactory.DEMO_POST_POLL_1_ID, "opt-1")
+        store.togglePollOptionDraft(DemoFixtureFactory.DEMO_POST_POLL_1_ID, "opt-2")
         // Third choice exceeds maxChoices=2 and must be ignored
-        store.togglePollOptionDraft("post-poll-1", "opt-3")
+        store.togglePollOptionDraft(DemoFixtureFactory.DEMO_POST_POLL_1_ID, "opt-3")
         advanceUntilIdle()
-        assertEquals(setOf("opt-1", "opt-2"), store.uiState.value.pollDraftSelections["post-poll-1"])
+        assertEquals(setOf("opt-1", "opt-2"), store.uiState.value.pollDraftSelections[DemoFixtureFactory.DEMO_POST_POLL_1_ID])
         assertTrue("Tapping poll options must never auto-vote", gateway.votePollCalls.isEmpty())
 
         // Explicit Submit sends exact selected option IDs once
-        store.submitPollVote("post-poll-1")
+        store.submitPollVote(DemoFixtureFactory.DEMO_POST_POLL_1_ID)
         advanceUntilIdle()
         assertEquals(1, gateway.votePollCalls.size)
-        assertEquals("post-poll-1", gateway.votePollCalls.first().first)
+        assertEquals(DemoFixtureFactory.DEMO_POST_POLL_1_ID, gateway.votePollCalls.first().first)
         assertEquals(setOf("opt-1", "opt-2"), gateway.votePollCalls.first().second.toSet())
-        val updatedPoll = store.uiState.value.spacePosts.first { it.id == "post-poll-1" }.poll!!
+        val updatedPoll = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_POLL_1_ID }.poll!!
         assertEquals(setOf("opt-1", "opt-2"), updatedPoll.myVotes.toSet())
     }
 
@@ -4635,7 +4638,7 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         assertTrue(gateway.activeRoomInterestSlots.isEmpty())
 
-        val post = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == "post-callout-1" }
+        val post = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
         store.openDiscussionRoom("room-post-comments", FfiRoomKind.COMMENTS, "Post switch", ownerTag = "post")
         advanceUntilIdle()
         store.openSpacePost(post, enterReviewMode = false)
@@ -4762,7 +4765,7 @@ class AlkemioStoreTest {
             gateway.spaceDetailCallCount,
         )
 
-        val spaceInvite = DemoFixtureFactory.notifications().first { it.id == "notif-4" }
+        val spaceInvite = DemoFixtureFactory.notifications().first { it.id == DemoFixtureFactory.DEMO_NOTIF_4_ID }
         val settledInvite = spaceInvite.copy(id = "notif-settled", invitationAction = null)
         val readInvite = spaceInvite.copy(isRead = true)
 
@@ -4805,15 +4808,15 @@ class AlkemioStoreTest {
 
         // Responded invitation leaves Still open and moves to Earlier
         val before = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = emptySet())
-        assertEquals(listOf("notif-4"), before.stillOpen.map { it.id })
-        val after = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = setOf("req-open-energy-1"))
+        assertEquals(listOf(DemoFixtureFactory.DEMO_NOTIF_4_ID), before.stillOpen.map { it.id })
+        val after = classifyActivityBriefing(listOf(readInvite), respondedRequestIds = setOf(DemoFixtureFactory.DEMO_REQ_OPEN_ENERGY_1_ID))
         assertTrue(after.stillOpen.isEmpty())
-        assertEquals(listOf("notif-4"), after.earlier.map { it.id })
+        assertEquals(listOf(DemoFixtureFactory.DEMO_NOTIF_4_ID), after.earlier.map { it.id })
     }
 
     @Test
     fun unlimitedMultiSelectPollAllowsAnyCountAboveMinChoicesAndFormatsChoiceHints() {
-        val basePoll = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == "post-poll-1" }.poll!!
+        val basePoll = DemoFixtureFactory.spacePosts("space-climate-lab").first { it.id == DemoFixtureFactory.DEMO_POST_POLL_1_ID }.poll!!
 
         // Case A: minChoices = 2, maxChoices = 0 (unlimited)
         val pollMin2Unlimited = basePoll.copy(allowsMultiple = true, minChoices = 2u, maxChoices = 0u)
@@ -4882,32 +4885,35 @@ class AlkemioStoreTest {
         advanceUntilIdle()
 
         val briefing = store.uiState.value.activityBriefing
-        assertTrue("Unread mention & invite belong in Needs you", briefing.needsYou.map { it.id }.containsAll(listOf("notif-1", "notif-4")))
-        assertTrue("Unread post_published belongs in Moved", briefing.moved.any { it.id == "notif-2" })
+        assertTrue(
+            "Unread mention & invite belong in Needs you",
+            briefing.needsYou.map { it.id }.containsAll(listOf(DemoFixtureFactory.DEMO_NOTIF_1_ID, DemoFixtureFactory.DEMO_NOTIF_4_ID)),
+        )
+        assertTrue("Unread post_published belongs in Moved", briefing.moved.any { it.id == DemoFixtureFactory.DEMO_NOTIF_2_ID })
 
         // Queue Reader steps through Needs you
         store.startActivityQueue()
         assertTrue(store.uiState.value.activityQueueActive)
-        assertEquals("notif-1", store.uiState.value.activeActivityQueueItem?.id)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_1_ID, store.uiState.value.activeActivityQueueItem?.id)
         store.nextActivityQueueItem()
-        assertEquals("notif-4", store.uiState.value.activeActivityQueueItem?.id)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_4_ID, store.uiState.value.activeActivityQueueItem?.id)
 
         // Inline Accept on invitation uses exact Rust invitationAction verbs and marks notification read
-        val inviteNotif = store.uiState.value.alkemioNotifications.first { it.id == "notif-4" }
+        val inviteNotif = store.uiState.value.alkemioNotifications.first { it.id == DemoFixtureFactory.DEMO_NOTIF_4_ID }
         val inviteAction = requireNotNull(store.uiState.value.activeInvitationActionFor(inviteNotif))
         assertEquals("ACCEPT", inviteAction.acceptEvent)
         assertEquals("REJECT", inviteAction.rejectEvent)
         store.respondToMembershipRequest(inviteAction.requestId, inviteAction.acceptEvent, inviteNotif.id)
         advanceUntilIdle()
-        assertEquals(listOf("req-open-energy-1" to "ACCEPT"), gateway.membershipRequestResponses)
-        assertTrue("req-open-energy-1" in store.uiState.value.respondedRequestIds)
+        assertEquals(listOf(DemoFixtureFactory.DEMO_REQ_OPEN_ENERGY_1_ID to "ACCEPT"), gateway.membershipRequestResponses)
+        assertTrue(DemoFixtureFactory.DEMO_REQ_OPEN_ENERGY_1_ID in store.uiState.value.respondedRequestIds)
 
         // Exact comment deep-link calls fetchRoomMessageContext(roomId, msgId, 20u) and highlights msgId
         store.openNotificationCommentContext(
             roomId = "room-post-comments",
             messageId = "disc-m2",
             title = "Alkemio Release Notes",
-            notificationId = "notif-3",
+            notificationId = DemoFixtureFactory.DEMO_NOTIF_3_ID,
         )
         advanceUntilIdle()
         assertEquals(listOf(Triple("room-post-comments", "disc-m2", 20u)), gateway.contextFetchCalls)
@@ -5057,7 +5063,7 @@ class AlkemioStoreTest {
         gateway.resolveAlkemioLinkOverride = {
             FfiAlkemioLinkTarget.Post(
                 spaceId = "space-climate-lab",
-                postId = "post-callout-1",
+                postId = DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID,
                 title = "Municipal Mobility Proposals",
                 url = "https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals",
             )
@@ -5065,7 +5071,7 @@ class AlkemioStoreTest {
         store.openLink("https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals", isTablet = false)
         advanceUntilIdle()
         assertEquals("space-climate-lab", store.uiState.value.activeSpaceLensId)
-        assertEquals("post-callout-1", store.uiState.value.activeSpacePost?.id)
+        assertEquals(DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID, store.uiState.value.activeSpacePost?.id)
 
         // 4. Space target -> opens Space Lens
         gateway.resolveAlkemioLinkOverride = {
@@ -5114,7 +5120,7 @@ class AlkemioStoreTest {
 
         // 1. Open PDF from Activity FfiNotificationDocumentTarget (with attached discussionRoomId)
         val pdfNotifTarget = DemoFixtureFactory.activityDocsNotifications()
-            .first { it.id == "notif-doc-pdf-1" }
+            .first { it.id == DemoFixtureFactory.DEMO_NOTIF_DOC_PDF_1_ID }
             .documentTarget!!
         store.openDocument(
             UnifiedDocumentTarget(
@@ -5150,7 +5156,7 @@ class AlkemioStoreTest {
 
         // 2. Open Collabora Office from Activity FfiNotificationDocumentTarget (with discussionRoomId)
         val officeNotifTarget = DemoFixtureFactory.activityDocsNotifications()
-            .first { it.id == "notif-doc-office-1" }
+            .first { it.id == DemoFixtureFactory.DEMO_NOTIF_DOC_OFFICE_1_ID }
             .documentTarget!!
         store.openDocument(
             UnifiedDocumentTarget(
@@ -5408,7 +5414,8 @@ class AlkemioStoreTest {
         val briefing = store.uiState.value.activityBriefing
         val groupedNeedsYou = briefing.needsYouGroups.firstOrNull { it.isGrouped }
         assertNotNull("Expected 3 replies on post-callout-1 to collapse in Needs You", groupedNeedsYou)
-        assertEquals(3u, groupedNeedsYou!!.group.totalCount)
+        assertEquals("needsyou:${DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID}", groupedNeedsYou!!.groupId)
+        assertEquals(3u, groupedNeedsYou.group.totalCount)
         assertEquals(listOf("Marcus Chen", "Sofia Lind", "Priya Patel"), groupedNeedsYou.group.actorNames)
         assertEquals(
             "Marcus Chen, Sofia Lind and 1 other · 3 updates on Municipal Mobility Proposals",
@@ -5416,8 +5423,8 @@ class AlkemioStoreTest {
         )
 
         // Polls and open Invitations must NEVER be grouped
-        val pollGroup = briefing.needsYouGroups.first { it.items.any { n -> n.id == "notif-poll-1" } }
-        val inviteGroup = briefing.needsYouGroups.first { it.items.any { n -> n.id == "notif-4" } }
+        val pollGroup = briefing.needsYouGroups.first { it.items.any { n -> n.id == DemoFixtureFactory.DEMO_NOTIF_POLL_1_ID } }
+        val inviteGroup = briefing.needsYouGroups.first { it.items.any { n -> n.id == DemoFixtureFactory.DEMO_NOTIF_4_ID } }
         assertFalse("Poll notifications must remain standalone", pollGroup.isGrouped)
         assertFalse("Open invitation notifications must remain standalone", inviteGroup.isGrouped)
 
@@ -5428,14 +5435,206 @@ class AlkemioStoreTest {
         assertFalse(groupedNeedsYou.groupId in store.uiState.value.expandedActivityGroupIds)
 
         // Single batch mark-all-read on group marks all 3 unread notifications in one call
+        val expectedGroupIds = setOf(
+            DemoFixtureFactory.DEMO_NOTIF_GRP_M1_ID,
+            DemoFixtureFactory.DEMO_NOTIF_GRP_M2_ID,
+            DemoFixtureFactory.DEMO_NOTIF_GRP_M3_ID,
+        )
         store.markActivityGroupRead(groupedNeedsYou.group.itemIds)
         advanceUntilIdle()
-        assertEquals(setOf("notif-grp-m1", "notif-grp-m2", "notif-grp-m3"), gateway.markedReadNotificationIds.toSet())
+        assertEquals(expectedGroupIds, gateway.markedReadNotificationIds.toSet())
         assertTrue(
             store.uiState.value.alkemioNotifications
-                .filter { it.id in setOf("notif-grp-m1", "notif-grp-m2", "notif-grp-m3") }
+                .filter { it.id in expectedGroupIds }
                 .all { it.isRead },
         )
+    }
+
+    @Test
+    fun markActivityGroupReadDecrementsServerCountDeltaAndRollsBackOnFailure() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true).apply {
+            notificationsOverride = DemoFixtureFactory.groupedActivityNotifications()
+            initialNotificationsUnreadCountOverride = 47u
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+
+        assertEquals(47u, store.uiState.value.alkemioNotificationsUnreadCount)
+        val groupIds = listOf(
+            DemoFixtureFactory.DEMO_NOTIF_GRP_M1_ID,
+            DemoFixtureFactory.DEMO_NOTIF_GRP_M2_ID,
+            DemoFixtureFactory.DEMO_NOTIF_GRP_M3_ID,
+        )
+
+        // 1. Failure rolls back both isRead and server unread count (47 -> 44 -> 47)
+        gateway.failNextMarkNotificationRead = true
+        store.markActivityGroupRead(groupIds)
+        // Optimistic delta subtracts 3 from 47 -> 44 (never truncates to loaded page size!)
+        assertEquals(44u, store.uiState.value.alkemioNotificationsUnreadCount)
+        advanceUntilIdle()
+        assertEquals(
+            "Failed batch mark-read must restore unread count back to 47",
+            47u,
+            store.uiState.value.alkemioNotificationsUnreadCount,
+        )
+        assertTrue(
+            "Failed batch mark-read must revert all 3 notifications back to unread",
+            store.uiState.value.alkemioNotifications.filter { it.id in groupIds }.all { !it.isRead },
+        )
+        assertNotNull(store.uiState.value.errorBanner)
+
+        // 2. Success applies delta (47 -> 44) and reconciles with authoritative server unread count
+        gateway.nextNotificationUnreadCountOverride = 44u
+        store.markActivityGroupRead(groupIds)
+        assertEquals(44u, store.uiState.value.alkemioNotificationsUnreadCount)
+        advanceUntilIdle()
+        assertEquals(44u, store.uiState.value.alkemioNotificationsUnreadCount)
+        assertTrue(
+            store.uiState.value.alkemioNotifications.filter { it.id in groupIds }.all { it.isRead },
+        )
+    }
+
+    @Test
+    fun memoRefCountedSurfaceHoldersAndPopOutHandoverKeepLiveSessionAlive() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        // Before bootstrap (signed out, currentClient == null), dockSpaceMemo must NOT set dockedSpaceMemoId
+        store.dockSpaceMemo("doc-memo-policy", "Policy Sprint")
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+
+        // 1. Open Memo in DocumentActivity AND dock the same Memo in Space Lens
+        val docActivityHolder1 = "doc-activity:instance-1"
+        assertTrue(
+            store.openMemoDocument(
+                documentId = "doc-memo-policy",
+                title = "Policy Sprint",
+                openInlineInPhoneShell = false,
+                surfaceHolder = docActivityHolder1,
+            ),
+        )
+        store.dockSpaceMemo(documentId = "doc-memo-policy", title = "Policy Sprint")
+        advanceUntilIdle()
+        assertEquals("doc-memo-policy", store.uiState.value.dockedSpaceMemoId)
+        assertEquals(setOf(docActivityHolder1, MEMO_HOLDER_SPACE_DOCK), store.activeMemoSurfaceHoldersForTests("doc-memo-policy"))
+
+        // Closing the Space dock releases ONLY `dock` — DocumentActivity's live session stays open!
+        store.closeDockedSpaceMemo()
+        advanceUntilIdle()
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+        assertNotNull("DocumentActivity's openMemos entry must stay alive after closing dock", store.uiState.value.openMemos["doc-memo-policy"])
+        assertEquals(setOf(docActivityHolder1), store.activeMemoSurfaceHoldersForTests("doc-memo-policy"))
+
+        // 2. Re-dock and pop-out via seamless handover token -> never drops openMemos[id]
+        store.dockSpaceMemo(documentId = "doc-memo-policy", title = "Policy Sprint")
+        val handoverToken = store.popOutDockedSpaceMemo()
+        assertNotNull(handoverToken)
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+        assertNotNull("Pop-out handover must keep live memo open without closing", store.uiState.value.openMemos["doc-memo-policy"])
+
+        // DocumentActivity adopts under holder 2 and releases handover token
+        val docActivityHolder2 = "doc-activity:instance-2"
+        store.openMemoDocument(
+            documentId = "doc-memo-policy",
+            title = "Policy Sprint",
+            openInlineInPhoneShell = false,
+            surfaceHolder = docActivityHolder2,
+        )
+        store.releaseMemoHandover("doc-memo-policy", handoverToken!!)
+        assertNotNull(store.uiState.value.openMemos["doc-memo-policy"])
+        assertEquals(setOf(docActivityHolder1, docActivityHolder2), store.activeMemoSurfaceHoldersForTests("doc-memo-policy"))
+
+        // Closing holder 1 keeps holder 2 alive; closing holder 2 (last holder) finally closes the memo
+        store.closeMemoDocument("doc-memo-policy", surfaceHolder = docActivityHolder1)
+        assertNotNull(store.uiState.value.openMemos["doc-memo-policy"])
+        store.closeMemoDocument("doc-memo-policy", surfaceHolder = docActivityHolder2)
+        assertNull("Closing the last surface holder must tear down openMemos entry", store.uiState.value.openMemos["doc-memo-policy"])
+        assertTrue(store.activeMemoSurfaceHoldersForTests("doc-memo-policy").isEmpty())
+
+        // 3. Force-closing memo from another surface also clears dockedSpaceMemoId
+        store.dockSpaceMemo(documentId = "doc-memo-policy", title = "Policy Sprint")
+        assertEquals("doc-memo-policy", store.uiState.value.dockedSpaceMemoId)
+        store.closeMemoDocument("doc-memo-policy")
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+        assertNull(store.uiState.value.openMemos["doc-memo-policy"])
+    }
+
+    @Test
+    fun failedPdfReloadPreservesValidOpenPdfWithInlineReloadError() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.openPdfDocument(documentId = "doc-pdf-charter", title = "Charter.pdf")
+        advanceUntilIdle()
+        val opened = requireNotNull(store.uiState.value.activePdfDocument)
+        assertNotNull(opened.cached)
+        assertNull(opened.errorMessage)
+        assertNull(opened.reloadErrorMessage)
+
+        // Failing reload must preserve cached PDF and set reloadErrorMessage (NOT full-screen errorMessage)
+        gateway.reloadDocumentPdfOverride = { throw FfiException.Network("offline") }
+        store.reloadPdfDocument()
+        advanceUntilIdle()
+        val afterFail = requireNotNull(store.uiState.value.activePdfDocument)
+        assertEquals("Valid cached PDF must remain intact after failed reload", opened.cached, afterFail.cached)
+        assertNull("Full-screen errorMessage must stay null when valid PDF is open", afterFail.errorMessage)
+        assertNotNull("Calm inline reloadErrorMessage must be populated", afterFail.reloadErrorMessage)
+        assertEquals(0L, afterFail.reloadGeneration)
+
+        store.dismissPdfReloadError()
+        assertNull(store.uiState.value.activePdfDocument?.reloadErrorMessage)
+    }
+
+    @Test
+    fun groupActivityBriefingKotlinFallbackMatchesRustPrefixAndDedupeRules() {
+        val postUuid = "20000000-0000-4000-8000-000000000099"
+        val base = DemoFixtureFactory.groupedActivityNotifications().first()
+        val items = listOf(
+            base.copy(id = "synthetic-1", targetPostId = "  $postUuid  ", actorName = "Marcus Chen", createdAtMs = 200L),
+            base.copy(id = "synthetic-2", targetPostId = postUuid, actorName = "MARCUS CHEN", createdAtMs = 100L),
+            base.copy(id = "synthetic-3", targetPostId = postUuid, actorName = "Sofia Lind", createdAtMs = 300L),
+        )
+        val briefing = classifyActivityBriefing(items)
+        assertEquals("No input items may ever be dropped", 3, briefing.needsYou.size)
+        assertEquals(1, briefing.needsYouGroups.size)
+        val group = briefing.needsYouGroups.first()
+        assertTrue(group.isGrouped)
+        assertEquals("needsyou:$postUuid", group.groupId)
+        assertEquals("synthetic-3", group.group.primaryItemId)
+        assertEquals(listOf("Marcus Chen", "Sofia Lind"), group.group.actorNames)
     }
 
     @Test

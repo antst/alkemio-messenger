@@ -209,7 +209,7 @@ fun SpaceLensWorkspace(
                             Text(
                                 text = spaceSummary!!.parentTitle!!,
                                 style = type.badge,
-                                color = colors.textTertiary,
+                                color = colors.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -769,7 +769,7 @@ private fun SpacePostCard(
             Text(
                 text = formatDatePill(post.updatedAtMs),
                 style = type.badge,
-                color = colors.textTertiary,
+                color = colors.textSecondary,
             )
             Spacer(Modifier.weight(1f))
             post.stageName?.takeIf { it.isNotBlank() }?.let { stage ->
@@ -1837,7 +1837,7 @@ private fun SpaceOutlineContent(
                         modifier = Modifier.weight(1f),
                     )
                     member.roles.firstOrNull()?.let { role ->
-                        Text(text = role, style = type.badge, color = colors.textTertiary)
+                        Text(text = role, style = type.badge, color = colors.textSecondary)
                     }
                 }
             }
@@ -1925,12 +1925,12 @@ private fun ActionPill(
             ClarityIconView(
                 icon = icon,
                 size = 13.dp,
-                tint = if (accent) colors.accent else colors.textSecondary,
+                tint = if (accent) colors.accentText else colors.textSecondary,
             )
             Text(
                 text = label,
                 style = type.caption.copy(fontWeight = FontWeight.Medium),
-                color = if (accent) colors.accent else colors.textPrimary,
+                color = if (accent) colors.accentText else colors.textPrimary,
             )
         }
     }

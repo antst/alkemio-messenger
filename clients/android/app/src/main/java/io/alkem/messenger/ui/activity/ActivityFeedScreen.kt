@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -293,7 +294,9 @@ fun ActivityFeedScreen(
                 LazyColumn(
                     contentPadding = PaddingValues(ClaritySpace.s12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("activity_feed_list"),
                 ) {
                     if (briefing.needsYouGroups.isNotEmpty()) {
                         item(key = "section-needs-you") {
@@ -579,12 +582,12 @@ private fun BriefingGroupOrRow(
                 .clickable { onToggleGroupExpanded(groupView.groupId) }
                 .padding(12.dp),
         ) {
+            // Header row: overlapped actor avatar stack (with unread dot) + timestamp
             Row(
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                // Overlapped actor avatar stack (up to 3 actors with crisp separation rings) + unread dot
                 Box {
                     Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
                         val distinctItems = groupView.items.distinctBy { it.actorName ?: it.id }.take(3)
@@ -598,7 +601,7 @@ private fun BriefingGroupOrRow(
                                 ClarityAvatar(
                                     monogram = member.actorAvatarMonogram,
                                     colorIndex = member.actorAvatarColorIndex,
-                                    size = 32.dp,
+                                    size = 30.dp,
                                     localImagePath = member.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                                     presenceBorderColor = cardBg,
                                 )
@@ -616,43 +619,36 @@ private fun BriefingGroupOrRow(
                         )
                     }
                 }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = formatCompactTimestamp(group.latestCreatedAtMs),
+                    style = type.badge,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                )
+            }
 
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = formatActivityGroupSummary(group),
-                            style = type.rowTitle.copy(
-                                fontWeight = if (group.unreadCount > 0u) FontWeight.SemiBold else FontWeight.Medium,
-                            ),
-                            color = colors.textPrimary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = formatCompactTimestamp(group.latestCreatedAtMs),
-                            style = type.badge,
-                            color = colors.textSecondary,
-                            maxLines = 1,
-                        )
-                    }
-                    if (primary.body.isNotBlank()) {
-                        Text(
-                            text = primary.body,
-                            style = type.secondary,
-                            color = colors.textSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+            // Full-width summary headline so target title & update count never truncate on Phone or Tablet
+            Text(
+                text = formatActivityGroupSummary(group),
+                style = type.rowTitle.copy(
+                    fontWeight = if (group.unreadCount > 0u) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = colors.textPrimary,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (primary.body.isNotBlank()) {
+                Text(
+                    text = primary.body,
+                    style = type.secondary,
+                    color = colors.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             // Expand / Collapse + Single Mark-All-Read controls (both >= 48 dp touch targets)

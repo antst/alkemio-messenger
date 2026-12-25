@@ -73,6 +73,9 @@ const val ROOM_INTEREST_SLOT_MAIN: String = "main"
 fun wopiRoomInterestSlot(docId: String): String = "wopi:$docId"
 fun pdfRoomInterestSlot(docId: String): String = "pdf:$docId"
 
+internal const val MEMO_HOLDER_PHONE_OVERLAY: String = "overlay"
+internal const val MEMO_HOLDER_SPACE_DOCK: String = "dock"
+
 /**
  * Thin Kotlin bridge delegating shared business logic to Rust `alkemio-ffi` on device,
  * with exact pure-Kotlin fallbacks ONLY when headless JVM unit tests run without `libalkemio_ffi.so`.
@@ -124,16 +127,37 @@ object RustSpacesContractHelpers {
     ): List<FfiActivityBriefingGroup> {
         if (!nativeUnavailable) {
             try {
-                return uniffi.alkemio_ffi.groupActivityBriefingItems(
+                val nativeGroups = uniffi.alkemio_ffi.groupActivityBriefingItems(
                     items = items,
                     answeredRequestIds = answeredRequestIds,
                     votedPollPostIds = votedPollPostIds,
                     completedQueueItemIds = completedQueueItemIds,
                 )
+                // Guard against synthetic non-UUID item IDs that Rust parses to Uuid::nil():
+                // only accept native grouping when every input item ID round-trips cleanly.
+                val expectedIds = items.map { it.id }.toSet()
+                val returnedIds = nativeGroups.flatMap { it.itemIds }
+                if (returnedIds.size == items.size && returnedIds.toSet() == expectedIds) {
+                    return nativeGroups
+                }
             } catch (_: LinkageError) {
                 nativeUnavailable = true
             }
         }
+        return groupActivityBriefingItemsKotlinFallback(
+            items = items,
+            answeredRequestIds = answeredRequestIds,
+            votedPollPostIds = votedPollPostIds,
+            completedQueueItemIds = completedQueueItemIds,
+        )
+    }
+
+    internal fun groupActivityBriefingItemsKotlinFallback(
+        items: List<FfiAlkemioNotificationItem>,
+        answeredRequestIds: List<String>,
+        votedPollPostIds: List<String>,
+        completedQueueItemIds: List<String>,
+    ): List<FfiActivityBriefingGroup> {
         val groups = mutableListOf<FfiActivityBriefingGroup>()
         val indexByKey = mutableMapOf<Pair<FfiActivityBriefingSection, String>, Int>()
         for (item in items) {
@@ -143,7 +167,7 @@ object RustSpacesContractHelpers {
                 votedPollPostIds = votedPollPostIds,
                 completedQueueItemIds = completedQueueItemIds,
             )
-            val postId = item.targetPostId?.takeIf { it.isNotBlank() }
+            val postId = item.targetPostId?.trim()?.takeIf { it.isNotEmpty() }
             if (isGroupableReplyNotification(item) && postId != null) {
                 val key = section to postId
                 val existingIdx = indexByKey[key]
@@ -152,7 +176,7 @@ object RustSpacesContractHelpers {
                     val nextItemIds = g.itemIds + item.id
                     val nextActors = g.actorNames.toMutableList()
                     val actor = item.actorName?.trim()?.takeIf { it.isNotEmpty() }
-                    if (actor != null && nextActors.none { it.equals(actor, ignoreCase = true) }) {
+                    if (actor != null && nextActors.none { eqIgnoreAsciiCase(it, actor) }) {
                         nextActors.add(actor)
                     }
                     val newerPrimary = item.createdAtMs > g.latestCreatedAtMs
@@ -163,17 +187,17 @@ object RustSpacesContractHelpers {
                         totalCount = g.totalCount + 1u,
                         unreadCount = g.unreadCount + if (!item.isRead) 1u else 0u,
                         latestCreatedAtMs = if (newerPrimary) item.createdAtMs else g.latestCreatedAtMs,
-                        isGrouped = nextItemIds.size >= 2,
+                        isGrouped = nextItemIds.size > 1,
                     )
                     continue
                 }
                 val actors = listOfNotNull(item.actorName?.trim()?.takeIf { it.isNotEmpty() })
-                val targetTitle = item.documentTarget?.title?.takeIf { it.isNotBlank() }
-                    ?: item.title.takeIf { it.isNotBlank() }
+                val targetTitle = item.documentTarget?.title?.takeIf { it.trim().isNotEmpty() }
+                    ?: item.title.takeIf { it.trim().isNotEmpty() }
                 indexByKey[key] = groups.size
                 groups.add(
                     FfiActivityBriefingGroup(
-                        groupId = "${section.name.lowercase()}:$postId",
+                        groupId = "${rustSectionGroupPrefix(section)}:$postId",
                         section = section,
                         primaryItemId = item.id,
                         itemIds = listOf(item.id),
@@ -195,8 +219,8 @@ object RustSpacesContractHelpers {
                     section = section,
                     primaryItemId = item.id,
                     itemIds = listOf(item.id),
-                    targetPostId = item.targetPostId,
-                    targetTitle = item.title.takeIf { it.isNotBlank() },
+                    targetPostId = postId,
+                    targetTitle = item.title.takeIf { it.trim().isNotEmpty() },
                     actorNames = actors,
                     totalCount = 1u,
                     unreadCount = if (!item.isRead) 1u else 0u,
@@ -208,9 +232,28 @@ object RustSpacesContractHelpers {
         return groups
     }
 
+    private fun rustSectionGroupPrefix(section: FfiActivityBriefingSection): String = when (section) {
+        FfiActivityBriefingSection.NEEDS_YOU -> "needsyou"
+        FfiActivityBriefingSection.MOVED -> "moved"
+        FfiActivityBriefingSection.STILL_OPEN -> "stillopen"
+        FfiActivityBriefingSection.EARLIER -> "earlier"
+    }
+
+    private fun eqIgnoreAsciiCase(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        for (i in a.indices) {
+            val ca = a[i]
+            val cb = b[i]
+            val la = if (ca in 'A'..'Z') (ca.code + 32).toChar() else ca
+            val lb = if (cb in 'A'..'Z') (cb.code + 32).toChar() else cb
+            if (la != lb) return false
+        }
+        return true
+    }
+
     private fun isGroupableReplyNotification(item: FfiAlkemioNotificationItem): Boolean {
-        if (item.invitationAction != null || item.targetPostId.isNullOrBlank()) return false
-        val kindLc = item.kind.trim().lowercase()
+        if (item.invitationAction != null || item.targetPostId?.trim().isNullOrEmpty()) return false
+        val kindLc = item.kind.trim().lowercase(java.util.Locale.ROOT)
         if (kindLc.contains("poll")) return false
         return kindLc.contains("comment") || kindLc.contains("reply") || kindLc.contains("mention")
     }
@@ -417,6 +460,7 @@ data class ActivePdfDocumentState(
     val discussionTitle: String? = null,
     val showDiscussion: Boolean = false,
     val returnTitle: String? = null,
+    val reloadErrorMessage: String? = null,
     val reloadGeneration: Long = 0L,
 ) {
     /** Canonical Alkemio web URL validated through Rust `safeWopiBrowserUrl` (rejects tokens/credentials/non-loopback HTTP). */

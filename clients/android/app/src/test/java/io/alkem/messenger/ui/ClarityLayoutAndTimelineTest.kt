@@ -202,12 +202,12 @@ class ClarityLayoutAndTimelineTest {
 
         val tabletActivityDetail = DemoFixtureFactory.buildDemoState("tablet-activity-detail-memo")
         assertTrue(tabletActivityDetail.showTabletActivityFeed)
-        assertEquals("notif-1", tabletActivityDetail.selectedNotificationId)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_1_ID, tabletActivityDetail.selectedNotificationId)
         assertNotNull(tabletActivityDetail.selectedNotification)
 
         val phoneActivityDetail = DemoFixtureFactory.buildDemoState("phone-activity-detail-space")
         assertEquals(MobileRootTab.Activity, phoneActivityDetail.activeCompactTab)
-        assertEquals("notif-3", phoneActivityDetail.selectedNotificationId)
+        assertEquals(DemoFixtureFactory.DEMO_NOTIF_3_ID, phoneActivityDetail.selectedNotificationId)
         assertNotNull(phoneActivityDetail.selectedNotification)
 
         // Safe http/https URL scheme validation for Copy Link / Browser open

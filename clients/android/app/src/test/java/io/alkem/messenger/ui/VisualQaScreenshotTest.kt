@@ -8,6 +8,8 @@ import android.graphics.Paint
 import android.graphics.Shader
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToKey
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.core.InMemoryLocalPreferencesStore
 import io.alkem.messenger.platform.OAuthAuthorizer
@@ -236,6 +238,7 @@ class VisualQaScreenshotTest {
         appearance: FfiAppearancePreference,
         widthDp: Int,
         filename: String,
+        afterCompose: (() -> Unit)? = null,
     ) {
         val sampleImg = createSamplePreviewPng()
         val samplePdf = if (scene.contains("pdf-viewer")) createSampleTwoPagePdf() else null
@@ -267,9 +270,13 @@ class VisualQaScreenshotTest {
             AdaptiveMessengerShell(store = store, overrideWidthDp = widthDp)
         }
         composeRule.waitForIdle()
+        if (afterCompose != null) {
+            afterCompose()
+            composeRule.waitForIdle()
+        }
         if (samplePdf != null) {
             // Allow IO PdfRenderer/pdftoppm open + page render coroutines to post bitmap back to main thread
-            val deadline = System.currentTimeMillis() + 600L
+            val deadline = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < deadline && pdftoppmRenderCount.get() == 0) {
                 composeRule.waitForIdle()
                 Thread.sleep(20L)
@@ -619,7 +626,39 @@ class VisualQaScreenshotTest {
 
     @Test
     @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedDark() = captureScene("phone-activity-grouped", FfiAppearancePreference.DARK, 393, "phone-activity-grouped-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedExpandedLight() = captureScene("phone-activity-grouped-expanded", FfiAppearancePreference.LIGHT, 393, "phone-activity-grouped-expanded-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
     fun capturePhoneActivityGroupedExpandedDark() = captureScene("phone-activity-grouped-expanded", FfiAppearancePreference.DARK, 393, "phone-activity-grouped-expanded-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivitySectionsScrolledLight() = captureScene(
+        scene = "phone-activity-grouped",
+        appearance = FfiAppearancePreference.LIGHT,
+        widthDp = 393,
+        filename = "phone-activity-sections-scrolled-light.png",
+        afterCompose = {
+            composeRule.onNodeWithTag("activity_feed_list").performScrollToKey("section-moved")
+        },
+    )
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivitySectionsScrolledDark() = captureScene(
+        scene = "phone-activity-grouped",
+        appearance = FfiAppearancePreference.DARK,
+        widthDp = 393,
+        filename = "phone-activity-sections-scrolled-dark.png",
+        afterCompose = {
+            composeRule.onNodeWithTag("activity_feed_list").performScrollToKey("section-moved")
+        },
+    )
 
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")

@@ -37,8 +37,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -244,6 +246,7 @@ fun PdfDocumentScreen(
     isDemoMode: Boolean,
     onClose: () -> Unit,
     onReload: () -> Unit,
+    onDismissReloadError: () -> Unit = {},
     onToggleDiscussion: () -> Unit,
     onOpenLink: (String) -> Unit,
     onDiscussionComposerChanged: (String) -> Unit,
@@ -656,6 +659,70 @@ fun PdfDocumentScreen(
         }
 
         HorizontalDivider(color = colors.separator)
+
+        if (pdf.isLoading && pdf.cached != null) {
+            LinearProgressIndicator(
+                color = colors.accent,
+                trackColor = colors.surfaceRaised,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+            )
+        }
+
+        val reloadErr = pdf.reloadErrorMessage
+        if (!reloadErr.isNullOrBlank() && pdf.cached != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceRaised)
+                    .padding(horizontal = ClaritySpace.s12.dp, vertical = 6.dp),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.StatusAlert,
+                    size = 16.dp,
+                    tint = colors.warning,
+                )
+                Text(
+                    text = reloadErr,
+                    style = type.caption,
+                    color = colors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        renderError = null
+                        onReload()
+                    },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
+                    Text(
+                        text = ClarityStrings.officeReload,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.accentText,
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismissReloadError)
+                        .semantics { contentDescription = ClarityStrings.inspectorClose },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionClose,
+                        size = 16.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+            }
+            HorizontalDivider(color = colors.separator)
+        }
 
         Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
