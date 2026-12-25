@@ -782,12 +782,32 @@ public struct AlkemioNotificationsFeedView: View {
         return primaryItem.flatMap { resolvedSpaceName(for: $0) }
     }
 
+    /// Returns `true` when a collapsed grouped Activity card owns the currently selected notification
+    /// on Desktop/iPad so Column 2 visually highlights the active group just like single cards.
+    public static func isGroupedCardSelected(
+        selectedNotificationId: String?,
+        groupItemIds: [String],
+        isExpanded: Bool,
+        isCompactPhone: Bool
+    ) -> Bool {
+        guard !isCompactPhone, !isExpanded, let selectedId = selectedNotificationId else {
+            return false
+        }
+        return groupItemIds.contains(selectedId)
+    }
+
     private func groupedNotificationCard(
         group: FfiActivityBriefingGroup,
         items: [FfiAlkemioNotificationItem],
         primaryItem: FfiAlkemioNotificationItem?
     ) -> some View {
         let isExpanded = expandedGroupIds.contains(group.groupId)
+        let isGroupSelected = Self.isGroupedCardSelected(
+            selectedNotificationId: store.selectedNotificationId,
+            groupItemIds: group.itemIds,
+            isExpanded: isExpanded,
+            isCompactPhone: isCompactPhone
+        )
         let hasUnread = group.unreadCount > 0
         let unreadIds = items.filter { !$0.isRead }.map(\.id)
         let allUniqueActors: [FfiAlkemioNotificationItem] = {
@@ -899,7 +919,7 @@ public struct AlkemioNotificationsFeedView: View {
                     if let spaceName, !spaceName.isEmpty {
                         Text(spaceName)
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .foregroundStyle(ClarityTokens.Colors.accentText)
                             .lineLimit(1)
                             .frame(maxWidth: 105, alignment: .leading)
                         Text("·")
@@ -908,22 +928,28 @@ public struct AlkemioNotificationsFeedView: View {
                     }
                     Text(reasonText)
                         .font(ClarityTokens.Typography.secondary.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .foregroundStyle(
+                            isGroupSelected ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary
+                        )
                         .lineLimit(1)
                 }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                hasUnread
-                    ? ClarityTokens.Colors.accent.opacity(0.06)
-                    : ClarityTokens.Colors.surfaceRaised.opacity(0.6),
+                isGroupSelected
+                    ? ClarityTokens.Colors.accent.opacity(0.08)
+                    : (hasUnread
+                        ? ClarityTokens.Colors.accent.opacity(0.06)
+                        : ClarityTokens.Colors.surfaceRaised.opacity(0.6)),
                 in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
                     .strokeBorder(
-                        hasUnread ? ClarityTokens.Colors.accent.opacity(0.32) : ClarityTokens.Colors.separator,
+                        isGroupSelected
+                            ? ClarityTokens.Colors.accent.opacity(0.65)
+                            : (hasUnread ? ClarityTokens.Colors.accent.opacity(0.32) : ClarityTokens.Colors.separator),
                         lineWidth: 1
                     )
             )

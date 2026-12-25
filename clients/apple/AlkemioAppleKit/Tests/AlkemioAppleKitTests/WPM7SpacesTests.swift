@@ -2349,6 +2349,41 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertNil(store.activeSpaceLensId)
     }
 
+    func testGroupedActivityCardShowsSelectedStateWhenCollapsedAndOwnsSelectedNotification() {
+        XCTAssertTrue(
+            AlkemioNotificationsFeedView.isGroupedCardSelected(
+                selectedNotificationId: "n-2",
+                groupItemIds: ["n-1", "n-2", "n-3"],
+                isExpanded: false,
+                isCompactPhone: false
+            )
+        )
+        XCTAssertFalse(
+            AlkemioNotificationsFeedView.isGroupedCardSelected(
+                selectedNotificationId: "n-2",
+                groupItemIds: ["n-1", "n-2", "n-3"],
+                isExpanded: true,
+                isCompactPhone: false
+            )
+        )
+        XCTAssertFalse(
+            AlkemioNotificationsFeedView.isGroupedCardSelected(
+                selectedNotificationId: "n-99",
+                groupItemIds: ["n-1", "n-2", "n-3"],
+                isExpanded: false,
+                isCompactPhone: false
+            )
+        )
+        XCTAssertFalse(
+            AlkemioNotificationsFeedView.isGroupedCardSelected(
+                selectedNotificationId: "n-2",
+                groupItemIds: ["n-1", "n-2", "n-3"],
+                isExpanded: false,
+                isCompactPhone: true
+            )
+        )
+    }
+
     @MainActor
     func testReviewModeSidebarSwapSteppingAndParentStripPersistence() {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
