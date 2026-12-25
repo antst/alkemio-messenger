@@ -432,7 +432,7 @@ Rectangle {
                 }
             }
 
-            // Active Space Lens Header (`‹` Switcher; `<Space Name> ⌄` Outline; `+` Create; Search; Outline)
+            // Active Space Lens Header (`‹` Exit to All Spaces; `<Space Name> ⌄` Outline; `+` Create; Search; Outline)
             RowLayout {
                 visible: !root.showSwitcher && !root.isForumActive
                 anchors.fill: parent
@@ -449,14 +449,7 @@ Rectangle {
                     accessibleLabel: ClarityStrings.spacesTitle
                     ToolTip.visible: hovered
                     ToolTip.text: ClarityStrings.spacesTitle
-                    onClicked: {
-                        if (!root.appController) return
-                        if (typeof root.appController.openSpacesSidebarSwitcher === "function") {
-                            root.appController.openSpacesSidebarSwitcher()
-                        } else {
-                            root.appController.clearSpaceLens()
-                        }
-                    }
+                    onClicked: if (root.appController) root.appController.clearSpaceLens()
                 }
 
                 Rectangle {
