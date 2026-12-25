@@ -952,6 +952,18 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
                                 item->kind.contains(QLatin1String("comment"), Qt::CaseInsensitive));
     const bool hasCopyableLink = isValidHttpUrl(effectiveUrl);
     const QString bucket = m_notifications.classifyBucketForItem(*item);
+    const ActivityOpenTargetAction openAction = resolveActivityOpenTargetForItem(*item, false);
+    auto openActionStr = [](ActivityOpenTargetAction a) -> QString {
+        switch (a) {
+        case ActivityOpenTargetAction::OpenDocument: return QStringLiteral("open_document");
+        case ActivityOpenTargetAction::OpenChatRoom: return QStringLiteral("open_chat_room");
+        case ActivityOpenTargetAction::OpenCommentDeepLink: return QStringLiteral("open_comment_deep_link");
+        case ActivityOpenTargetAction::OpenSpace: return QStringLiteral("open_space");
+        case ActivityOpenTargetAction::OpenBrowser: return QStringLiteral("open_browser");
+        case ActivityOpenTargetAction::None: return QStringLiteral("none");
+        }
+        return QStringLiteral("none");
+    };
 
     return {
         {QStringLiteral("notificationId"), item->id},
@@ -995,6 +1007,7 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         {QStringLiteral("isInvitation"), isInvitation},
         {QStringLiteral("isMention"), isMention},
         {QStringLiteral("isSpaceUpdate"), isSpaceUpdate},
+        {QStringLiteral("openTargetAction"), openActionStr(openAction)},
     };
 }
 
@@ -2098,13 +2111,179 @@ void AlkemioController::stepNotification(int delta) {
     }
 }
 
+ActivityOpenTargetAction AlkemioController::resolveActivityOpenTargetForItem(
+    const AlkemioNotificationItemDto &item,
+    bool forceBrowser,
+    QString *outMatchedChatRoomId,
+    QString *outEffectiveUrl) const {
+    const QString effectiveUrl = !item.documentUrl.trimmed().isEmpty()
+                                     ? item.documentUrl.trimmed()
+                                     : item.browserUrl.trimmed();
+    if (outEffectiveUrl) {
+        *outEffectiveUrl = effectiveUrl;
+    }
+    const QString docKind = item.documentKind.trimmed().toLower();
+    const bool hasNativeDocumentTarget =
+        item.hasDocumentTarget && !item.documentId.trimmed().isEmpty() &&
+        docKind != QLatin1String("other");
+
+    QString matchedChatRoomId;
+    if (!effectiveUrl.isEmpty() && m_backend) {
+        const PushRouteTargetDto route = m_backend->routePushUrl(effectiveUrl, m_serverUrl);
+        if (route.kind == PushRouteKind::OpenChat && !route.roomUuid.isEmpty() &&
+            m_rooms.roomById(route.roomUuid).has_value()) {
+            matchedChatRoomId = route.roomUuid;
+        }
+    }
+    if (outMatchedChatRoomId) {
+        *outMatchedChatRoomId = matchedChatRoomId;
+    }
+
+    ActivityOpenTargetInputDto input;
+    input.hasNativeDocumentTarget = hasNativeDocumentTarget;
+    input.hasMatchedChatRoom = !matchedChatRoomId.isEmpty();
+    input.hasCommentDeepLink =
+        !item.targetRoomId.trimmed().isEmpty() && !item.targetMessageId.trimmed().isEmpty();
+    input.hasSpaceTarget = !item.targetSpaceId.trimmed().isEmpty();
+    input.hasHttpUrl = isValidHttpUrl(effectiveUrl);
+    input.experimentalSpacesEnabled = m_preferences.experimentalSpacesEnabled;
+    input.supportsStandaloneCommentSheet = false; // Qt Comments drawer lives inside SpaceWorkCanvas.
+    input.forceBrowser = forceBrowser;
+    return RustCoreHelpers::resolveActivityOpenTarget(input);
+}
+
+QString AlkemioController::resolveActivityFeedTap(bool hasNativeDocumentTarget,
+                                                  bool hasMatchedChatRoom,
+                                                  bool hasHttpUrl,
+                                                  bool forceBrowser) const {
+    ActivityFeedTapInputDto input;
+    input.hasNativeDocumentTarget = hasNativeDocumentTarget;
+    input.hasMatchedChatRoom = hasMatchedChatRoom;
+    input.hasHttpUrl = hasHttpUrl;
+    input.isCompactPhone = false; // Desktop split layout
+    input.forceBrowser = forceBrowser;
+    switch (RustCoreHelpers::resolveActivityFeedTap(input)) {
+    case ActivityFeedTapAction::SelectOrPushDetail: return QStringLiteral("select_or_push_detail");
+    case ActivityFeedTapAction::OpenDocument: return QStringLiteral("open_document");
+    case ActivityFeedTapAction::OpenChatRoom: return QStringLiteral("open_chat_room");
+    case ActivityFeedTapAction::OpenBrowser: return QStringLiteral("open_browser");
+    }
+    return QStringLiteral("select_or_push_detail");
+}
+
+QString AlkemioController::resolveActivityOpenTarget(const QString &notificationId,
+                                                     bool forceBrowser) const {
+    const auto item = m_notifications.notificationById(notificationId.trimmed());
+    if (!item) {
+        return QStringLiteral("none");
+    }
+    switch (resolveActivityOpenTargetForItem(*item, forceBrowser)) {
+    case ActivityOpenTargetAction::OpenDocument: return QStringLiteral("open_document");
+    case ActivityOpenTargetAction::OpenChatRoom: return QStringLiteral("open_chat_room");
+    case ActivityOpenTargetAction::OpenCommentDeepLink: return QStringLiteral("open_comment_deep_link");
+    case ActivityOpenTargetAction::OpenSpace: return QStringLiteral("open_space");
+    case ActivityOpenTargetAction::OpenBrowser: return QStringLiteral("open_browser");
+    case ActivityOpenTargetAction::None: return QStringLiteral("none");
+    }
+    return QStringLiteral("none");
+}
+
 void AlkemioController::openSelectedNotification(bool forceBrowser) {
     const auto item = m_notifications.notificationById(m_selectedNotificationId);
     if (!item) {
         return;
     }
-    openNotificationItem(item->id, item->browserUrl, item->hasDocumentTarget, item->documentId,
-                         item->documentKind, item->documentTitle, item->documentUrl, forceBrowser);
+    QString matchedChatRoomId;
+    QString effectiveUrl;
+    const ActivityOpenTargetAction action =
+        resolveActivityOpenTargetForItem(*item, forceBrowser, &matchedChatRoomId, &effectiveUrl);
+
+    if (!item->id.isEmpty()) {
+        markNotificationRead(item->id);
+    }
+
+    switch (action) {
+    case ActivityOpenTargetAction::OpenDocument: {
+        const QString discRoom = !item->documentDiscussionRoomId.isEmpty()
+                                     ? item->documentDiscussionRoomId
+                                     : item->targetRoomId;
+        openDocument(item->documentId.trimmed(), item->documentKind, item->documentTitle,
+                     effectiveUrl, discRoom);
+        return;
+    }
+    case ActivityOpenTargetAction::OpenChatRoom:
+        if (!matchedChatRoomId.isEmpty()) {
+            setActiveNavSection(QStringLiteral("chats"));
+            selectFolder(QStringLiteral("all"));
+            selectRoom(matchedChatRoomId);
+        }
+        return;
+    case ActivityOpenTargetAction::OpenCommentDeepLink:
+        openCommentDeepLink(item->targetRoomId, item->targetMessageId,
+                            item->targetSpaceId, item->targetPostId, item->title);
+        return;
+    case ActivityOpenTargetAction::OpenSpace:
+        openSpaceFromNotification(item->targetSpaceId, item->targetPostId, item->id);
+        return;
+    case ActivityOpenTargetAction::OpenBrowser:
+        if (!effectiveUrl.isEmpty()) {
+            openExternalUrl(effectiveUrl);
+        }
+        return;
+    case ActivityOpenTargetAction::None:
+        return;
+    }
+}
+
+void AlkemioController::openActivityGroupDiscussion(const QString &primaryItemId) {
+    const QString id = primaryItemId.trimmed();
+    if (id.isEmpty()) {
+        return;
+    }
+    const auto item = m_notifications.notificationById(id);
+    if (!item) {
+        selectNotification(id);
+        return;
+    }
+    QString matchedChatRoomId;
+    QString effectiveUrl;
+    const ActivityOpenTargetAction action =
+        resolveActivityOpenTargetForItem(*item, false, &matchedChatRoomId, &effectiveUrl);
+
+    switch (action) {
+    case ActivityOpenTargetAction::OpenDocument: {
+        markNotificationRead(item->id);
+        const QString discRoom = !item->documentDiscussionRoomId.isEmpty()
+                                     ? item->documentDiscussionRoomId
+                                     : item->targetRoomId;
+        openDocument(item->documentId.trimmed(), item->documentKind, item->documentTitle,
+                     effectiveUrl, discRoom);
+        return;
+    }
+    case ActivityOpenTargetAction::OpenChatRoom:
+        markNotificationRead(item->id);
+        if (!matchedChatRoomId.isEmpty()) {
+            setActiveNavSection(QStringLiteral("chats"));
+            selectFolder(QStringLiteral("all"));
+            selectRoom(matchedChatRoomId);
+        }
+        return;
+    case ActivityOpenTargetAction::OpenCommentDeepLink:
+        markNotificationRead(item->id);
+        openCommentDeepLink(item->targetRoomId, item->targetMessageId,
+                            item->targetSpaceId, item->targetPostId, item->title);
+        return;
+    case ActivityOpenTargetAction::OpenSpace:
+        openSpaceFromNotification(item->targetSpaceId, item->targetPostId, item->id);
+        return;
+    case ActivityOpenTargetAction::OpenBrowser:
+    case ActivityOpenTargetAction::None:
+        // When Experimental Spaces is OFF and there is no native Document/Chat target,
+        // stay in-app and display the primary item in ActivityDetailPane instead of
+        // jumping straight out to the external browser.
+        selectNotification(id);
+        return;
+    }
 }
 
 void AlkemioController::openNotificationItem(const QString &notificationId,

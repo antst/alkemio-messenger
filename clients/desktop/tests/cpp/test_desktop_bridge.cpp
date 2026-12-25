@@ -7101,6 +7101,90 @@ private slots:
         QCOMPARE(pdfDoc->discussion()->visible(), true);
         ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
     }
+
+    void unifiedRustActivityRoutingDocumentPriorityAndGroupDiscussion() {
+        // 1. Pure Rust domain helpers via RustCoreHelpers
+        {
+            ActivityFeedTapInputDto tapIn;
+            tapIn.hasNativeDocumentTarget = true;
+            tapIn.hasMatchedChatRoom = true;
+            tapIn.hasHttpUrl = true;
+            tapIn.isCompactPhone = false;
+            tapIn.forceBrowser = false;
+            QCOMPARE(RustCoreHelpers::resolveActivityFeedTap(tapIn),
+                     ActivityFeedTapAction::SelectOrPushDetail);
+
+            tapIn.forceBrowser = true;
+            QCOMPARE(RustCoreHelpers::resolveActivityFeedTap(tapIn),
+                     ActivityFeedTapAction::OpenBrowser);
+            tapIn.hasHttpUrl = false;
+            QCOMPARE(RustCoreHelpers::resolveActivityFeedTap(tapIn),
+                     ActivityFeedTapAction::SelectOrPushDetail);
+
+            // Native Document ALWAYS beats comment deep-link even when Spaces is OFF!
+            ActivityOpenTargetInputDto openIn;
+            openIn.hasNativeDocumentTarget = true;
+            openIn.hasCommentDeepLink = true;
+            openIn.hasSpaceTarget = true;
+            openIn.hasHttpUrl = true;
+            openIn.experimentalSpacesEnabled = false;
+            openIn.supportsStandaloneCommentSheet = false;
+            openIn.forceBrowser = false;
+            QCOMPARE(RustCoreHelpers::resolveActivityOpenTarget(openIn),
+                     ActivityOpenTargetAction::OpenDocument);
+
+            // Comment deep-link without native doc falls back to Browser when Spaces is OFF
+            // (supportsStandaloneCommentSheet=false on Qt), and opens in-app Discussion when ON.
+            openIn.hasNativeDocumentTarget = false;
+            QCOMPARE(RustCoreHelpers::resolveActivityOpenTarget(openIn),
+                     ActivityOpenTargetAction::OpenBrowser);
+            openIn.experimentalSpacesEnabled = true;
+            QCOMPARE(RustCoreHelpers::resolveActivityOpenTarget(openIn),
+                     ActivityOpenTargetAction::OpenCommentDeepLink);
+        }
+
+        // 2. End-to-end AlkemioController routing (Spaces OFF vs ON)
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        QCOMPARE(ctrl.experimentalSpacesEnabled(), false);
+        ctrl.seedActivityOfficeAndPdfForDemo();
+        ctrl.seedGroupedActivityRepliesForDemo();
+
+        // Native PDF document with comment/space metadata opens natively even when Spaces is OFF!
+        QCOMPARE(ctrl.resolveActivityOpenTarget(QStringLiteral("notif-pdf-brief")),
+                 QStringLiteral("open_document"));
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.selectNotification(QStringLiteral("notif-pdf-brief"));
+        ctrl.openSelectedNotification(false);
+        QCOMPARE(ctrl.documentKind(QStringLiteral("doc-pdf-brief")), QStringLiteral("pdf"));
+        QVERIFY(platformPtr->lastOpenedUrl.isEmpty());
+        ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
+
+        // Stacked reply group (`+N more in Discussion ›`) when Spaces is OFF:
+        // stays in-app by selecting primaryItemId in ActivityDetailPane instead of launching browser!
+        QCOMPARE(ctrl.resolveActivityOpenTarget(QStringLiteral("notif-reply-group-1")),
+                 QStringLiteral("open_browser"));
+        ctrl.clearNotificationSelection();
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.openActivityGroupDiscussion(QStringLiteral("notif-reply-group-1"));
+        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-reply-group-1"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), false);
+        QVERIFY(platformPtr->lastOpenedUrl.isEmpty());
+
+        // When Spaces is enabled, the same `+N more in Discussion ›` opens in-app Discussion!
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
+        QCOMPARE(ctrl.resolveActivityOpenTarget(QStringLiteral("notif-reply-group-1")),
+                 QStringLiteral("open_comment_deep_link"));
+        platformPtr->lastOpenedUrl = QUrl();
+        ctrl.openActivityGroupDiscussion(QStringLiteral("notif-reply-group-1"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QVERIFY(platformPtr->lastOpenedUrl.isEmpty());
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

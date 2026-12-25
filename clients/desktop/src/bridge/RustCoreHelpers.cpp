@@ -918,4 +918,81 @@ bool RustCoreHelpers::postNeedsUserAttentionJson(const QString &postJson) {
 #endif
 }
 
+ActivityFeedTapAction RustCoreHelpers::resolveActivityFeedTap(const ActivityFeedTapInputDto &input) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    cb::CppActivityFeedTapInput cppInput{};
+    cppInput.has_native_document_target = input.hasNativeDocumentTarget;
+    cppInput.has_matched_chat_room = input.hasMatchedChatRoom;
+    cppInput.has_http_url = input.hasHttpUrl;
+    cppInput.is_compact_phone = input.isCompactPhone;
+    cppInput.force_browser = input.forceBrowser;
+    switch (cb::resolve_activity_feed_tap(cppInput)) {
+    case cb::CppActivityFeedTapAction::SelectOrPushDetail:
+        return ActivityFeedTapAction::SelectOrPushDetail;
+    case cb::CppActivityFeedTapAction::OpenDocument:
+        return ActivityFeedTapAction::OpenDocument;
+    case cb::CppActivityFeedTapAction::OpenChatRoom:
+        return ActivityFeedTapAction::OpenChatRoom;
+    case cb::CppActivityFeedTapAction::OpenBrowser:
+        return ActivityFeedTapAction::OpenBrowser;
+    }
+    return ActivityFeedTapAction::SelectOrPushDetail;
+#else
+    if (input.forceBrowser) {
+        return input.hasHttpUrl ? ActivityFeedTapAction::OpenBrowser
+                                : ActivityFeedTapAction::SelectOrPushDetail;
+    }
+    if (input.isCompactPhone) {
+        if (input.hasNativeDocumentTarget) return ActivityFeedTapAction::OpenDocument;
+        if (input.hasMatchedChatRoom) return ActivityFeedTapAction::OpenChatRoom;
+    }
+    return ActivityFeedTapAction::SelectOrPushDetail;
+#endif
+}
+
+ActivityOpenTargetAction RustCoreHelpers::resolveActivityOpenTarget(const ActivityOpenTargetInputDto &input) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    cb::CppActivityOpenTargetInput cppInput{};
+    cppInput.has_native_document_target = input.hasNativeDocumentTarget;
+    cppInput.has_matched_chat_room = input.hasMatchedChatRoom;
+    cppInput.has_comment_deep_link = input.hasCommentDeepLink;
+    cppInput.has_space_target = input.hasSpaceTarget;
+    cppInput.has_http_url = input.hasHttpUrl;
+    cppInput.experimental_spaces_enabled = input.experimentalSpacesEnabled;
+    cppInput.supports_standalone_comment_sheet = input.supportsStandaloneCommentSheet;
+    cppInput.force_browser = input.forceBrowser;
+    switch (cb::resolve_activity_open_target(cppInput)) {
+    case cb::CppActivityOpenTargetAction::OpenDocument:
+        return ActivityOpenTargetAction::OpenDocument;
+    case cb::CppActivityOpenTargetAction::OpenChatRoom:
+        return ActivityOpenTargetAction::OpenChatRoom;
+    case cb::CppActivityOpenTargetAction::OpenCommentDeepLink:
+        return ActivityOpenTargetAction::OpenCommentDeepLink;
+    case cb::CppActivityOpenTargetAction::OpenSpace:
+        return ActivityOpenTargetAction::OpenSpace;
+    case cb::CppActivityOpenTargetAction::OpenBrowser:
+        return ActivityOpenTargetAction::OpenBrowser;
+    case cb::CppActivityOpenTargetAction::None:
+        return ActivityOpenTargetAction::None;
+    }
+    return ActivityOpenTargetAction::None;
+#else
+    if (input.forceBrowser) {
+        return input.hasHttpUrl ? ActivityOpenTargetAction::OpenBrowser
+                                : ActivityOpenTargetAction::None;
+    }
+    if (input.hasNativeDocumentTarget) return ActivityOpenTargetAction::OpenDocument;
+    if (input.hasMatchedChatRoom) return ActivityOpenTargetAction::OpenChatRoom;
+    if (input.hasCommentDeepLink &&
+        (input.experimentalSpacesEnabled || input.supportsStandaloneCommentSheet)) {
+        return ActivityOpenTargetAction::OpenCommentDeepLink;
+    }
+    if (input.hasSpaceTarget && input.experimentalSpacesEnabled) {
+        return ActivityOpenTargetAction::OpenSpace;
+    }
+    if (input.hasHttpUrl) return ActivityOpenTargetAction::OpenBrowser;
+    return ActivityOpenTargetAction::None;
+#endif
+}
+
 } // namespace alkemio::bridge

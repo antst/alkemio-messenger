@@ -1012,4 +1012,39 @@ struct ActivityBriefingGroupDto {
     bool isGrouped = false;
 };
 
+enum class ActivityFeedTapAction {
+    SelectOrPushDetail,
+    OpenDocument,
+    OpenChatRoom,
+    OpenBrowser,
+};
+
+enum class ActivityOpenTargetAction {
+    OpenDocument,
+    OpenChatRoom,
+    OpenCommentDeepLink,
+    OpenSpace,
+    OpenBrowser,
+    None,
+};
+
+struct ActivityFeedTapInputDto {
+    bool hasNativeDocumentTarget = false;
+    bool hasMatchedChatRoom = false;
+    bool hasHttpUrl = false;
+    bool isCompactPhone = false;
+    bool forceBrowser = false;
+};
+
+struct ActivityOpenTargetInputDto {
+    bool hasNativeDocumentTarget = false;
+    bool hasMatchedChatRoom = false;
+    bool hasCommentDeepLink = false;
+    bool hasSpaceTarget = false;
+    bool hasHttpUrl = false;
+    bool experimentalSpacesEnabled = false;
+    bool supportsStandaloneCommentSheet = false;
+    bool forceBrowser = false;
+};
+
 } // namespace alkemio::bridge

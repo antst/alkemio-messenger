@@ -544,6 +544,13 @@ public:
     Q_INVOKABLE void clearNotificationSelection();
     Q_INVOKABLE void stepNotification(int delta);
     Q_INVOKABLE void openSelectedNotification(bool forceBrowser = false);
+    Q_INVOKABLE void openActivityGroupDiscussion(const QString &primaryItemId);
+    Q_INVOKABLE QString resolveActivityFeedTap(bool hasNativeDocumentTarget,
+                                               bool hasMatchedChatRoom,
+                                               bool hasHttpUrl,
+                                               bool forceBrowser = false) const;
+    Q_INVOKABLE QString resolveActivityOpenTarget(const QString &notificationId,
+                                                  bool forceBrowser = false) const;
     Q_INVOKABLE void openNotificationItem(const QString &notificationId,
                                           const QString &browserUrl,
                                           bool hasDocumentTarget = false,
@@ -913,6 +920,10 @@ private:
     void applyRestoredFolderOrFallback();
     void applyLoadedPreferences(const AppPreferencesDto &prefs, bool runTransitions = true);
     void applyExperimentalSpacesTransition(bool wasEnabled, bool nowEnabled);
+    ActivityOpenTargetAction resolveActivityOpenTargetForItem(const AlkemioNotificationItemDto &item,
+                                                              bool forceBrowser,
+                                                              QString *outMatchedChatRoomId = nullptr,
+                                                              QString *outEffectiveUrl = nullptr) const;
     void flushPendingPreferencesWrite();
     void flushPendingAccountPrivacyWrite();
     void fetchSharedContentPage(bool loadMore);
