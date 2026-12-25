@@ -26,8 +26,34 @@ Rectangle {
     signal toggleDockedSidebarRequested()
 
     readonly property string activeLensId: (appController && appController.activeSpaceLensId) ? appController.activeSpaceLensId : ""
+    readonly property bool isForumActive: Boolean(appController && appController.forumActive)
     readonly property bool hasActiveLens: activeLensId.length > 0
+    readonly property bool hasActiveWorkSurface: hasActiveLens || isForumActive
     readonly property string currentScope: (appController && appController.spaceScope) ? appController.spaceScope : "all"
+    readonly property var postCan: (post && post.can) ? post.can : ({})
+    readonly property bool canEditPost: Boolean(postCan && postCan.edit)
+    readonly property bool canDeletePost: Boolean(postCan && postCan.delete)
+    readonly property bool canPublishPost: Boolean(postCan && postCan.publish)
+    readonly property bool canReactPost: Boolean(postCan && postCan.react)
+    readonly property bool canRespondToPost: Boolean(postCan && postCan.respond)
+    readonly property var availablePostEvents: (post && post.available_events) ? post.available_events : []
+    readonly property bool hasPublishEvent: availablePostEvents.indexOf("PUBLISH") >= 0
+    readonly property bool hasArchiveEvent: availablePostEvents.indexOf("ARCHIVE") >= 0
+    readonly property int postReactionTotal: (post && post.reaction_total !== undefined) ? Number(post.reaction_total) : 0
+    readonly property string myReactionEmoji: (post && post.my_reaction_emoji) ? String(post.my_reaction_emoji) : ""
+    readonly property var postReactionEmojis: (post && post.reaction_emojis) ? post.reaction_emojis : []
+    readonly property var allowedReactionEmojis: (post && post.allowed_reaction_emojis && post.allowed_reaction_emojis.length > 0)
+                                                 ? post.allowed_reaction_emojis
+                                                 : ["👍", "❤️", "🎉", "💡", "👀"]
+    readonly property var spaceDetailMap: (appController && appController.activeSpaceDetail) ? appController.activeSpaceDetail : ({})
+    readonly property string spaceMembershipStatus: (spaceDetailMap && spaceDetailMap.membership && spaceDetailMap.membership.status)
+                                                    ? String(spaceDetailMap.membership.status) : ""
+    readonly property bool canApplyToActiveSpace: Boolean(hasActiveLens && !isForumActive && spaceDetailMap && spaceDetailMap.can &&
+                                                          spaceDetailMap.can.apply && spaceMembershipStatus !== "member" &&
+                                                          spaceMembershipStatus !== "applied" && spaceMembershipStatus !== "invited")
+    readonly property bool activeSpaceApplicationPending: Boolean(hasActiveLens && !isForumActive && spaceMembershipStatus === "applied")
+    property bool reactionPickerOpen: false
+    property bool deleteConfirmOpen: false
     readonly property bool inReviewMode: Boolean(appController && appController.spaceReviewMode)
     readonly property var parentCallout: (appController && appController.activePostDetail) ? appController.activePostDetail : ({})
     readonly property string parentCalloutId: (parentCallout && parentCallout.id) ? String(parentCallout.id) : ""
@@ -314,7 +340,7 @@ Rectangle {
 
         // ---- STATE 1: COLD LAUNCH WITH NO ACTIVE SPACE (ONE quiet empty state — zero duplicated Switcher!) ----
         Item {
-            visible: !root.hasActiveLens
+            visible: !root.hasActiveWorkSurface
             objectName: "spacesSwitcherCanvas"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -366,13 +392,62 @@ Rectangle {
             }
         }
 
-        // ---- STATE 2: SPACE UPDATES LIVE TIMELINE (on-demand RoomInterest) ----
+        // ---- STATE 2: SPACE UPDATES LIVE TIMELINE (on-demand RoomInterest + Watch toggle) ----
         ColumnLayout {
-            visible: root.hasActiveLens && root.currentScope === "updates"
+            visible: root.hasActiveLens && !root.isForumActive && root.currentScope === "updates"
             objectName: "spacesUpdatesCanvas"
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
+
+            // Updates header with Watch / Watching toggle (`WP-M7-2`)
+            Item {
+                Layout.fillWidth: true
+                Layout.preferredHeight: ClarityTokens.layout_headerHeight
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: ClarityTokens.space_s16
+                    anchors.rightMargin: ClarityTokens.space_s16
+                    spacing: ClarityTokens.space_s8
+
+                    Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: ClarityStrings.spacesScopeUpdates
+                        color: ClarityTokens.textPrimary
+                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                        font.weight: ClarityTokens.fontWeight_rowTitle
+                    }
+
+                    ClarityButton {
+                        objectName: "spaceUpdatesWatchBtn"
+                        visible: Boolean(root.appController && root.appController.spaceUpdatesRoomId && String(root.appController.spaceUpdatesRoomId).length > 0)
+                        variant: "secondary"
+                        active: Boolean(root.appController && root.appController.spaceUpdatesRoomWatched)
+                        implicitHeight: 30
+                        iconSource: ClarityIcons.navActivity
+                        text: (root.appController && root.appController.spaceUpdatesRoomWatched)
+                              ? ClarityStrings.spacesRoomWatching
+                              : ClarityStrings.spacesRoomWatch
+                        onClicked: if (root.appController) {
+                            root.appController.toggleRoomWatched(
+                                root.appController.spaceUpdatesRoomId,
+                                root.activeLensId,
+                                "updates",
+                                ClarityStrings.spacesScopeUpdates)
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+            }
 
             ListView {
                 id: updatesListView
@@ -515,7 +590,7 @@ Rectangle {
                         objectName: "spaceUpdatesInput"
                         Layout.fillWidth: true
                         Layout.preferredHeight: 36
-                        placeholderText: ClarityStrings.spacesScopeUpdates + "…"
+                        placeholderText: ClarityStrings.spacesWriteCommentPlaceholder
                         color: ClarityTokens.textPrimary
                         placeholderTextColor: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_bodySmall
@@ -548,10 +623,57 @@ Rectangle {
 
         // ---- STATE 3: POST / RESPONSE READER + 4-TIER DOCKED MEMO WORKBENCH ----
         ColumnLayout {
-            visible: root.hasActiveLens && root.currentScope !== "updates"
+            visible: root.hasActiveWorkSurface && (root.isForumActive || root.currentScope !== "updates")
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
+
+            // Apply-to-join / Application pending bar for non-member Spaces (`WP-M7-2`)
+            Rectangle {
+                visible: root.canApplyToActiveSpace || root.activeSpaceApplicationPending
+                objectName: "spaceApplyBanner"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 44
+                color: ClarityTokens.surfaceRaised
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: ClarityTokens.space_s16
+                    anchors.rightMargin: ClarityTokens.space_s16
+                    spacing: ClarityTokens.space_s8
+
+                    Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: root.activeSpaceApplicationPending
+                              ? ClarityStrings.spacesApplyPending
+                              : ((root.spaceDetailMap && root.spaceDetailMap.summary && root.spaceDetailMap.summary.display_name)
+                                 ? String(root.spaceDetailMap.summary.display_name) : "")
+                        color: ClarityTokens.textPrimary
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+
+                    ClarityButton {
+                        objectName: "spaceCanvasApplyBtn"
+                        visible: root.canApplyToActiveSpace
+                        variant: "primary"
+                        implicitHeight: 30
+                        iconSource: ClarityIcons.peopleUserPlus
+                        text: ClarityStrings.spacesApplyToJoin
+                        onClicked: if (root.appController) root.appController.openSpaceApplyDialog(root.activeLensId)
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+            }
 
             // Top Reader Bar (hidden in `<1340` compact docked Memo mode where 1-line `From:` strip + 1-row Memo header take over)
             Item {
@@ -614,6 +736,28 @@ Rectangle {
                         elide: Text.ElideRight
                     }
 
+                    // Transient live-update badge (`Updated just now`)
+                    Rectangle {
+                        objectName: "spaceLiveUpdatedPill"
+                        visible: Boolean(root.appController && root.appController.spaceLiveUpdatedVisible)
+                        radius: ClarityTokens.radius_capsule
+                        color: ClarityTokens.surfaceSelected
+                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                        border.color: ClarityTokens.accent
+                        implicitHeight: 24
+                        implicitWidth: liveUpdLbl.implicitWidth + ClarityTokens.space_s16
+
+                        Text {
+                            id: liveUpdLbl
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: ClarityStrings.spacesLiveUpdated
+                            color: ClarityTokens.accentText
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            font.weight: Font.DemiBold
+                        }
+                    }
+
                     // Quote in discussion (Note: duplicate top-bar "Dock memo" button removed per WP-M7-1e!)
                     ClarityButton {
                         objectName: "spaceQuoteInDiscussionBtn"
@@ -650,6 +794,59 @@ Rectangle {
                                     root.commentsRoomId,
                                     root.post.title ? String(root.post.title) : ClarityStrings.spacesComments,
                                     "comments")
+                            }
+                        }
+                    }
+
+                    // Post Edit / Publish / Archive / Delete menu (`WP-M7-2`)
+                    ClarityButton {
+                        id: postMoreBtn
+                        objectName: "spacePostMoreBtn"
+                        visible: root.postId.length > 0 &&
+                                 (root.canEditPost || root.canDeletePost ||
+                                  (root.canPublishPost && (root.hasPublishEvent || root.hasArchiveEvent)))
+                        variant: "icon"
+                        implicitWidth: 32
+                        implicitHeight: 32
+                        iconSource: ClarityIcons.actionMore
+                        accessibleLabel: ClarityStrings.timelineMoreActions
+                        onClicked: postMoreMenu.open()
+
+                        Menu {
+                            id: postMoreMenu
+                            objectName: "spacePostMoreMenu"
+                            y: postMoreBtn.height + 4
+
+                            MenuItem {
+                                objectName: "spacePostEditMenuItem"
+                                visible: root.canEditPost
+                                height: visible ? implicitHeight : 0
+                                text: ClarityStrings.spacesPostEdit
+                                onTriggered: if (root.appController) root.appController.openEditPostComposer(root.postId)
+                            }
+
+                            MenuItem {
+                                objectName: "spacePostPublishMenuItem"
+                                visible: root.canPublishPost && root.hasPublishEvent
+                                height: visible ? implicitHeight : 0
+                                text: ClarityStrings.spacesPostPublish
+                                onTriggered: if (root.appController) root.appController.setPostStatus(root.postId, "PUBLISH", 1)
+                            }
+
+                            MenuItem {
+                                objectName: "spacePostArchiveMenuItem"
+                                visible: root.canPublishPost && root.hasArchiveEvent
+                                height: visible ? implicitHeight : 0
+                                text: ClarityStrings.spacesPostArchive
+                                onTriggered: if (root.appController) root.appController.setPostStatus(root.postId, "ARCHIVE", -1)
+                            }
+
+                            MenuItem {
+                                objectName: "spacePostDeleteMenuItem"
+                                visible: root.canDeletePost
+                                height: visible ? implicitHeight : 0
+                                text: ClarityStrings.spacesPostDelete
+                                onTriggered: root.deleteConfirmOpen = true
                             }
                         }
                     }
@@ -1001,6 +1198,154 @@ Rectangle {
                             }
                         }
 
+                        // ---- POST REACTIONS BAR (`WP-M7-2`: interactive chips + picker, toggle-off on active emoji) ----
+                        ColumnLayout {
+                            visible: root.postId.length > 0 && (root.canReactPost || root.postReactionTotal > 0)
+                            objectName: "spacePostReactionsBar"
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Repeater {
+                                    model: {
+                                        const seen = ({})
+                                        const list = []
+                                        for (let i = 0; i < root.postReactionEmojis.length; ++i) {
+                                            const e = String(root.postReactionEmojis[i])
+                                            if (e.length > 0 && !seen[e]) { seen[e] = true; list.push(e) }
+                                        }
+                                        if (root.myReactionEmoji.length > 0 && !seen[root.myReactionEmoji]) {
+                                            list.push(root.myReactionEmoji)
+                                        }
+                                        return list
+                                    }
+
+                                    Rectangle {
+                                        required property string modelData
+                                        readonly property bool isMine: root.myReactionEmoji === modelData
+                                        objectName: "spacePostReactionChip_" + modelData
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: ClarityStrings.spacesPostReact + " " + modelData
+                                        Accessible.checked: isMine
+                                        implicitHeight: 28
+                                        implicitWidth: chipTxt.implicitWidth + ClarityTokens.space_s16
+                                        radius: ClarityTokens.radius_capsule
+                                        color: isMine ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceRaised
+                                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                        border.color: isMine ? ClarityTokens.accent : ClarityTokens.separator
+
+                                        Text {
+                                            id: chipTxt
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: modelData
+                                            color: isMine ? ClarityTokens.accentText : ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            enabled: root.canReactPost
+                                            cursorShape: root.canReactPost ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: if (root.appController && root.canReactPost) {
+                                                root.appController.reactToPost(root.postId, modelData)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: root.postReactionTotal > 0
+                                    objectName: "spacePostReactionTotalBadge"
+                                    implicitHeight: 28
+                                    implicitWidth: totalReactTxt.implicitWidth + ClarityTokens.space_s16
+                                    radius: ClarityTokens.radius_capsule
+                                    color: "transparent"
+
+                                    Text {
+                                        id: totalReactTxt
+                                        anchors.centerIn: parent
+                                        textFormat: Text.PlainText
+                                        text: String(root.postReactionTotal)
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "spacePostReactBtn"
+                                    visible: root.canReactPost
+                                    variant: "secondary"
+                                    active: root.reactionPickerOpen
+                                    implicitHeight: 28
+                                    iconSource: ClarityIcons.messageReact
+                                    text: ClarityStrings.spacesPostReact
+                                    onClicked: root.reactionPickerOpen = !root.reactionPickerOpen
+                                }
+                            }
+
+                            // Inline Reaction Picker tray (`allowed_reaction_emojis`)
+                            Rectangle {
+                                objectName: "spacePostReactionPicker"
+                                visible: root.reactionPickerOpen && root.canReactPost
+                                Layout.preferredHeight: 38
+                                Layout.preferredWidth: pickerRow.implicitWidth + ClarityTokens.space_s16
+                                radius: ClarityTokens.radius_capsule
+                                color: ClarityTokens.surfaceRaised
+                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                border.color: ClarityTokens.separator
+
+                                RowLayout {
+                                    id: pickerRow
+                                    anchors.centerIn: parent
+                                    spacing: ClarityTokens.space_s4
+
+                                    Repeater {
+                                        model: root.allowedReactionEmojis
+
+                                        Rectangle {
+                                            required property string modelData
+                                            readonly property bool isMine: root.myReactionEmoji === modelData
+                                            objectName: "spacePostReactionPick_" + modelData
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: modelData
+                                            implicitWidth: 30
+                                            implicitHeight: 30
+                                            radius: 15
+                                            color: isMine ? ClarityTokens.surfaceSelected
+                                                          : (pickHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+                                            border.width: isMine ? 1 : 0
+                                            border.color: ClarityTokens.accent
+
+                                            HoverHandler { id: pickHover }
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                textFormat: Text.PlainText
+                                                text: modelData
+                                                font.pixelSize: 15
+                                            }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    root.reactionPickerOpen = false
+                                                    if (root.appController) {
+                                                        root.appController.reactToPost(root.postId, modelData)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // ---- TYPED CARD 1: POLL (strictly gated by Rust `shouldShowPollResults` / `shouldShowPollTotal`!) ----
                         Rectangle {
                             visible: root.poll !== null
@@ -1178,9 +1523,9 @@ Rectangle {
                             }
                         }
 
-                        // ---- TYPED CARD 2: CALLOUT & RESPONSES -> REVIEW MODE ----
+                        // ---- TYPED CARD 2: CALLOUT & RESPONSES -> ADD RESPONSE + REVIEW MODE ----
                         Rectangle {
-                            visible: !root.inReviewMode && root.responseCount > 0
+                            visible: !root.inReviewMode && (root.responseCount > 0 || root.canRespondToPost)
                             objectName: "spaceCalloutResponsesCard"
                             Layout.fillWidth: true
                             implicitHeight: calloutRow.implicitHeight + ClarityTokens.space_s32
@@ -1196,7 +1541,7 @@ Rectangle {
                                 anchors.verticalCenter: parent.verticalCenter
                                 anchors.leftMargin: ClarityTokens.space_s16
                                 anchors.rightMargin: ClarityTokens.space_s16
-                                spacing: ClarityTokens.space_s12
+                                spacing: ClarityTokens.space_s8
 
                                 ColumnLayout {
                                     Layout.fillWidth: true
@@ -1224,7 +1569,19 @@ Rectangle {
                                 }
 
                                 ClarityButton {
+                                    objectName: "spaceAddResponseBtn"
+                                    visible: root.canRespondToPost
+                                    Layout.alignment: Qt.AlignVCenter
+                                    variant: root.responseCount > 0 ? "secondary" : "primary"
+                                    implicitHeight: 34
+                                    iconSource: ClarityIcons.actionPlus
+                                    text: ClarityStrings.spacesAddResponse
+                                    onClicked: if (root.appController) root.appController.openNewResponseComposer(root.postId, "text")
+                                }
+
+                                ClarityButton {
                                     objectName: "spaceEnterReviewModeBtn"
+                                    visible: root.responseCount > 0
                                     Layout.alignment: Qt.AlignVCenter
                                     variant: "primary"
                                     implicitHeight: 34
@@ -1757,6 +2114,87 @@ Rectangle {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             docController: root.dockedMemoCtrl
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Native Delete Post confirmation modal (`WP-M7-2`)
+    Rectangle {
+        objectName: "spacePostDeleteConfirmDialog"
+        visible: root.deleteConfirmOpen
+        anchors.fill: parent
+        z: 50
+        color: Qt.rgba(0, 0, 0, ClarityTokens.isDark ? 0.52 : 0.32)
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.deleteConfirmOpen = false
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(380, root.width - 48)
+            implicitHeight: delConfirmCol.implicitHeight + ClarityTokens.space_s32
+            radius: ClarityTokens.radius_r14
+            color: ClarityTokens.surfaceCanvas
+            border.width: Clarity.hairline(Screen.devicePixelRatio)
+            border.color: ClarityTokens.separator
+
+            MouseArea { anchors.fill: parent }
+
+            ColumnLayout {
+                id: delConfirmCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: ClarityTokens.space_s16
+                spacing: ClarityTokens.space_s12
+
+                Text {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.spacesPostDelete
+                    color: ClarityTokens.textPrimary
+                    font.pixelSize: ClarityTokens.fontSize_title
+                    font.weight: Font.DemiBold
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.spacesPostDeleteConfirm
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_bodySmall
+                    wrapMode: Text.Wrap
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: ClarityTokens.space_s8
+
+                    Item { Layout.fillWidth: true }
+
+                    ClarityButton {
+                        objectName: "spacePostDeleteCancelBtn"
+                        variant: "secondary"
+                        implicitHeight: 32
+                        text: ClarityStrings.signinCancel
+                        onClicked: root.deleteConfirmOpen = false
+                    }
+
+                    ClarityButton {
+                        objectName: "spacePostDeleteConfirmBtn"
+                        variant: "destructive"
+                        implicitHeight: 32
+                        text: ClarityStrings.spacesPostDelete
+                        onClicked: {
+                            root.deleteConfirmOpen = false
+                            if (root.appController && root.postId.length > 0) {
+                                root.appController.deletePost(root.postId)
+                            }
                         }
                     }
                 }

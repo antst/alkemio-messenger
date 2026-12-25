@@ -330,6 +330,53 @@ public:
     void openWopiDocument(const QString &documentId,
                           std::function<void(BackendResult<WopiDocumentSessionDto>)> cb) override;
 
+    // WP-M7-2: Spaces Phase 2 — Contribute, React, Watch, Search, Apply, Forum & Live Updates
+    void savePostDraftJson(const QString &draftJson,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void listPostDraftsJson(const QString &spaceId,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void deletePostDraft(const QString &draftId,
+                         std::function<void(BackendResult<bool>)> cb) override;
+    void publishPostDraftJson(const QString &draftId,
+                              std::function<void(BackendResult<QString>)> cb) override;
+    void createStandaloneDocumentJson(const QString &reqJson,
+                                      std::function<void(BackendResult<QString>)> cb) override;
+    void updatePostJson(const QString &reqJson,
+                        std::function<void(BackendResult<QString>)> cb) override;
+    void deletePost(const QString &postId,
+                    std::function<void(BackendResult<QString>)> cb) override;
+    void setPostStatusJson(const QString &postId,
+                           const QString &event,
+                           int notifyMode,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void reactToPostJson(const QString &postId,
+                         const QString &emoji,
+                         std::function<void(BackendResult<QString>)> cb) override;
+    void searchAlkemioJson(const QString &queryJson,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void applyToSpaceJson(const QString &spaceId,
+                          const QString &answersJson,
+                          std::function<void(BackendResult<QString>)> cb) override;
+    void markActivityItemOpened(const QString &notificationId,
+                                bool opened,
+                                std::function<void(BackendResult<Unit>)> cb) override;
+    void listOpenedActivityItemIdsJson(std::function<void(BackendResult<QString>)> cb) override;
+    void getPlatformForumJson(std::function<void(BackendResult<QString>)> cb) override;
+    void setRoomWatched(const QString &roomId,
+                        const QString &spaceId,
+                        RoomKind kind,
+                        const QString &title,
+                        bool watched,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void isRoomWatched(const QString &roomId,
+                       std::function<void(BackendResult<bool>)> cb) override;
+    void listWatchedSpaceRoomsJson(const QString &spaceId,
+                                   std::function<void(BackendResult<QString>)> cb) override;
+    void setLiveContext(const QString &spaceId,
+                        const QString &postId,
+                        const QString &forumId,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+
     /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
     void shutdownSync();
 
@@ -358,6 +405,7 @@ private:
     std::atomic<bool> m_stopEventPump{false};
     std::unique_ptr<QThread> m_eventThread;
     std::unique_ptr<QThread> m_docEventThread;
+    std::unique_ptr<QThread> m_spaceLiveEventThread;
     QThreadPool m_workerPool;
     QThreadPool m_callMediaPool;    // Single-threaded FIFO queue for all LiveKit media commands
     QThreadPool m_roomInterestPool; // Single-threaded FIFO queue for RoomInterest slot transitions

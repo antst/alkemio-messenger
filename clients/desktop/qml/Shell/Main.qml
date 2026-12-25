@@ -653,6 +653,41 @@ ApplicationWindow {
             }
         } else if (AlkemioInitialScene === "spaces-docked-memo") {
             shellView.showVisualQaSpacesDockedMemo()
+        } else if (AlkemioInitialScene === "spaces-post-composer") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "spaces"
+                AlkemioApp.activateSpaceLens("space-coastal")
+                AlkemioApp.seedDraftsForDemo()
+                AlkemioApp.openDraftInComposer("draft-coastal-failed")
+            }
+        } else if (AlkemioInitialScene === "spaces-reactions-watch") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "spaces"
+                AlkemioApp.activateSpaceLens("space-coastal")
+                AlkemioApp.selectSpacePost("post-coastal-callout")
+                AlkemioApp.openSpaceDiscussion("room-post-callout-comments", "Pilot location proposals", "comments")
+                AlkemioApp.toggleRoomWatched("room-post-callout-comments", "space-coastal", "comments", "Pilot location proposals")
+            }
+        } else if (AlkemioInitialScene === "spaces-scoped-search") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "spaces"
+                AlkemioApp.activateSpaceLens("space-coastal")
+                AlkemioApp.openSpaceSearch("space")
+                AlkemioApp.runSpaceSearch("pilot", "space", "", false)
+            }
+        } else if (AlkemioInitialScene === "spaces-apply-form") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "spaces"
+                AlkemioApp.activateSpaceLens("space-watershed")
+                AlkemioApp.openSpaceApplyDialog("space-watershed")
+            }
+        } else if (AlkemioInitialScene === "spaces-forum") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "spaces"
+                AlkemioApp.openPlatformForum("cat-forum-discussions")
+                AlkemioApp.selectSpacePost("post-forum-disc-1")
+                AlkemioApp.openSpaceDiscussion("room-forum-disc-1", "Cross-harbor sensor calibration standards", "comments")
+            }
         } else if (AlkemioInitialScene === "pdf-popout") {
             if (AlkemioApp) {
                 AlkemioApp.openDocument(

@@ -342,6 +342,20 @@ void NotificationFeedModel::clearQueueItemCompletedLocally(const QString &notifi
     rebuildVisible();
 }
 
+void NotificationFeedModel::mergeCompletedQueueItemIds(const QStringList &notificationIds) {
+    bool changed = false;
+    for (const QString &raw : notificationIds) {
+        const QString nid = raw.trimmed();
+        if (!nid.isEmpty() && !m_completedQueueItemIds.contains(nid)) {
+            m_completedQueueItemIds.insert(nid);
+            changed = true;
+        }
+    }
+    if (changed) {
+        rebuildVisible();
+    }
+}
+
 void NotificationFeedModel::toggleGroupExpanded(const QString &groupId) {
     const QString gid = groupId.trimmed();
     if (gid.isEmpty()) {

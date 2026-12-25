@@ -702,12 +702,14 @@ void LiveAlkemioBackend::stopActiveClientLocked() {
     std::shared_ptr<ClientInstance> oldClient;
     std::unique_ptr<QThread> oldThread;
     std::unique_ptr<QThread> oldDocThread;
+    std::unique_ptr<QThread> oldSpaceLiveThread;
     {
         QMutexLocker locker(&m_clientMutex);
         m_stopEventPump.store(true, std::memory_order_release);
         oldClient = std::move(m_client);
         oldThread = std::move(m_eventThread);
         oldDocThread = std::move(m_docEventThread);
+        oldSpaceLiveThread = std::move(m_spaceLiveEventThread);
     }
 
     if (oldClient) {
@@ -721,6 +723,10 @@ void LiveAlkemioBackend::stopActiveClientLocked() {
     if (oldDocThread) {
         oldDocThread->quit();
         oldDocThread->wait();
+    }
+    if (oldSpaceLiveThread) {
+        oldSpaceLiveThread->quit();
+        oldSpaceLiveThread->wait();
     }
 }
 
@@ -827,7 +833,7 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
     });
     thread->setObjectName(QStringLiteral("AlkemioEventPump"));
 
-    auto *docThread = QThread::create([this, self, instance = std::move(instance)]() {
+    auto *docThread = QThread::create([this, self, instance]() {
         auto sub = instance->client->subscribe_document_events();
         if (sub.error.has_error) {
             return;
@@ -864,13 +870,52 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
     });
     docThread->setObjectName(QStringLiteral("AlkemioDocEventPump"));
 
+    auto *spaceLiveThread = QThread::create([this, self, instance = std::move(instance)]() {
+        auto sub = instance->client->subscribe_space_live_events();
+        if (sub.error.has_error) {
+            return;
+        }
+        while (!m_stopEventPump.load(std::memory_order_acquire) &&
+               !m_shuttingDown.load(std::memory_order_acquire)) {
+            const auto ev = instance->client->wait_space_live_event(*sub.events, 400);
+            if (ev.closed ||
+                m_stopEventPump.load(std::memory_order_acquire) ||
+                m_shuttingDown.load(std::memory_order_acquire) || !self) {
+                break;
+            }
+            if (!ev.refresh_all && !ev.event_json.has_value) {
+                continue;
+            }
+            const QString eventJson = ev.event_json.has_value ? toQString(ev.event_json.value) : QString();
+            const bool refreshAll = ev.refresh_all;
+            QMetaObject::invokeMethod(
+                self,
+                [self, instance, eventJson, refreshAll]() {
+                    if (!self) {
+                        return;
+                    }
+                    {
+                        QMutexLocker locker(&self->m_clientMutex);
+                        if (self->m_client != instance) {
+                            return;
+                        }
+                    }
+                    emit self->spaceLiveEventReceived(eventJson, refreshAll);
+                },
+                Qt::QueuedConnection);
+        }
+    });
+    spaceLiveThread->setObjectName(QStringLiteral("AlkemioSpaceLivePump"));
+
     {
         QMutexLocker locker(&m_clientMutex);
         m_eventThread.reset(thread);
         m_docEventThread.reset(docThread);
+        m_spaceLiveEventThread.reset(spaceLiveThread);
     }
     thread->start();
     docThread->start();
+    spaceLiveThread->start();
 }
 
 void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance> &source,
@@ -5690,6 +5735,588 @@ void LiveAlkemioBackend::evictSpaceLocalState(const QString &spaceId,
         const auto res = inst->client->evict_space_local_state(
             spaceId.toStdString(),
             rust::Slice<const rust::String>(rooms.data(), rooms.size()));
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+// ---- WP-M7-2: Spaces Phase 2 — Contribute, React, Watch, Search, Apply, Forum & Live Updates ----
+
+void LiveAlkemioBackend::savePostDraftJson(const QString &draftJson,
+                                           std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, draftJson, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->save_post_draft_json(draftJson.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::listPostDraftsJson(const QString &spaceId,
+                                            std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::ok(QStringLiteral("[]")));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, spaceId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->list_post_drafts_json(spaceId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::deletePostDraft(const QString &draftId,
+                                         std::function<void(BackendResult<bool>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<bool>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, draftId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->delete_post_draft(draftId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<bool>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const bool deleted = res.value;
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), deleted]() { cbFn(BackendResult<bool>::ok(deleted)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::publishPostDraftJson(const QString &draftId,
+                                              std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, draftId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->publish_post_draft_json(draftId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::createStandaloneDocumentJson(const QString &reqJson,
+                                                      std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, reqJson, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->create_standalone_document_json(reqJson.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::updatePostJson(const QString &reqJson,
+                                        std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, reqJson, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->update_post_json(reqJson.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::deletePost(const QString &postId,
+                                    std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, postId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->delete_post(postId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString deletedId = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), deletedId]() { cbFn(BackendResult<QString>::ok(deletedId)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::setPostStatusJson(const QString &postId,
+                                           const QString &event,
+                                           int notifyMode,
+                                           std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, postId, event, notifyMode, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->set_post_status_json(
+            postId.toStdString(), event.toStdString(), notifyMode);
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::reactToPostJson(const QString &postId,
+                                         const QString &emoji,
+                                         std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, postId, emoji, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->react_to_post_json(postId.toStdString(), emoji.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::searchAlkemioJson(const QString &queryJson,
+                                           std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, queryJson, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->search_alkemio_json(queryJson.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::applyToSpaceJson(const QString &spaceId,
+                                          const QString &answersJson,
+                                          std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, spaceId, answersJson, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->apply_to_space_json(
+            spaceId.toStdString(), answersJson.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::markActivityItemOpened(const QString &notificationId,
+                                                bool opened,
+                                                std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::ok(Unit{}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, notificationId, opened, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->mark_activity_item_opened(notificationId.toStdString(), opened);
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::listOpenedActivityItemIdsJson(std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::ok(QStringLiteral("[]")));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->list_opened_activity_item_ids_json();
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::getPlatformForumJson(std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::ok(QStringLiteral("null")));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->get_platform_forum_json();
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::setRoomWatched(const QString &roomId,
+                                        const QString &spaceId,
+                                        RoomKind kind,
+                                        const QString &title,
+                                        bool watched,
+                                        std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    const cb::CppRoomKind cppKind = toCppRoomKind(kind);
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, roomId, spaceId, cppKind, title, watched, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->set_room_watched(
+            roomId.toStdString(), spaceId.toStdString(), cppKind, title.toStdString(), watched);
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::isRoomWatched(const QString &roomId,
+                                       std::function<void(BackendResult<bool>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<bool>::ok(false));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, roomId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->is_room_watched(roomId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<bool>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const bool watched = res.value;
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), watched]() { cbFn(BackendResult<bool>::ok(watched)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::listWatchedSpaceRoomsJson(const QString &spaceId,
+                                                   std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::ok(QStringLiteral("[]")));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, spaceId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->list_watched_space_rooms_json(spaceId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::setLiveContext(const QString &spaceId,
+                                        const QString &postId,
+                                        const QString &forumId,
+                                        std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::ok(Unit{}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_roomInterestPool.start([self, inst, spaceId, postId, forumId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->set_live_context(
+            spaceId.toStdString(), postId.toStdString(), forumId.toStdString());
         if (!self) {
             return;
         }

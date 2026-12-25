@@ -805,4 +805,26 @@ QString RustCoreHelpers::safeWopiBrowserUrl(const QString &canonicalWebUrl, cons
 #endif
 }
 
+bool RustCoreHelpers::isPersonalMentionNotification(const QString &kind) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return cb::is_personal_mention_notification(kind.toStdString());
+#else
+    const QString k = kind.trimmed().toLower();
+    return k == QLatin1String("mentioned_in_comment") ||
+           k == QLatin1String("mentioned_in_post") ||
+           k == QLatin1String("mentioned_in_document") ||
+           k == QLatin1String("mentioned") ||
+           k == QLatin1String("user_mentioned");
+#endif
+}
+
+bool RustCoreHelpers::postNeedsUserAttentionJson(const QString &postJson) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return cb::post_needs_user_attention_json(postJson.toStdString());
+#else
+    Q_UNUSED(postJson);
+    return false;
+#endif
+}
+
 } // namespace alkemio::bridge

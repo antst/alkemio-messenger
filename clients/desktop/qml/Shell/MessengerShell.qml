@@ -819,6 +819,17 @@ Item {
                 authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
                 signalOwner: root.appController
                 acceptMainWorkbenchQuotes: true
+                watchVisible: true
+                isWatched: Boolean(root.appController && root.appController.spaceDiscussionRoomWatched)
+                onToggleWatch: function() {
+                    if (root.appController && root.appController.spaceDiscussionRoomId) {
+                        root.appController.toggleRoomWatched(
+                            root.appController.spaceDiscussionRoomId,
+                            root.appController.activeSpaceLensId,
+                            "comments",
+                            root.appController.spaceDiscussionTitle)
+                    }
+                }
                 onSendMessage: function(txt) {
                     if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
                 }
@@ -837,6 +848,17 @@ Item {
                 visible: Boolean(root.appController && root.appController.spaceWelcomeVisible)
                 anchors.fill: parent
                 z: 40
+                appController: root.appController
+            }
+
+            // WP-M7-2 overlays: Post/Response Composer, Scoped Search, and Membership Application
+            SpacePostComposerDialog {
+                appController: root.appController
+            }
+            SpaceSearchDialog {
+                appController: root.appController
+            }
+            SpaceApplyDialog {
                 appController: root.appController
             }
         }

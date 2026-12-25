@@ -3410,5 +3410,171 @@ Item {
                 nullPollMock.destroy()
             }
         }
+
+        function test_wp_m7_2b_composer_reactions_watch_search_apply_and_forum() {
+            // 1. SpacePostComposerDialog: all 8 kinds, failed error banner, Retry publish, disabled while publishing
+            const compMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool postComposerOpen: true
+                    property bool postComposerIsEdit: false
+                    property bool postComposerPublishing: false
+                    property bool postComposerDraftSaved: true
+                    property string postComposerError: "Network timeout while publishing"
+                    property string forumId: "forum-platform"
+                    property var postComposerDraft: ({
+                        id: "draft-1",
+                        space_id: "space-coastal",
+                        parent_id: "space-coastal",
+                        parent_is_post: false,
+                        kind: "memo",
+                        title: "Q3 Tidal Notes",
+                        tagline: "Draft summary",
+                        description: "Baseline notes",
+                        notify_members: true,
+                        publish_state: "failed",
+                        last_error: "Network timeout while publishing"
+                    })
+                    property int savedCalls: 0
+                    property int publishCalls: 0
+                    property int discardCalls: 0
+                    function savePostComposerDraft(f) { savedCalls += 1 }
+                    function publishPostComposerDraft(f) { publishCalls += 1 }
+                    function discardPostDraft(id) { discardCalls += 1 }
+                    function closePostComposer() { postComposerOpen = false }
+                }
+            `, testRoot)
+            const compDlgComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpacePostComposerDialog.qml")
+            compare(compDlgComp.status, Component.Ready)
+            const compDlg = compDlgComp.createObject(testRoot, { appController: compMock, width: 820, height: 640 })
+            verify(compDlg !== null)
+            try {
+                waitForRendering(compDlg)
+                verify(findChild(compDlg, "spaceComposerKind_office_drawing") !== null)
+                const errBanner = findChild(compDlg, "spacePostComposerErrorBanner")
+                const pubBtn = findChild(compDlg, "spacePostComposerPublishBtn")
+                const titleField = findChild(compDlg, "spacePostComposerTitleInput")
+                verify(errBanner !== null && errBanner.visible)
+                compare(pubBtn.text, ClarityStrings.spacesDraftRetryPublish)
+                compare(titleField.enabled, true)
+                // While publishing, all inputs and Publish button MUST be disabled!
+                compMock.postComposerPublishing = true
+                compare(titleField.enabled, false)
+                compare(pubBtn.enabled, false)
+                compare(pubBtn.text, ClarityStrings.spacesDraftPublishing)
+            } finally {
+                compDlg.destroy()
+                compMock.destroy()
+            }
+
+            // 2. SpaceApplyDialog: required validation + VERBATIM trailing-space question key & exact sort_order!
+            const applyMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool spaceApplyDialogOpen: true
+                    property string spaceApplySpaceId: "space-watershed"
+                    property string spaceApplySpaceName: "Watershed Fellowship"
+                    property bool spaceApplySubmitting: false
+                    property string spaceApplyError: ""
+                    property var spaceApplyForm: ({
+                        description: "Share your watershed background.",
+                        message_max_length: 400,
+                        questions: [
+                            { question: "Which basin do you monitor? ", explanation: "Include district.", required: true, max_length: 120, sort_order: 1.5 }
+                        ]
+                    })
+                    property var submittedAnswers: []
+                    function submitSpaceApplication(sid, answers) { submittedAnswers = answers }
+                    function closeSpaceApplyDialog() { spaceApplyDialogOpen = false }
+                }
+            `, testRoot)
+            const applyComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceApplyDialog.qml")
+            compare(applyComp.status, Component.Ready)
+            const applyDlg = applyComp.createObject(testRoot, { appController: applyMock, width: 780, height: 600 })
+            verify(applyDlg !== null)
+            try {
+                waitForRendering(applyDlg)
+                const submitBtn = findChild(applyDlg, "spaceApplySubmitBtn")
+                const ans0 = findChild(applyDlg, "spaceApplyAnswerInput_0")
+                verify(submitBtn !== null && ans0 !== null)
+                compare(submitBtn.enabled, false) // required empty -> disabled
+                ans0.text = "North Basin"
+                compare(submitBtn.enabled, true)
+                mouseClick(submitBtn)
+                compare(applyMock.submittedAnswers.length, 1)
+                // Verbatim trailing space MUST NOT be trimmed!
+                compare(applyMock.submittedAnswers[0].question, "Which basin do you monitor? ")
+                compare(applyMock.submittedAnswers[0].sort_order, 1.5)
+            } finally {
+                applyDlg.destroy()
+                applyMock.destroy()
+            }
+
+            // 3. SpaceSearchDialog: scope chips, category chips, categorized hits, hit activation
+            const searchMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool spaceSearchOpen: true
+                    property string activeSpaceLensId: "space-coastal"
+                    property string activeSpaceStageId: "stage-2"
+                    property var activeSpaceDetail: ({ summary: { display_name: "Coastal Resilience" } })
+                    property string spaceSearchQuery: "pilot"
+                    property string spaceSearchScope: "space"
+                    property string spaceSearchCategory: ""
+                    property bool spaceSearchLoading: false
+                    property bool spaceSearchHasMore: false
+                    property var spaceSearchBuckets: [
+                        { category: "CONTRIBUTIONS", total: 1, hits: [{ id: "post-1", entity_type: "callout", title: "Pilot location proposals", space_title: "Coastal Resilience", snippet: "Site proposals" }] }
+                    ]
+                    property string openedHitId: ""
+                    function runSpaceSearch(t, s, c, m) {}
+                    function openSpaceSearchHit(h) { openedHitId = h.id }
+                    function closeSpaceSearch() { spaceSearchOpen = false }
+                }
+            `, testRoot)
+            const searchComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceSearchDialog.qml")
+            compare(searchComp.status, Component.Ready)
+            const searchDlg = searchComp.createObject(testRoot, { appController: searchMock, width: 820, height: 640 })
+            verify(searchDlg !== null)
+            try {
+                waitForRendering(searchDlg)
+                verify(findChild(searchDlg, "spaceSearchScope_space") !== null)
+                verify(findChild(searchDlg, "spaceSearchScope_stage") !== null)
+                verify(findChild(searchDlg, "spaceSearchScope_all") !== null)
+                const hitRow = findChild(searchDlg, "spaceSearchHit_post-1")
+                verify(hitRow !== null && hitRow.visible)
+                mouseClick(hitRow)
+                compare(searchMock.openedHitId, "post-1")
+            } finally {
+                searchDlg.destroy()
+                searchMock.destroy()
+            }
+
+            // 4. Reactions bar, Watch toggle, "Write a comment…" placeholder, Drafts band & Forum sidebar
+            const discComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceDiscussionDrawer.qml")
+            compare(discComp.status, Component.Ready)
+            let watchToggles = 0
+            const disc = discComp.createObject(testRoot, {
+                width: 320, height: 480,
+                roomId: "room-comments-1",
+                watchVisible: true,
+                isWatched: false,
+                onToggleWatch: function() { watchToggles += 1; disc.isWatched = !disc.isWatched }
+            })
+            verify(disc !== null)
+            try {
+                waitForRendering(disc)
+                const watchBtn = findChild(disc, "spaceDiscussionWatchBtn")
+                const discInput = findChild(disc, "spaceDiscussionInput")
+                verify(watchBtn !== null && watchBtn.visible && discInput !== null)
+                compare(discInput.placeholderText, ClarityStrings.spacesWriteCommentPlaceholder)
+                compare(watchBtn.text, ClarityStrings.spacesRoomWatch)
+                watchBtn.clicked()
+                compare(watchToggles, 1)
+                compare(watchBtn.text, ClarityStrings.spacesRoomWatching)
+            } finally {
+                disc.destroy()
+            }
+        }
     }
 }

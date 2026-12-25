@@ -6524,6 +6524,222 @@ private slots:
 
         ctrl.signOut();
     }
+
+    void wpM72bDraftsPublishReactionsWatchSearchApplyForumLiveAndOpenedMentions() {
+        auto mockPtr = std::make_unique<MockAlkemioBackend>(true);
+        MockAlkemioBackend *mock = mockPtr.get();
+        AlkemioController ctrl(std::move(mockPtr), std::make_unique<StubPlatformShim>());
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. Drafts, autosave, failed publish + explicit Retry (NEVER auto-retried!), confirmed publish -> open created doc
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QCOMPARE(mock->lastLiveContextSpaceId(), QStringLiteral("space-coastal"));
+
+        ctrl.openNewPostComposer(QStringLiteral("memo"), QStringLiteral("space-coastal"), QStringLiteral("stage-coastal-2"));
+        QCOMPARE(ctrl.postComposerOpen(), true);
+        ctrl.savePostComposerDraft(QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("memo")},
+            {QStringLiteral("title"), QStringLiteral("Basin Monitoring Memo")},
+            {QStringLiteral("tagline"), QStringLiteral("Draft notes for Q3 tides.")},
+            {QStringLiteral("description"), QStringLiteral("Shared acoustic tide-gauge maintenance checklist.")},
+        });
+        QCOMPARE(ctrl.postComposerDraftSaved(), true);
+        QCOMPARE(ctrl.spaceDrafts().size(), 1);
+        const QString draftId = ctrl.postComposerDraft().value(QStringLiteral("id")).toString();
+        QVERIFY(!draftId.isEmpty());
+
+        // Simulated publish error preserves draft with `failed` + `last_error`
+        mock->setFailNextDraftPublishForTest(QStringLiteral("Temporary upload outage"));
+        ctrl.publishPostComposerDraft(QVariantMap{
+            {QStringLiteral("title"), QStringLiteral("Basin Monitoring Memo")},
+        });
+        QCOMPARE(ctrl.postComposerPublishing(), false);
+        QCOMPARE(ctrl.postComposerError(), QStringLiteral("Temporary upload outage"));
+        QCOMPARE(ctrl.spaceDrafts().size(), 1);
+        QCOMPARE(ctrl.spaceDrafts().first().toMap().value(QStringLiteral("publish_state")).toString(),
+                 QStringLiteral("failed"));
+
+        // Explicit Retry succeeds, clears draft, and opens the newly created Memo document!
+        ctrl.publishSavedDraft(draftId);
+        QCOMPARE(ctrl.postComposerOpen(), false);
+        QCOMPARE(ctrl.spaceDrafts().size(), 0);
+        QVERIFY(!ctrl.openDocumentIds().isEmpty());
+
+        // Edit post, Archive/Publish status transition, Delete post, and Standalone document creation
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-callout"));
+        QCOMPARE(mock->lastLiveContextPostId(), QStringLiteral("post-coastal-callout"));
+        ctrl.openEditPostComposer(QStringLiteral("post-coastal-callout"));
+        QCOMPARE(ctrl.postComposerIsEdit(), true);
+        ctrl.submitEditPost(QVariantMap{
+            {QStringLiteral("title"), QStringLiteral("Pilot location proposals (updated)")},
+            {QStringLiteral("tagline"), QStringLiteral("Updated municipal site submissions.")},
+        });
+        QCOMPARE(ctrl.postComposerOpen(), false);
+        QCOMPARE(ctrl.activePostDetail().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("Pilot location proposals (updated)"));
+
+        ctrl.setPostStatus(QStringLiteral("post-coastal-callout"), QStringLiteral("ARCHIVE"), -1);
+        QCOMPARE(ctrl.activePostDetail().value(QStringLiteral("status")).toString(), QStringLiteral("archived"));
+        ctrl.setPostStatus(QStringLiteral("post-coastal-callout"), QStringLiteral("PUBLISH"), 1);
+        QCOMPARE(ctrl.activePostDetail().value(QStringLiteral("status")).toString(), QStringLiteral("published"));
+
+        // 2. Post Reactions (react + toggle-off on active emoji)
+        const int beforeReactTotal = ctrl.activePostDetail().value(QStringLiteral("reaction_total")).toInt();
+        ctrl.reactToPost(QStringLiteral("post-coastal-callout"), QStringLiteral("\U0001F4A1"));
+        QCOMPARE(ctrl.activePostDetail().value(QStringLiteral("my_reaction_emoji")).toString(),
+                 QStringLiteral("\U0001F4A1"));
+        // Clicking the active emoji again toggles it off (`emoji = ""`) and decrements total!
+        ctrl.reactToPost(QStringLiteral("post-coastal-callout"), QStringLiteral("\U0001F4A1"));
+        QVERIFY(ctrl.activePostDetail().value(QStringLiteral("my_reaction_emoji")).toString().isEmpty());
+        QCOMPARE(ctrl.activePostDetail().value(QStringLiteral("reaction_total")).toInt(), beforeReactTotal - 1);
+
+        // 3. Room Watch Toggle (Discussion drawer & Space Updates)
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"),
+                                 QStringLiteral("Pilot location proposals"),
+                                 QStringLiteral("comments"));
+        QCOMPARE(ctrl.spaceDiscussionRoomWatched(), false);
+        ctrl.toggleRoomWatched(QStringLiteral("room-post-callout-comments"),
+                               QStringLiteral("space-coastal"),
+                               QStringLiteral("comments"),
+                               QStringLiteral("Pilot location proposals"));
+        QCOMPARE(ctrl.spaceDiscussionRoomWatched(), true);
+        QCOMPARE(ctrl.isRoomWatched(QStringLiteral("room-post-callout-comments")), true);
+        ctrl.toggleRoomWatched(QStringLiteral("room-post-callout-comments"),
+                               QStringLiteral("space-coastal"),
+                               QStringLiteral("comments"),
+                               QStringLiteral("Pilot location proposals"));
+        QCOMPARE(ctrl.spaceDiscussionRoomWatched(), false);
+
+        // 4. Server-Backed Scoped Search (`size: 0` + scope_id + hit routing)
+        ctrl.openSpaceSearch(QStringLiteral("space"));
+        QCOMPARE(ctrl.spaceSearchOpen(), true);
+        ctrl.runSpaceSearch(QStringLiteral("pilot"), QStringLiteral("space"), QString(), false);
+        QVERIFY(!ctrl.spaceSearchBuckets().isEmpty());
+        const QJsonObject sentQuery = QJsonDocument::fromJson(mock->lastSearchQueryJson().toUtf8()).object();
+        QCOMPARE(sentQuery.value(QStringLiteral("size")).toInt(), 0);
+        QCOMPARE(sentQuery.value(QStringLiteral("scope_id")).toString(), QStringLiteral("space-coastal"));
+        const QVariantMap firstHit =
+            ctrl.spaceSearchBuckets().first().toMap().value(QStringLiteral("hits")).toList().first().toMap();
+        ctrl.openSpaceSearchHit(firstHit);
+        QCOMPARE(ctrl.spaceSearchOpen(), false);
+
+        // 5. Space Membership Application — CRITICAL verbatim `question` key (with trailing space!) + exact `sort_order`
+        ctrl.activateSpaceLens(QStringLiteral("space-watershed"));
+        ctrl.openSpaceApplyDialog(QStringLiteral("space-watershed"));
+        QCOMPARE(ctrl.spaceApplyDialogOpen(), true);
+        const QVariantList formQs = ctrl.spaceApplyForm().value(QStringLiteral("questions")).toList();
+        QCOMPARE(formQs.size(), 2);
+        const QString verbatimQ0 = formQs.at(0).toMap().value(QStringLiteral("question")).toString();
+        QVERIFY(verbatimQ0.endsWith(QLatin1Char(' '))); // trailing space MUST survive verbatim!
+        ctrl.submitSpaceApplication(
+            QStringLiteral("space-watershed"),
+            QVariantList{
+                QVariantMap{
+                    {QStringLiteral("question"), verbatimQ0},
+                    {QStringLiteral("value"), QStringLiteral("North Basin municipal hydrology team")},
+                    {QStringLiteral("sort_order"), 1.0},
+                },
+            });
+        QCOMPARE(ctrl.spaceApplyDialogOpen(), false);
+        QCOMPARE(mock->lastSubmittedApplicationSpaceId(), QStringLiteral("space-watershed"));
+        const QJsonArray sentAnswers =
+            QJsonDocument::fromJson(mock->lastSubmittedApplicationAnswersJson().toUtf8()).array();
+        QCOMPARE(sentAnswers.size(), 1);
+        QCOMPARE(sentAnswers.at(0).toObject().value(QStringLiteral("question")).toString(), verbatimQ0);
+        QCOMPARE(sentAnswers.at(0).toObject().value(QStringLiteral("sort_order")).toDouble(), 1.0);
+        QCOMPARE(ctrl.activeSpaceDetail().value(QStringLiteral("membership")).toMap()
+                     .value(QStringLiteral("status")).toString(),
+                 QStringLiteral("applied"));
+
+        // 6. Platform Forum + Live Context + Create Discussion
+        QCOMPARE(ctrl.forumAvailable(), true);
+        ctrl.openPlatformForum(QStringLiteral("cat-forum-discussions"));
+        QCOMPARE(ctrl.forumActive(), true);
+        QCOMPARE(mock->lastLiveContextForumId(), QStringLiteral("forum-platform"));
+        QVERIFY(ctrl.activeForumPosts().size() >= 2);
+        ctrl.openNewForumDiscussionComposer(QStringLiteral("cat-forum-discussions"));
+        ctrl.publishPostComposerDraft(QVariantMap{
+            {QStringLiteral("title"), QStringLiteral("Acoustic gauge drift intervals")},
+            {QStringLiteral("description"), QStringLiteral("Sharing our semi-annual calibration sheet.")},
+        });
+        QVERIFY(ctrl.activeForumPosts().size() >= 3);
+        ctrl.closePlatformForum();
+
+        // 7. Live Updates (`post_changed`, `response_created`, `refresh_all`) & clear on sign-out
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-callout"));
+        QVariantMap liveUpdatedPost = ctrl.activePostDetail();
+        liveUpdatedPost.insert(QStringLiteral("title"), QStringLiteral("Live updated callout title"));
+        const QString postChangedJson = QString::fromUtf8(
+            QJsonDocument(QJsonObject{
+                {QStringLiteral("kind"), QStringLiteral("post_changed")},
+                {QStringLiteral("post"), QJsonObject::fromVariantMap(liveUpdatedPost)},
+            }).toJson(QJsonDocument::Compact));
+        mock->emitMockSpaceLiveEvent(postChangedJson, false);
+        QCOMPARE(ctrl.activePostDetail().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("Live updated callout title"));
+        QCOMPARE(ctrl.spaceLiveUpdatedVisible(), true);
+
+        const QString respCreatedJson = QString::fromUtf8(
+            QJsonDocument(QJsonObject{
+                {QStringLiteral("kind"), QStringLiteral("response_created")},
+                {QStringLiteral("parent_post_id"), QStringLiteral("post-coastal-callout")},
+                {QStringLiteral("response"),
+                 QJsonObject{
+                     {QStringLiteral("id"), QStringLiteral("resp-live-99")},
+                     {QStringLiteral("title"), QStringLiteral("Live Submitted Harbor Site")},
+                 }},
+            }).toJson(QJsonDocument::Compact));
+        mock->emitMockSpaceLiveEvent(respCreatedJson, false);
+        QVERIFY(!ctrl.activePostResponses().isEmpty());
+        QCOMPARE(ctrl.activePostResponses().first().toMap().value(QStringLiteral("id")).toString(),
+                 QStringLiteral("resp-live-99"));
+
+        // Standalone doc & delete post
+        const int openDocsBefore = ctrl.openDocumentIds().size();
+        ctrl.createStandaloneDocument(QStringLiteral("memo"), QStringLiteral("Harbor Standalone Memo"), QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.openDocumentIds().size(), openDocsBefore + 1);
+        ctrl.deletePost(QStringLiteral("post-coastal-callout"));
+        QVERIFY(ctrl.activePostId() != QStringLiteral("post-coastal-callout"));
+
+        // 8. Persisted opened personal mentions + Rust helpers (`isPersonalMentionNotification`)
+        QCOMPARE(RustCoreHelpers::isPersonalMentionNotification(QStringLiteral("mentioned_in_comment")), true);
+        QCOMPARE(RustCoreHelpers::isPersonalMentionNotification(QStringLiteral("organization_mentioned")), false);
+        ctrl.markNotificationRead(QStringLiteral("notif-1"));
+        QVERIFY(mock->openedActivityItemIdsForTest().contains(QStringLiteral("notif-1")));
+
+        // Sign-out MUST clear live context (`"", "", ""`)!
+        ctrl.signOut();
+        QVERIFY(mock->lastLiveContextSpaceId().isEmpty());
+        QVERIFY(mock->lastLiveContextPostId().isEmpty());
+        QVERIFY(mock->lastLiveContextForumId().isEmpty());
+
+        // Restart hydration: a fresh controller with `notif-1` persisted as opened classifies it `earlier`!
+        auto mock2Ptr = std::make_unique<MockAlkemioBackend>(true);
+        mock2Ptr->setOpenedActivityItemIdsForTest({QStringLiteral("notif-1")});
+        AlkemioController ctrl2(std::move(mock2Ptr), std::make_unique<StubPlatformShim>());
+        ctrl2.setPersistLayoutEnabled(false);
+        ctrl2.bootstrap();
+        const auto hydratedNotif1 = ctrl2.notifications()->notificationById(QStringLiteral("notif-1"));
+        QVERIFY(hydratedNotif1.has_value());
+        QVERIFY(!ctrl2.notifications()->needsYouIds().contains(QStringLiteral("notif-1")));
+        ctrl2.signOut();
+
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+        // Live backend space live event worker thread clean startup & join on teardown!
+        QTemporaryDir liveDir;
+        QVERIFY(liveDir.isValid());
+        LiveAlkemioBackend liveBackend(
+            liveDir.path(),
+            nullptr,
+            QStringLiteral("https://alkem.io"));
+        bool restoredCb = false;
+        liveBackend.restoreSession([&restoredCb](BackendResult<bool>) { restoredCb = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(restoredCb, 5000);
+        liveBackend.shutdownSync();
+#endif
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

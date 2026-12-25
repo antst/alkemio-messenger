@@ -49,8 +49,11 @@ Rectangle {
         return out
     }
     readonly property var membership: (detail && detail.membership) ? detail.membership : ({})
+    readonly property string membershipStatus: (membership && membership.status) ? String(membership.status) : ""
     readonly property var canMap: (detail && detail.can) ? detail.can : ({})
     readonly property bool canJoinSpace: Boolean(canMap && canMap.join)
+    readonly property bool canApplySpace: Boolean(canMap && canMap.apply && membershipStatus !== "member" && membershipStatus !== "applied" && membershipStatus !== "invited")
+    readonly property bool isApplicationPending: membershipStatus === "applied"
     readonly property var wouldJoinList: (membership && membership.would_join) ? membership.would_join : []
     readonly property string wouldJoinNames: {
         const names = []
@@ -495,6 +498,39 @@ Rectangle {
                     Flow {
                         Layout.fillWidth: true
                         spacing: ClarityTokens.space_s8
+
+                        ClarityButton {
+                            objectName: "spaceOutlineApplyBtn"
+                            visible: root.canApplySpace
+                            variant: "primary"
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.peopleUserPlus
+                            text: ClarityStrings.spacesApplyToJoin
+                            onClicked: if (root.appController && root.spaceId.length > 0) {
+                                root.appController.openSpaceApplyDialog(root.spaceId)
+                            }
+                        }
+
+                        Rectangle {
+                            objectName: "spaceOutlineAppliedBadge"
+                            visible: root.isApplicationPending
+                            radius: ClarityTokens.radius_capsule
+                            color: ClarityTokens.surfaceSelected
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.accent
+                            implicitHeight: 32
+                            implicitWidth: appliedBadgeTxt.implicitWidth + ClarityTokens.space_s24
+
+                            Text {
+                                id: appliedBadgeTxt
+                                anchors.centerIn: parent
+                                textFormat: Text.PlainText
+                                text: ClarityStrings.spacesApplyPending
+                                color: ClarityTokens.accentText
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.DemiBold
+                            }
+                        }
 
                         ClarityButton {
                             objectName: "spaceOutlinePinBtn"

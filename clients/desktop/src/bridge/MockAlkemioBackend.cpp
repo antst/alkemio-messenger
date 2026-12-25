@@ -1011,8 +1011,28 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("membership_status"), QStringLiteral("invited")},
         {QStringLiteral("last_participated_at_ms"), now - 24 * hr},
     };
+    const QVariantMap spaceWatershed{
+        {QStringLiteral("id"), QStringLiteral("space-watershed")},
+        {QStringLiteral("parent_id"), QVariant()},
+        {QStringLiteral("parent_title"), QVariant()},
+        {QStringLiteral("handle"), QStringLiteral("watershed-fellowship")},
+        {QStringLiteral("display_name"), QStringLiteral("Watershed Fellowship")},
+        {QStringLiteral("tagline"), QStringLiteral("Cross-basin hydrology standards and peer review.")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/watershed-fellowship")},
+        {QStringLiteral("kind"), QStringLiteral("space")},
+        {QStringLiteral("status"), QStringLiteral("active")},
+        {QStringLiteral("depth"), 0},
+        {QStringLiteral("audience"), QStringLiteral("registered")},
+        {QStringLiteral("member_count"), 24},
+        {QStringLiteral("current_stage_name"), QStringLiteral("Cohort onboarding")},
+        {QStringLiteral("avatar_monogram"), QStringLiteral("WF")},
+        {QStringLiteral("avatar_color_index"), 5},
+        {QStringLiteral("is_pinned_local"), false},
+        {QStringLiteral("membership_status"), QStringLiteral("none")},
+        {QStringLiteral("last_participated_at_ms"), now - 36 * hr},
+    };
 
-    m_spaces = {spaceCoastal, spaceMobility, spaceHarbor, spaceEnergy};
+    m_spaces = {spaceCoastal, spaceMobility, spaceHarbor, spaceEnergy, spaceWatershed};
 
     m_spaceDetails.insert(
         QStringLiteral("space-coastal"),
@@ -1192,6 +1212,70 @@ void MockAlkemioBackend::seedDemoData() {
              }},
         });
 
+    m_spaceDetails.insert(
+        QStringLiteral("space-watershed"),
+        QVariantMap{
+            {QStringLiteral("summary"), spaceWatershed},
+            {QStringLiteral("description"),
+             QStringLiteral("Collaborative cohort establishing shared tidal baselines, sensor calibration protocols, and municipal review criteria.")},
+            {QStringLiteral("tags"), QStringList{QStringLiteral("Hydrology"), QStringLiteral("Standards")}},
+            {QStringLiteral("stages"),
+             QVariantList{
+                 QVariantMap{
+                     {QStringLiteral("id"), QStringLiteral("stage-ws-1")},
+                     {QStringLiteral("name"), QStringLiteral("Cohort onboarding")},
+                     {QStringLiteral("description"), QStringLiteral("Introduce your watershed project and baseline datasets.")},
+                     {QStringLiteral("sort_order"), 0},
+                     {QStringLiteral("is_current"), true},
+                     {QStringLiteral("is_hidden"), false},
+                 },
+             }},
+            {QStringLiteral("current_stage_id"), QStringLiteral("stage-ws-1")},
+            {QStringLiteral("subspaces"), QVariantList{}},
+            {QStringLiteral("leads"), QVariantList{actorMaya}},
+            {QStringLiteral("host"), actorMaya},
+            {QStringLiteral("video_call_url"), QVariant()},
+            {QStringLiteral("updates_room_id"), QVariant()},
+            {QStringLiteral("membership"),
+             QVariantMap{
+                 {QStringLiteral("status"), QStringLiteral("none")},
+                 {QStringLiteral("roles"), QStringList{}},
+                 {QStringLiteral("request_id"), QVariant()},
+                 {QStringLiteral("request_available_events"), QStringList{}},
+                 {QStringLiteral("would_join"), QVariantList{}},
+             }},
+            {QStringLiteral("can"),
+             QVariantMap{
+                 {QStringLiteral("read"), true},
+                 {QStringLiteral("join"), false},
+                 {QStringLiteral("apply"), true},
+             }},
+            {QStringLiteral("application_form"),
+             QVariantMap{
+                 {QStringLiteral("description"),
+                  QStringLiteral("Tell the fellowship leads about your watershed focus so we can connect you with the right working group.")},
+                 {QStringLiteral("message_max_length"), 500},
+                 {QStringLiteral("questions"),
+                  QVariantList{
+                      QVariantMap{
+                          // Deliberately preserves trailing space to verify verbatim question key submission (`server-go` exact match)!
+                          {QStringLiteral("question"), QStringLiteral("Which watershed or coastal basin are you working on? ")},
+                          {QStringLiteral("explanation"), QStringLiteral("Include municipality or monitoring network if applicable.")},
+                          {QStringLiteral("required"), true},
+                          {QStringLiteral("max_length"), 240},
+                          {QStringLiteral("sort_order"), 1.0},
+                      },
+                      QVariantMap{
+                          {QStringLiteral("question"), QStringLiteral("What data or review perspective would you like to contribute?")},
+                          {QStringLiteral("explanation"), QStringLiteral("Optional — helps leads match reviewers with proposals.")},
+                          {QStringLiteral("required"), false},
+                          {QStringLiteral("max_length"), 400},
+                          {QStringLiteral("sort_order"), 2.0},
+                      },
+                  }},
+             }},
+        });
+
     // Mark space-coastal as already welcomed; leave space-mobility unwelcomed so one-time Welcome dialog fires!
     m_spaceLensStates.insert(
         QStringLiteral("space-coastal"),
@@ -1290,6 +1374,12 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("created_at_ms"), now - 8 * hr},
         {QStringLiteral("updated_at_ms"), now - 15 * min},
         {QStringLiteral("reaction_total"), 8},
+        {QStringLiteral("my_reaction_emoji"), QStringLiteral("\U0001F44D")},
+        {QStringLiteral("reaction_emojis"), QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\U0001F389"), QStringLiteral("\U0001F4A1")}},
+        {QStringLiteral("allowed_reaction_emojis"),
+         QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"), QStringLiteral("\U0001F389"),
+                     QStringLiteral("\U0001F4A1"), QStringLiteral("\U0001F440")}},
+        {QStringLiteral("available_events"), QStringList{QStringLiteral("ARCHIVE")}},
         {QStringLiteral("room"),
          QVariantMap{
              {QStringLiteral("id"), QStringLiteral("room-post-callout-comments")},
@@ -1302,6 +1392,9 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("can"),
          QVariantMap{
              {QStringLiteral("read"), true},
+             {QStringLiteral("edit"), true},
+             {QStringLiteral("delete"), true},
+             {QStringLiteral("publish"), true},
              {QStringLiteral("comment"), true},
              {QStringLiteral("react"), true},
              {QStringLiteral("respond"), true},
@@ -1537,6 +1630,181 @@ void MockAlkemioBackend::seedDemoData() {
     m_spacePosts.insert(QStringLiteral("space-mobility"), QVariantList{postBoardDoc});
     m_spacePosts.insert(QStringLiteral("space-coastal-harbor"), QVariantList{postLink});
     m_spacePosts.insert(QStringLiteral("space-energy"), QVariantList{});
+    m_spacePosts.insert(QStringLiteral("space-watershed"), QVariantList{});
+
+    // Platform Forum fixture (`WP-M7-2`)
+    const QVariantMap forumPostRelease{
+        {QStringLiteral("id"), QStringLiteral("post-forum-release-1")},
+        {QStringLiteral("space_id"), QStringLiteral("forum-platform")},
+        {QStringLiteral("space_title"), QStringLiteral("Forum")},
+        {QStringLiteral("stage_id"), QStringLiteral("cat-forum-announcements")},
+        {QStringLiteral("stage_name"), QStringLiteral("Announcements")},
+        {QStringLiteral("handle"), QStringLiteral("q3-shared-baselines")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/forum/announcements/q3-shared-baselines")},
+        {QStringLiteral("title"), QStringLiteral("Q3 Shared Baselines & Export Standards")},
+        {QStringLiteral("tagline"), QStringLiteral("Harmonized reporting templates now available across all municipal spaces.")},
+        {QStringLiteral("description"),
+         QStringLiteral("Space leads can now attach shared calculation templates directly to evaluation stages without duplicating local spreadsheets.")},
+        {QStringLiteral("tags"), QStringList{QStringLiteral("Standards"), QStringLiteral("Release")}},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("text")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorMaya},
+        {QStringLiteral("created_at_ms"), now - 26 * hr},
+        {QStringLiteral("updated_at_ms"), now - 20 * hr},
+        {QStringLiteral("reaction_total"), 6},
+        {QStringLiteral("reaction_emojis"), QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\U0001F389")}},
+        {QStringLiteral("allowed_reaction_emojis"),
+         QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"), QStringLiteral("\U0001F389"), QStringLiteral("\U0001F4A1")}},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-forum-release-1")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 1},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("can"),
+         QVariantMap{
+             {QStringLiteral("read"), true},
+             {QStringLiteral("comment"), true},
+             {QStringLiteral("react"), true},
+         }},
+    };
+    const QVariantMap forumPostSensors{
+        {QStringLiteral("id"), QStringLiteral("post-forum-disc-1")},
+        {QStringLiteral("space_id"), QStringLiteral("forum-platform")},
+        {QStringLiteral("space_title"), QStringLiteral("Forum")},
+        {QStringLiteral("stage_id"), QStringLiteral("cat-forum-discussions")},
+        {QStringLiteral("stage_name"), QStringLiteral("Open Discussions")},
+        {QStringLiteral("handle"), QStringLiteral("cross-harbor-sensor-calibration")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/forum/discussions/cross-harbor-sensor-calibration")},
+        {QStringLiteral("title"), QStringLiteral("Cross-harbor sensor calibration standards")},
+        {QStringLiteral("tagline"), QStringLiteral("Comparing tide-gauge drift intervals across northern and southern ports.")},
+        {QStringLiteral("description"),
+         QStringLiteral("Has anyone standardized quarterly calibration checklists for low-power acoustic tide gauges? Looking to align our pilot metrics before Q3 funding.")},
+        {QStringLiteral("tags"), QStringList{QStringLiteral("Sensors"), QStringLiteral("Methodology")}},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("text")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorLiam},
+        {QStringLiteral("created_at_ms"), now - 6 * hr},
+        {QStringLiteral("updated_at_ms"), now - 40 * min},
+        {QStringLiteral("reaction_total"), 5},
+        {QStringLiteral("my_reaction_emoji"), QStringLiteral("\U0001F4A1")},
+        {QStringLiteral("reaction_emojis"), QStringList{QStringLiteral("\U0001F4A1"), QStringLiteral("\U0001F44D")}},
+        {QStringLiteral("allowed_reaction_emojis"),
+         QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"), QStringLiteral("\U0001F389"), QStringLiteral("\U0001F4A1")}},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-forum-disc-1")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 2},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("can"),
+         QVariantMap{
+             {QStringLiteral("read"), true},
+             {QStringLiteral("edit"), true},
+             {QStringLiteral("delete"), true},
+             {QStringLiteral("comment"), true},
+             {QStringLiteral("react"), true},
+         }},
+    };
+    const QVariantMap forumPostBaselines{
+        {QStringLiteral("id"), QStringLiteral("post-forum-disc-2")},
+        {QStringLiteral("space_id"), QStringLiteral("forum-platform")},
+        {QStringLiteral("space_title"), QStringLiteral("Forum")},
+        {QStringLiteral("stage_id"), QStringLiteral("cat-forum-discussions")},
+        {QStringLiteral("stage_name"), QStringLiteral("Open Discussions")},
+        {QStringLiteral("handle"), QStringLiteral("shared-flood-baseline-formats")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/forum/discussions/shared-flood-baseline-formats")},
+        {QStringLiteral("title"), QStringLiteral("Shared data formats for municipal flood baselines")},
+        {QStringLiteral("tagline"), QStringLiteral("Open CSV and GeoJSON conventions for exchanging surge models.")},
+        {QStringLiteral("description"),
+         QStringLiteral("Proposing a minimal GeoJSON schema for sharing 100-year surge polygons between neighboring municipalities.")},
+        {QStringLiteral("tags"), QStringList{QStringLiteral("OpenData"), QStringLiteral("GeoJSON")}},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("text")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorSofia},
+        {QStringLiteral("created_at_ms"), now - 12 * hr},
+        {QStringLiteral("updated_at_ms"), now - 2 * hr},
+        {QStringLiteral("reaction_total"), 3},
+        {QStringLiteral("reaction_emojis"), QStringList{QStringLiteral("\U0001F44D")}},
+        {QStringLiteral("allowed_reaction_emojis"),
+         QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"), QStringLiteral("\U0001F389"), QStringLiteral("\U0001F4A1")}},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-forum-disc-2")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 1},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("can"),
+         QVariantMap{
+             {QStringLiteral("read"), true},
+             {QStringLiteral("comment"), true},
+             {QStringLiteral("react"), true},
+         }},
+    };
+    m_postsById.insert(QStringLiteral("post-forum-release-1"), forumPostRelease);
+    m_postsById.insert(QStringLiteral("post-forum-disc-1"), forumPostSensors);
+    m_postsById.insert(QStringLiteral("post-forum-disc-2"), forumPostBaselines);
+    m_platformForum = QVariantMap{
+        {QStringLiteral("id"), QStringLiteral("forum-platform")},
+        {QStringLiteral("can_read"), true},
+        {QStringLiteral("categories"),
+         QVariantList{
+             QVariantMap{
+                 {QStringLiteral("id"), QStringLiteral("cat-forum-discussions")},
+                 {QStringLiteral("handle"), QStringLiteral("open-discussions")},
+                 {QStringLiteral("title"), QStringLiteral("Open Discussions")},
+                 {QStringLiteral("archived"), false},
+                 {QStringLiteral("can_create_post"), true},
+                 {QStringLiteral("posts"), QVariantList{forumPostSensors, forumPostBaselines}},
+             },
+             QVariantMap{
+                 {QStringLiteral("id"), QStringLiteral("cat-forum-announcements")},
+                 {QStringLiteral("handle"), QStringLiteral("announcements")},
+                 {QStringLiteral("title"), QStringLiteral("Announcements")},
+                 {QStringLiteral("archived"), false},
+                 {QStringLiteral("can_create_post"), false},
+                 {QStringLiteral("posts"), QVariantList{forumPostRelease}},
+             },
+         }},
+    };
+    m_timelines.insert(
+        QStringLiteral("room-forum-disc-1"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-forum-1"),
+                .roomId = QStringLiteral("room-forum-disc-1"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .senderAvatarMonogram = QStringLiteral("ML"),
+                .senderAvatarColorIndex = 1,
+                .isSelf = false,
+                .timestampMs = now - 55 * min,
+                .bodyPlain = QStringLiteral("We use a two-point zero-tide check every March and September — happy to share the template."),
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-forum-2"),
+                .roomId = QStringLiteral("room-forum-disc-1"),
+                .senderId = QStringLiteral("actor-elena"),
+                .senderName = QStringLiteral("Elena Novak"),
+                .senderAvatarMonogram = QStringLiteral("EN"),
+                .senderAvatarColorIndex = 3,
+                .isSelf = false,
+                .timestampMs = now - 20 * min,
+                .bodyPlain = QStringLiteral("Seconding that — adding salinity compensation cut our winter drift by half."),
+            },
+        });
 
     for (const auto &list : m_spacePosts) {
         for (const auto &v : list) {
@@ -5045,7 +5313,38 @@ void MockAlkemioBackend::recordRecentWorkItemJson(
 void MockAlkemioBackend::listContinueWorkingJson(
     int limit,
     std::function<void(BackendResult<QString>)> cb) {
-    QVariantList items = m_continueWorkingItems;
+    QVariantList items;
+    // Surface unfinished local drafts first (matching Rust `merge_continue_working_items`)
+    for (const QString &did : m_postDraftOrder) {
+        const auto it = m_postDrafts.constFind(did);
+        if (it == m_postDrafts.constEnd()) {
+            continue;
+        }
+        const QVariantMap &d = it.value();
+        const QString sid = d.value(QStringLiteral("space_id")).toString();
+        const QString spaceTitle = m_spaceDetails.value(sid).value(QStringLiteral("summary")).toMap()
+                                       .value(QStringLiteral("display_name")).toString();
+        const QString kind = d.value(QStringLiteral("kind")).toString();
+        QString wk = QStringLiteral("post");
+        if (kind == QLatin1String("memo")) wk = QStringLiteral("memo");
+        else if (kind == QLatin1String("whiteboard")) wk = QStringLiteral("whiteboard");
+        else if (kind.startsWith(QLatin1String("office_"))) wk = QStringLiteral("office_doc");
+        else if (d.value(QStringLiteral("parent_is_post")).toBool()) wk = QStringLiteral("response");
+        items.append(QVariantMap{
+            {QStringLiteral("object_id"), did},
+            {QStringLiteral("kind"), wk},
+            {QStringLiteral("title"), d.value(QStringLiteral("title")).toString()},
+            {QStringLiteral("space_id"), sid},
+            {QStringLiteral("space_title"), spaceTitle},
+            {QStringLiteral("is_local_draft"), true},
+            {QStringLiteral("publish_state"), d.value(QStringLiteral("publish_state"), QStringLiteral("draft"))},
+            {QStringLiteral("last_error"), d.value(QStringLiteral("last_error"))},
+            {QStringLiteral("touched_at_ms"), d.value(QStringLiteral("updated_at_ms")).toLongLong()},
+        });
+    }
+    for (const QVariant &v : m_continueWorkingItems) {
+        items.append(v);
+    }
     if (limit > 0 && items.size() > limit) {
         items = items.mid(0, limit);
     }
@@ -5664,6 +5963,719 @@ void MockAlkemioBackend::seedExtraMembersForPaginationTest(const QString &spaceI
         });
     }
     m_spaceMembers.insert(spaceId, list);
+}
+
+// ---- WP-M7-2: Spaces Phase 2 Mock Implementation ----
+
+void MockAlkemioBackend::seedDraftsForDemo() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QString draft1Id = QStringLiteral("draft-coastal-notes");
+    const QString draft2Id = QStringLiteral("draft-coastal-failed");
+    if (!m_postDrafts.contains(draft1Id)) {
+        m_postDrafts.insert(draft1Id, QVariantMap{
+            {QStringLiteral("id"), draft1Id},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("parent_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("parent_is_post"), false},
+            {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+            {QStringLiteral("kind"), QStringLiteral("text")},
+            {QStringLiteral("title"), QStringLiteral("Storm surge sensor maintenance checklist")},
+            {QStringLiteral("tagline"), QStringLiteral("Draft quarterly schedule for harbor pier teams.")},
+            {QStringLiteral("description"), QStringLiteral("Outline inspection intervals and battery swap logistics ahead of winter tides.")},
+            {QStringLiteral("comments_enabled"), true},
+            {QStringLiteral("publish_immediately"), true},
+            {QStringLiteral("notify_members"), true},
+            {QStringLiteral("publish_state"), QStringLiteral("draft")},
+            {QStringLiteral("created_at_ms"), now - 20 * 60'000},
+            {QStringLiteral("updated_at_ms"), now - 5 * 60'000},
+        });
+        m_postDraftOrder.prepend(draft1Id);
+    }
+    if (!m_postDrafts.contains(draft2Id)) {
+        m_postDrafts.insert(draft2Id, QVariantMap{
+            {QStringLiteral("id"), draft2Id},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("parent_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("parent_is_post"), false},
+            {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+            {QStringLiteral("kind"), QStringLiteral("memo")},
+            {QStringLiteral("title"), QStringLiteral("Q3 hydrology benchmark summary")},
+            {QStringLiteral("tagline"), QStringLiteral("Comparative notes across the three shortlisted basins.")},
+            {QStringLiteral("description"), QStringLiteral("Includes updated baseline tide levels and municipal grant caps.")},
+            {QStringLiteral("comments_enabled"), true},
+            {QStringLiteral("publish_immediately"), true},
+            {QStringLiteral("notify_members"), false},
+            {QStringLiteral("publish_state"), QStringLiteral("failed")},
+            {QStringLiteral("last_error"), QStringLiteral("Network connection interrupted while publishing. Your draft is safely saved.")},
+            {QStringLiteral("created_at_ms"), now - 45 * 60'000},
+            {QStringLiteral("updated_at_ms"), now - 12 * 60'000},
+        });
+        m_postDraftOrder.append(draft2Id);
+    }
+}
+
+void MockAlkemioBackend::savePostDraftJson(const QString &draftJson,
+                                           std::function<void(BackendResult<QString>)> cb) {
+    const QJsonDocument doc = QJsonDocument::fromJson(draftJson.toUtf8());
+    if (!doc.isObject()) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::InvalidArgument, QStringLiteral("invalid draft JSON"), 0}));
+        return;
+    }
+    QVariantMap draft = doc.object().toVariantMap();
+    QString id = draft.value(QStringLiteral("id")).toString().trimmed();
+    if (id.isEmpty() || id == QLatin1String("00000000-0000-0000-0000-000000000000")) {
+        id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        draft.insert(QStringLiteral("id"), id);
+    }
+    if (m_postDrafts.contains(id)) {
+        const QString existingState = m_postDrafts.value(id).value(QStringLiteral("publish_state")).toString();
+        if (existingState == QLatin1String("publishing")) {
+            cb(BackendResult<QString>::err(
+                BackendError{ErrorKind::InvalidArgument, QStringLiteral("cannot modify draft while publishing"), 0}));
+            return;
+        }
+        // Preserve server/core-owned publish_state & last_error
+        draft.insert(QStringLiteral("publish_state"), existingState.isEmpty() ? QStringLiteral("draft") : existingState);
+        if (m_postDrafts.value(id).contains(QStringLiteral("last_error"))) {
+            draft.insert(QStringLiteral("last_error"), m_postDrafts.value(id).value(QStringLiteral("last_error")));
+        }
+        draft.insert(QStringLiteral("created_at_ms"), m_postDrafts.value(id).value(QStringLiteral("created_at_ms")));
+    } else {
+        draft.insert(QStringLiteral("publish_state"), QStringLiteral("draft"));
+        draft.remove(QStringLiteral("last_error"));
+        draft.insert(QStringLiteral("created_at_ms"), QDateTime::currentMSecsSinceEpoch());
+    }
+    draft.insert(QStringLiteral("updated_at_ms"), QDateTime::currentMSecsSinceEpoch());
+    m_postDrafts.insert(id, draft);
+    m_postDraftOrder.removeAll(id);
+    m_postDraftOrder.prepend(id);
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(draft)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::listPostDraftsJson(const QString &spaceId,
+                                            std::function<void(BackendResult<QString>)> cb) {
+    QVariantList out;
+    const QString filterSid = spaceId.trimmed();
+    for (const QString &did : m_postDraftOrder) {
+        const auto it = m_postDrafts.constFind(did);
+        if (it == m_postDrafts.constEnd()) {
+            continue;
+        }
+        if (!filterSid.isEmpty() && it->value(QStringLiteral("space_id")).toString() != filterSid) {
+            continue;
+        }
+        out.append(*it);
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromVariantList(out)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::deletePostDraft(const QString &draftId,
+                                         std::function<void(BackendResult<bool>)> cb) {
+    const bool removed = m_postDrafts.remove(draftId) > 0;
+    m_postDraftOrder.removeAll(draftId);
+    cb(BackendResult<bool>::ok(removed));
+}
+
+void MockAlkemioBackend::publishPostDraftJson(const QString &draftId,
+                                              std::function<void(BackendResult<QString>)> cb) {
+    if (!m_postDrafts.contains(draftId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("draft not found"), 0}));
+        return;
+    }
+    QVariantMap draft = m_postDrafts.value(draftId);
+    if (!m_failNextDraftPublishError.isEmpty()) {
+        const QString errMsg = m_failNextDraftPublishError;
+        m_failNextDraftPublishError.clear();
+        draft.insert(QStringLiteral("publish_state"), QStringLiteral("failed"));
+        draft.insert(QStringLiteral("last_error"), errMsg);
+        draft.insert(QStringLiteral("updated_at_ms"), QDateTime::currentMSecsSinceEpoch());
+        m_postDrafts.insert(draftId, draft);
+        cb(BackendResult<QString>::err(BackendError{ErrorKind::Network, errMsg, 0}));
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const QString newPostId = QStringLiteral("post-created-%1").arg(m_nextCreatedPostSeq++);
+    const QString spaceId = draft.value(QStringLiteral("space_id")).toString();
+    const QString parentId = draft.value(QStringLiteral("parent_id")).toString();
+    const bool isResponse = draft.value(QStringLiteral("parent_is_post")).toBool();
+    const QString kind = draft.value(QStringLiteral("kind"), QStringLiteral("text")).toString();
+    const QString title = draft.value(QStringLiteral("title")).toString().trimmed();
+    QString contentKind = QStringLiteral("text");
+    QString createdDocId;
+    QVariantMap docSummary;
+    if (kind == QLatin1String("link")) {
+        contentKind = QStringLiteral("link");
+    } else if (kind == QLatin1String("memo") || kind == QLatin1String("whiteboard") ||
+               kind.startsWith(QLatin1String("office_"))) {
+        contentKind = QStringLiteral("document");
+        createdDocId = QStringLiteral("doc-created-%1").arg(m_nextCreatedDocSeq++);
+        docSummary = QVariantMap{
+            {QStringLiteral("id"), createdDocId},
+            {QStringLiteral("title"), title},
+            {QStringLiteral("doc_type"), kind},
+            {QStringLiteral("url"), QStringLiteral("https://alkem.io/documents/") + createdDocId},
+            {QStringLiteral("can_edit"), true},
+            {QStringLiteral("can_delete"), true},
+        };
+        m_documents.insert(createdDocId, DocumentInfoDto{
+            .found = true,
+            .id = createdDocId,
+            .kind = kind,
+            .title = title,
+            .url = QStringLiteral("https://alkem.io/documents/") + createdDocId,
+            .can = DocumentCanDto{.read = true, .edit = true, .rename = true, .canDelete = true},
+        });
+    }
+    const QString spaceTitle = m_spaceDetails.value(spaceId).value(QStringLiteral("summary")).toMap()
+                                   .value(QStringLiteral("display_name")).toString();
+    const QString stageId = draft.value(QStringLiteral("stage_id")).toString();
+    QString stageName;
+    for (const QVariant &sv : m_spaceDetails.value(spaceId).value(QStringLiteral("stages")).toList()) {
+        const QVariantMap sm = sv.toMap();
+        if (sm.value(QStringLiteral("id")).toString() == stageId) {
+            stageName = sm.value(QStringLiteral("name")).toString();
+            break;
+        }
+    }
+    const QString roomId = QStringLiteral("room-") + newPostId;
+    QVariantMap createdPost{
+        {QStringLiteral("id"), newPostId},
+        {QStringLiteral("space_id"), spaceId},
+        {QStringLiteral("space_title"), spaceTitle.isEmpty() ? QStringLiteral("Forum") : spaceTitle},
+        {QStringLiteral("parent_post_id"), isResponse ? QVariant(parentId) : QVariant()},
+        {QStringLiteral("stage_id"), stageId.isEmpty() ? QVariant() : QVariant(stageId)},
+        {QStringLiteral("stage_name"), stageName.isEmpty() ? QVariant() : QVariant(stageName)},
+        {QStringLiteral("handle"), newPostId},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/posts/") + newPostId},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("tagline"), draft.value(QStringLiteral("tagline"))},
+        {QStringLiteral("description"), draft.value(QStringLiteral("description"))},
+        {QStringLiteral("tags"), draft.value(QStringLiteral("tags")).toStringList()},
+        {QStringLiteral("status"), draft.value(QStringLiteral("publish_immediately"), true).toBool()
+                                       ? QStringLiteral("published")
+                                       : QStringLiteral("draft")},
+        {QStringLiteral("content_kind"), contentKind},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), draft.value(QStringLiteral("comments_enabled"), true).toBool()},
+        {QStringLiteral("author"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("actor-self")},
+             {QStringLiteral("display_name"), QStringLiteral("Alex Mercer")},
+             {QStringLiteral("avatar_monogram"), QStringLiteral("AM")},
+             {QStringLiteral("avatar_color_index"), 0},
+         }},
+        {QStringLiteral("created_at_ms"), now},
+        {QStringLiteral("updated_at_ms"), now},
+        {QStringLiteral("reaction_total"), 0},
+        {QStringLiteral("allowed_reaction_emojis"),
+         QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"), QStringLiteral("\U0001F389"), QStringLiteral("\U0001F4A1")}},
+        {QStringLiteral("available_events"),
+         draft.value(QStringLiteral("publish_immediately"), true).toBool()
+             ? QStringList{QStringLiteral("ARCHIVE")}
+             : QStringList{QStringLiteral("PUBLISH"), QStringLiteral("ARCHIVE")}},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), roomId},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 0},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("can"),
+         QVariantMap{
+             {QStringLiteral("read"), true},
+             {QStringLiteral("edit"), true},
+             {QStringLiteral("delete"), true},
+             {QStringLiteral("publish"), true},
+             {QStringLiteral("comment"), true},
+             {QStringLiteral("react"), true},
+         }},
+    };
+    if (!docSummary.isEmpty()) {
+        createdPost.insert(QStringLiteral("document"), docSummary);
+    }
+    if (contentKind == QLatin1String("link")) {
+        createdPost.insert(QStringLiteral("link"), QVariantMap{
+            {QStringLiteral("url"), draft.value(QStringLiteral("link_url")).toString()},
+        });
+    }
+    m_postsById.insert(newPostId, createdPost);
+    if (isResponse) {
+        QVariantList resps = m_postResponses.value(parentId);
+        resps.prepend(createdPost);
+        m_postResponses.insert(parentId, resps);
+        if (m_postsById.contains(parentId)) {
+            QVariantMap parent = m_postsById.value(parentId);
+            parent.insert(QStringLiteral("response_count"), resps.size());
+            m_postsById.insert(parentId, parent);
+        }
+    } else if (spaceId == QLatin1String("forum-platform")) {
+        QVariantList cats = m_platformForum.value(QStringLiteral("categories")).toList();
+        for (int i = 0; i < cats.size(); ++i) {
+            QVariantMap cat = cats.at(i).toMap();
+            if (cat.value(QStringLiteral("id")).toString() == parentId) {
+                QVariantList cposts = cat.value(QStringLiteral("posts")).toList();
+                cposts.prepend(createdPost);
+                cat.insert(QStringLiteral("posts"), cposts);
+                cats[i] = cat;
+                break;
+            }
+        }
+        m_platformForum.insert(QStringLiteral("categories"), cats);
+    } else {
+        QVariantList sp = m_spacePosts.value(spaceId);
+        sp.prepend(createdPost);
+        m_spacePosts.insert(spaceId, sp);
+    }
+    m_postDrafts.remove(draftId);
+    m_postDraftOrder.removeAll(draftId);
+
+    QVariantMap result{
+        {QStringLiteral("post"), createdPost},
+        {QStringLiteral("created_document_id"), createdDocId.isEmpty() ? QVariant() : QVariant(createdDocId)},
+        {QStringLiteral("omissions"), QStringList{}},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(result)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::createStandaloneDocumentJson(const QString &reqJson,
+                                                      std::function<void(BackendResult<QString>)> cb) {
+    const QJsonDocument doc = QJsonDocument::fromJson(reqJson.toUtf8());
+    if (!doc.isObject()) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::InvalidArgument, QStringLiteral("invalid document request"), 0}));
+        return;
+    }
+    const QVariantMap req = doc.object().toVariantMap();
+    const QString docId = QStringLiteral("doc-standalone-%1").arg(m_nextCreatedDocSeq++);
+    const QString docType = req.value(QStringLiteral("doc_type"), QStringLiteral("memo")).toString();
+    const QString title = req.value(QStringLiteral("display_name"), QStringLiteral("Untitled")).toString();
+    const QString url = QStringLiteral("https://alkem.io/documents/") + docId;
+    m_documents.insert(docId, DocumentInfoDto{
+        .found = true,
+        .id = docId,
+        .kind = docType,
+        .title = title,
+        .url = url,
+        .can = DocumentCanDto{.read = true, .edit = true, .rename = true, .canDelete = true},
+    });
+    const QVariantMap out{
+        {QStringLiteral("id"), docId},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("doc_type"), docType},
+        {QStringLiteral("url"), url},
+        {QStringLiteral("can_edit"), true},
+        {QStringLiteral("can_delete"), true},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(out)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::updatePostJson(const QString &reqJson,
+                                        std::function<void(BackendResult<QString>)> cb) {
+    const QJsonDocument doc = QJsonDocument::fromJson(reqJson.toUtf8());
+    if (!doc.isObject()) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::InvalidArgument, QStringLiteral("invalid updatePost JSON"), 0}));
+        return;
+    }
+    const QVariantMap req = doc.object().toVariantMap();
+    const QString pid = req.value(QStringLiteral("post_id")).toString();
+    if (!m_postsById.contains(pid)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("post not found"), 0}));
+        return;
+    }
+    QVariantMap post = m_postsById.value(pid);
+    if (req.contains(QStringLiteral("display_name")) && !req.value(QStringLiteral("display_name")).isNull()) {
+        post.insert(QStringLiteral("title"), req.value(QStringLiteral("display_name")).toString());
+    }
+    if (req.contains(QStringLiteral("tagline")) && !req.value(QStringLiteral("tagline")).isNull()) {
+        post.insert(QStringLiteral("tagline"), req.value(QStringLiteral("tagline")).toString());
+    }
+    if (req.contains(QStringLiteral("description")) && !req.value(QStringLiteral("description")).isNull()) {
+        post.insert(QStringLiteral("description"), req.value(QStringLiteral("description")).toString());
+    }
+    if (req.contains(QStringLiteral("comments_enabled")) && !req.value(QStringLiteral("comments_enabled")).isNull()) {
+        post.insert(QStringLiteral("comments_enabled"), req.value(QStringLiteral("comments_enabled")).toBool());
+    }
+    post.insert(QStringLiteral("updated_at_ms"), QDateTime::currentMSecsSinceEpoch());
+    m_postsById.insert(pid, post);
+    const QString sid = post.value(QStringLiteral("space_id")).toString();
+    if (m_spacePosts.contains(sid)) {
+        QVariantList sp = m_spacePosts.value(sid);
+        for (int i = 0; i < sp.size(); ++i) {
+            if (sp.at(i).toMap().value(QStringLiteral("id")).toString() == pid) {
+                sp[i] = post;
+                break;
+            }
+        }
+        m_spacePosts.insert(sid, sp);
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(post)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::deletePost(const QString &postId,
+                                    std::function<void(BackendResult<QString>)> cb) {
+    if (!m_postsById.contains(postId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("post not found"), 0}));
+        return;
+    }
+    const QVariantMap removed = m_postsById.take(postId);
+    const QString sid = removed.value(QStringLiteral("space_id")).toString();
+    if (m_spacePosts.contains(sid)) {
+        QVariantList sp = m_spacePosts.value(sid);
+        QVariantList kept;
+        for (const QVariant &v : sp) {
+            if (v.toMap().value(QStringLiteral("id")).toString() != postId) {
+                kept.append(v);
+            }
+        }
+        m_spacePosts.insert(sid, kept);
+    }
+    cb(BackendResult<QString>::ok(postId));
+}
+
+void MockAlkemioBackend::setPostStatusJson(const QString &postId,
+                                           const QString &event,
+                                           int /*notifyMode*/,
+                                           std::function<void(BackendResult<QString>)> cb) {
+    if (!m_postsById.contains(postId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("post not found"), 0}));
+        return;
+    }
+    QVariantMap post = m_postsById.value(postId);
+    const QString evUpper = event.trimmed().toUpper();
+    if (evUpper == QLatin1String("ARCHIVE")) {
+        post.insert(QStringLiteral("status"), QStringLiteral("archived"));
+        post.insert(QStringLiteral("available_events"), QStringList{QStringLiteral("PUBLISH")});
+    } else if (evUpper == QLatin1String("PUBLISH")) {
+        post.insert(QStringLiteral("status"), QStringLiteral("published"));
+        post.insert(QStringLiteral("available_events"), QStringList{QStringLiteral("ARCHIVE")});
+    }
+    m_postsById.insert(postId, post);
+    const QString sid = post.value(QStringLiteral("space_id")).toString();
+    if (m_spacePosts.contains(sid)) {
+        QVariantList sp = m_spacePosts.value(sid);
+        for (int i = 0; i < sp.size(); ++i) {
+            if (sp.at(i).toMap().value(QStringLiteral("id")).toString() == postId) {
+                sp[i] = post;
+                break;
+            }
+        }
+        m_spacePosts.insert(sid, sp);
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(post)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::reactToPostJson(const QString &postId,
+                                         const QString &emoji,
+                                         std::function<void(BackendResult<QString>)> cb) {
+    if (!m_postsById.contains(postId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("post not found"), 0}));
+        return;
+    }
+    QVariantMap post = m_postsById.value(postId);
+    const QString prev = post.value(QStringLiteral("my_reaction_emoji")).toString();
+    const QString next = emoji.trimmed();
+    int total = post.value(QStringLiteral("reaction_total")).toInt();
+    QStringList emojis = post.value(QStringLiteral("reaction_emojis")).toStringList();
+    QStringList allowed = post.value(QStringLiteral("allowed_reaction_emojis")).toStringList();
+    if (allowed.isEmpty()) {
+        allowed = {QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"),
+                   QStringLiteral("\U0001F389"), QStringLiteral("\U0001F4A1"),
+                   QStringLiteral("\U0001F440")};
+    }
+    if (next.isEmpty()) {
+        if (!prev.isEmpty()) {
+            total = qMax(0, total - 1);
+        }
+        post.remove(QStringLiteral("my_reaction_emoji"));
+    } else {
+        if (prev.isEmpty()) {
+            ++total;
+        }
+        if (!emojis.contains(next)) {
+            emojis.append(next);
+        }
+        post.insert(QStringLiteral("my_reaction_emoji"), next);
+    }
+    post.insert(QStringLiteral("reaction_total"), total);
+    post.insert(QStringLiteral("reaction_emojis"), emojis);
+    post.insert(QStringLiteral("allowed_reaction_emojis"), allowed);
+    m_postsById.insert(postId, post);
+    const QString sid = post.value(QStringLiteral("space_id")).toString();
+    if (m_spacePosts.contains(sid)) {
+        QVariantList sp = m_spacePosts.value(sid);
+        for (int i = 0; i < sp.size(); ++i) {
+            if (sp.at(i).toMap().value(QStringLiteral("id")).toString() == postId) {
+                sp[i] = post;
+                break;
+            }
+        }
+        m_spacePosts.insert(sid, sp);
+    }
+    const QVariantMap summary{
+        {QStringLiteral("post_id"), postId},
+        {QStringLiteral("total"), total},
+        {QStringLiteral("emojis"), emojis},
+        {QStringLiteral("my_reaction_emoji"), next.isEmpty() ? QVariant() : QVariant(next)},
+        {QStringLiteral("allowed"), allowed},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(summary)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::searchAlkemioJson(const QString &queryJson,
+                                           std::function<void(BackendResult<QString>)> cb) {
+    m_lastSearchQueryJson = queryJson;
+    const QJsonDocument doc = QJsonDocument::fromJson(queryJson.toUtf8());
+    const QVariantMap q = doc.object().toVariantMap();
+    const QStringList terms = q.value(QStringLiteral("terms")).toStringList();
+    const QString needle = terms.join(QLatin1Char(' ')).trimmed().toLower();
+    const QString scopeId = q.value(QStringLiteral("scope_id")).toString().trimmed();
+    const QString stageId = q.value(QStringLiteral("stage_id")).toString().trimmed();
+    const QStringList cats = q.value(QStringLiteral("categories")).toStringList();
+    const auto allowsCategory = [&](const QString &cat) {
+        return cats.isEmpty() || cats.contains(cat);
+    };
+
+    QVariantList spaceHits;
+    QVariantList docHits;
+    QVariantList postHits;
+    if (allowsCategory(QStringLiteral("SPACES"))) {
+        for (const QVariant &sv : m_spaces) {
+            const QVariantMap sm = sv.toMap();
+            const QString id = sm.value(QStringLiteral("id")).toString();
+            const QString title = sm.value(QStringLiteral("display_name")).toString();
+            const QString tagline = sm.value(QStringLiteral("tagline")).toString();
+            if (!scopeId.isEmpty() && id != scopeId && sm.value(QStringLiteral("parent_id")).toString() != scopeId) {
+                continue;
+            }
+            if (!needle.isEmpty() &&
+                !title.toLower().contains(needle) &&
+                !tagline.toLower().contains(needle)) {
+                continue;
+            }
+            spaceHits.append(QVariantMap{
+                {QStringLiteral("id"), id},
+                {QStringLiteral("entity_type"), sm.value(QStringLiteral("parent_id")).toString().isEmpty()
+                                                    ? QStringLiteral("space")
+                                                    : QStringLiteral("subspace")},
+                {QStringLiteral("title"), title},
+                {QStringLiteral("snippet"), tagline},
+                {QStringLiteral("url"), sm.value(QStringLiteral("url"))},
+                {QStringLiteral("score_millis"), 960},
+                {QStringLiteral("matched_fields"), QStringList{QStringLiteral("displayName")}},
+                {QStringLiteral("space_id"), id},
+                {QStringLiteral("space_title"), title},
+            });
+        }
+    }
+    for (auto it = m_postsById.constBegin(); it != m_postsById.constEnd(); ++it) {
+        const QVariantMap &p = it.value();
+        const QString sid = p.value(QStringLiteral("space_id")).toString();
+        if (!scopeId.isEmpty() && sid != scopeId) {
+            continue;
+        }
+        if (!stageId.isEmpty() && p.value(QStringLiteral("stage_id")).toString() != stageId) {
+            continue;
+        }
+        const QString title = p.value(QStringLiteral("title")).toString();
+        const QString desc = p.value(QStringLiteral("description")).toString();
+        const QString tagline = p.value(QStringLiteral("tagline")).toString();
+        if (!needle.isEmpty() &&
+            !title.toLower().contains(needle) &&
+            !desc.toLower().contains(needle) &&
+            !tagline.toLower().contains(needle)) {
+            continue;
+        }
+        const bool isDoc = p.value(QStringLiteral("content_kind")).toString() == QLatin1String("document") &&
+                           !p.value(QStringLiteral("document")).toMap().isEmpty();
+        if (isDoc && allowsCategory(QStringLiteral("COLLABORATION_TOOLS"))) {
+            const QVariantMap dm = p.value(QStringLiteral("document")).toMap();
+            const QString dtype = dm.value(QStringLiteral("doc_type")).toString();
+            docHits.append(QVariantMap{
+                {QStringLiteral("id"), dm.value(QStringLiteral("id")).toString()},
+                {QStringLiteral("entity_type"), dtype == QLatin1String("memo")
+                                                    ? QStringLiteral("memo")
+                                                    : (dtype == QLatin1String("whiteboard")
+                                                           ? QStringLiteral("whiteboard")
+                                                           : QStringLiteral("collabora_document"))},
+                {QStringLiteral("title"), title},
+                {QStringLiteral("snippet"), tagline.isEmpty() ? desc : tagline},
+                {QStringLiteral("url"), dm.value(QStringLiteral("url"))},
+                {QStringLiteral("score_millis"), 910},
+                {QStringLiteral("matched_fields"), QStringList{QStringLiteral("title")}},
+                {QStringLiteral("space_id"), sid},
+                {QStringLiteral("space_title"), p.value(QStringLiteral("space_title"))},
+                {QStringLiteral("parent_post_id"), p.value(QStringLiteral("id"))},
+                {QStringLiteral("document_kind"), dtype},
+                {QStringLiteral("room_id"), p.value(QStringLiteral("room")).toMap().value(QStringLiteral("id"))},
+            });
+        } else if (!isDoc && allowsCategory(QStringLiteral("CONTRIBUTIONS"))) {
+            postHits.append(QVariantMap{
+                {QStringLiteral("id"), p.value(QStringLiteral("id")).toString()},
+                {QStringLiteral("entity_type"), p.value(QStringLiteral("response_count")).toInt() > 0
+                                                    ? QStringLiteral("callout")
+                                                    : QStringLiteral("post")},
+                {QStringLiteral("title"), title},
+                {QStringLiteral("snippet"), tagline.isEmpty() ? desc : tagline},
+                {QStringLiteral("url"), p.value(QStringLiteral("url"))},
+                {QStringLiteral("score_millis"), 880},
+                {QStringLiteral("matched_fields"), QStringList{QStringLiteral("title")}},
+                {QStringLiteral("space_id"), sid},
+                {QStringLiteral("space_title"), p.value(QStringLiteral("space_title"))},
+                {QStringLiteral("room_id"), p.value(QStringLiteral("room")).toMap().value(QStringLiteral("id"))},
+            });
+        }
+    }
+
+    QVariantList buckets;
+    if (!postHits.isEmpty()) {
+        buckets.append(QVariantMap{
+            {QStringLiteral("category"), QStringLiteral("CONTRIBUTIONS")},
+            {QStringLiteral("total"), postHits.size()},
+            {QStringLiteral("cursor"), QVariant()},
+            {QStringLiteral("hits"), postHits},
+        });
+    }
+    if (!docHits.isEmpty()) {
+        buckets.append(QVariantMap{
+            {QStringLiteral("category"), QStringLiteral("COLLABORATION_TOOLS")},
+            {QStringLiteral("total"), docHits.size()},
+            {QStringLiteral("cursor"), QVariant()},
+            {QStringLiteral("hits"), docHits},
+        });
+    }
+    if (!spaceHits.isEmpty()) {
+        buckets.append(QVariantMap{
+            {QStringLiteral("category"), QStringLiteral("SPACES")},
+            {QStringLiteral("total"), spaceHits.size()},
+            {QStringLiteral("cursor"), QVariant()},
+            {QStringLiteral("hits"), spaceHits},
+        });
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromVariantList(buckets)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::applyToSpaceJson(const QString &spaceId,
+                                          const QString &answersJson,
+                                          std::function<void(BackendResult<QString>)> cb) {
+    m_lastApplicationSpaceId = spaceId;
+    m_lastApplicationAnswersJson = answersJson;
+    if (!m_spaceDetails.contains(spaceId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("space not found"), 0}));
+        return;
+    }
+    QVariantMap detail = m_spaceDetails.value(spaceId);
+    QVariantMap mem = detail.value(QStringLiteral("membership")).toMap();
+    mem.insert(QStringLiteral("status"), QStringLiteral("applied"));
+    mem.insert(QStringLiteral("request_id"), QStringLiteral("req-applied-") + spaceId);
+    detail.insert(QStringLiteral("membership"), mem);
+    QVariantMap can = detail.value(QStringLiteral("can")).toMap();
+    can.insert(QStringLiteral("apply"), false);
+    detail.insert(QStringLiteral("can"), can);
+    m_spaceDetails.insert(spaceId, detail);
+
+    const QVariantMap res{
+        {QStringLiteral("space_id"), spaceId},
+        {QStringLiteral("status"), QStringLiteral("applied")},
+        {QStringLiteral("request_id"), QStringLiteral("req-applied-") + spaceId},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(res)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::markActivityItemOpened(const QString &notificationId,
+                                                bool opened,
+                                                std::function<void(BackendResult<Unit>)> cb) {
+    const QString id = notificationId.trimmed();
+    if (!id.isEmpty()) {
+        m_openedActivityItemIds.removeAll(id);
+        if (opened) {
+            m_openedActivityItemIds.append(id);
+        }
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::listOpenedActivityItemIdsJson(std::function<void(BackendResult<QString>)> cb) {
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromStringList(m_openedActivityItemIds)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::getPlatformForumJson(std::function<void(BackendResult<QString>)> cb) {
+    if (m_platformForum.isEmpty()) {
+        cb(BackendResult<QString>::ok(QStringLiteral("null")));
+        return;
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(m_platformForum)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::setRoomWatched(const QString &roomId,
+                                        const QString &spaceId,
+                                        RoomKind kind,
+                                        const QString &title,
+                                        bool watched,
+                                        std::function<void(BackendResult<Unit>)> cb) {
+    const QString rid = roomId.trimmed();
+    if (watched) {
+        QString kindStr = QStringLiteral("comments");
+        if (kind == RoomKind::Updates) kindStr = QStringLiteral("updates");
+        else if (kind == RoomKind::Discussion) kindStr = QStringLiteral("discussion");
+        m_watchedRooms.insert(rid, QVariantMap{
+            {QStringLiteral("room_id"), rid},
+            {QStringLiteral("space_id"), spaceId},
+            {QStringLiteral("kind"), kindStr},
+            {QStringLiteral("title"), title},
+            {QStringLiteral("watched_at_ms"), QDateTime::currentMSecsSinceEpoch()},
+        });
+    } else {
+        m_watchedRooms.remove(rid);
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::isRoomWatched(const QString &roomId,
+                                       std::function<void(BackendResult<bool>)> cb) {
+    cb(BackendResult<bool>::ok(m_watchedRooms.contains(roomId.trimmed())));
+}
+
+void MockAlkemioBackend::listWatchedSpaceRoomsJson(const QString &spaceId,
+                                                   std::function<void(BackendResult<QString>)> cb) {
+    QVariantList out;
+    const QString sid = spaceId.trimmed();
+    for (auto it = m_watchedRooms.constBegin(); it != m_watchedRooms.constEnd(); ++it) {
+        if (sid.isEmpty() || it->value(QStringLiteral("space_id")).toString() == sid) {
+            out.append(*it);
+        }
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromVariantList(out)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::setLiveContext(const QString &spaceId,
+                                        const QString &postId,
+                                        const QString &forumId,
+                                        std::function<void(BackendResult<Unit>)> cb) {
+    m_lastLiveContextSpaceId = spaceId.trimmed();
+    m_lastLiveContextPostId = postId.trimmed();
+    m_lastLiveContextForumId = forumId.trimmed();
+    cb(BackendResult<Unit>::ok(Unit{}));
 }
 
 } // namespace alkemio::bridge
