@@ -20,7 +20,6 @@ public struct WopiDocumentWindowView: View {
     private let previewHtml: String?
     private let onClose: (() -> Void)?
 
-    @Environment(\.openURL) private var openURL
     @State private var showMobileDiscussionSheet: Bool = false
     @State private var windowInstanceToken: UUID?
 

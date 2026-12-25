@@ -45,6 +45,7 @@ public struct AlkemioNotificationsFeedView: View {
     private let titleOverride: String?
     private let isCompactPhone: Bool
     private let onPushDetail: ((String) -> Void)?
+    @State private var expandedGroupIds: Set<String>
 
     public init(
         store: MessengerStore,
@@ -52,6 +53,7 @@ public struct AlkemioNotificationsFeedView: View {
         showCloseButton: Bool = true,
         titleOverride: String? = nil,
         isCompactPhone: Bool = false,
+        initialExpandedGroupIds: Set<String> = [],
         onPushDetail: ((String) -> Void)? = nil
     ) {
         self.store = store
@@ -61,6 +63,7 @@ public struct AlkemioNotificationsFeedView: View {
         self.showCloseButton = showCloseButton
         self.titleOverride = titleOverride
         self.isCompactPhone = isCompactPhone
+        self._expandedGroupIds = State(initialValue: initialExpandedGroupIds)
         self.onPushDetail = onPushDetail
     }
 
@@ -167,7 +170,7 @@ public struct AlkemioNotificationsFeedView: View {
                                 ClarityCountBadge(count: Int(store.alkemioNotificationsUnreadCount), isMuted: false)
                             }
                         }
-                        .foregroundStyle(isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
+                        .foregroundStyle(isSelected ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textSecondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
@@ -241,37 +244,38 @@ public struct AlkemioNotificationsFeedView: View {
                 respondedRequestIds: store.respondedRequestIds,
                 votedPollPostIds: store.votedPollPostIds
             )
+            let itemsById = Dictionary(uniqueKeysWithValues: displayedItems.map { ($0.id, $0) })
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    if !briefing.needsYou.isEmpty {
+                    if !briefing.needsYouGroups.isEmpty {
                         briefingSectionHeader(ClarityStrings.activityNeedsYou)
-                        ForEach(briefing.needsYou, id: \.id) { item in
-                            notificationRow(item)
+                        ForEach(briefing.needsYouGroups, id: \.groupId) { group in
+                            briefingGroupView(group, itemsById: itemsById)
                         }
                     }
 
-                    if !briefing.moved.isEmpty {
+                    if !briefing.movedGroups.isEmpty {
                         briefingSectionHeader(ClarityStrings.activityMoved)
-                        ForEach(briefing.moved, id: \.id) { item in
-                            notificationRow(item)
+                        ForEach(briefing.movedGroups, id: \.groupId) { group in
+                            briefingGroupView(group, itemsById: itemsById)
                         }
                     }
 
-                    if !briefing.stillOpen.isEmpty || !briefing.earlier.isEmpty {
+                    if !briefing.stillOpenGroups.isEmpty || !briefing.earlierGroups.isEmpty {
                         caughtUpDivider
                     }
 
-                    if !briefing.stillOpen.isEmpty {
+                    if !briefing.stillOpenGroups.isEmpty {
                         briefingSectionHeader(ClarityStrings.activityStillOpen)
-                        ForEach(briefing.stillOpen, id: \.id) { item in
-                            notificationRow(item)
+                        ForEach(briefing.stillOpenGroups, id: \.groupId) { group in
+                            briefingGroupView(group, itemsById: itemsById)
                         }
                     }
 
-                    if !briefing.earlier.isEmpty {
+                    if !briefing.earlierGroups.isEmpty {
                         briefingSectionHeader(ClarityStrings.activityEarlier)
-                        ForEach(briefing.earlier, id: \.id) { item in
-                            notificationRow(item)
+                        ForEach(briefing.earlierGroups, id: \.groupId) { group in
+                            briefingGroupView(group, itemsById: itemsById)
                         }
                     }
 
@@ -426,7 +430,7 @@ public struct AlkemioNotificationsFeedView: View {
                     ClarityIconView(trailingOpenGlyph(for: item), size: 11.5, lineWidth: 1.6)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary.opacity(0.8))
                 }
-                .foregroundStyle(ClarityTokens.Colors.accent)
+                .foregroundStyle(ClarityTokens.Colors.accentText)
                 .padding(.top, 2)
 
                 if let inviteAction = item.invitationAction,
@@ -548,6 +552,173 @@ public struct AlkemioNotificationsFeedView: View {
                 } label: {
                     Label(ClarityStrings.feedCopyLink, systemImage: "link")
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func briefingGroupView(
+        _ group: FfiActivityBriefingGroup,
+        itemsById: [String: FfiAlkemioNotificationItem]
+    ) -> some View {
+        let groupItems = group.itemIds.compactMap { itemsById[$0] }
+        if !group.isGrouped || groupItems.count < 2 {
+            if let item = groupItems.first ?? itemsById[group.primaryItemId] {
+                notificationRow(item)
+            }
+        } else {
+            groupedNotificationCard(group: group, items: groupItems)
+        }
+    }
+
+    private func groupedNotificationCard(
+        group: FfiActivityBriefingGroup,
+        items: [FfiAlkemioNotificationItem]
+    ) -> some View {
+        let isExpanded = expandedGroupIds.contains(group.groupId)
+        let hasUnread = group.unreadCount > 0
+        let unreadIds = items.filter { !$0.isRead }.map(\.id)
+        let uniqueAvatars: [FfiAlkemioNotificationItem] = {
+            var seen = Set<String>()
+            var result: [FfiAlkemioNotificationItem] = []
+            for item in items {
+                let key = item.actorName ?? item.actorAvatarMonogram
+                if seen.insert(key).inserted {
+                    result.append(item)
+                }
+                if result.count == 3 { break }
+            }
+            return result
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 10) {
+                    ZStack(alignment: .topLeading) {
+                        HStack(spacing: -8) {
+                            ForEach(uniqueAvatars, id: \.id) { avatarItem in
+                                AvatarView(
+                                    monogram: avatarItem.actorAvatarMonogram,
+                                    colorIndex: avatarItem.actorAvatarColorIndex,
+                                    avatarMxc: avatarItem.actorAvatarMxc,
+                                    size: 28,
+                                    store: store
+                                )
+                                .overlay(
+                                    Circle().stroke(ClarityTokens.Colors.surfaceSidebar, lineWidth: 1.5)
+                                )
+                            }
+                        }
+                        if hasUnread {
+                            Circle()
+                                .fill(ClarityTokens.Colors.accent)
+                                .frame(width: 8, height: 8)
+                                .overlay(
+                                    Circle().stroke(ClarityTokens.Colors.surfaceSidebar, lineWidth: 1.5)
+                                )
+                                .offset(x: -2, y: -2)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(ActivityBriefingGroupFormatter.summary(for: group))
+                                .font(ClarityTokens.Typography.rowTitle.font.weight(hasUnread ? .semibold : .medium))
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 4)
+                            Text(formatCompactTimestamp(group.latestCreatedAtMs))
+                                .font(ClarityTokens.Typography.badge.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+
+                        if let latest = items.first, !latest.body.isEmpty {
+                            Text(latest.body)
+                                .font(ClarityTokens.Typography.secondary.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .lineLimit(1)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                withAnimation(ClarityTokens.Motion.fast) {
+                                    if isExpanded {
+                                        expandedGroupIds.remove(group.groupId)
+                                    } else {
+                                        expandedGroupIds.insert(group.groupId)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    ClarityIconView(
+                                        isExpanded ? .actionChevronUp : .actionChevronDown,
+                                        size: 11,
+                                        lineWidth: 1.85
+                                    )
+                                    Text(
+                                        isExpanded
+                                            ? ClarityStrings.activityGroupCollapse
+                                            : ClarityStrings.format(
+                                                ClarityStrings.activityGroupExpand,
+                                                ["count": "\(group.totalCount)"]
+                                            )
+                                    )
+                                    .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                }
+                                .foregroundStyle(ClarityTokens.Colors.accentText)
+                            }
+                            .buttonStyle(.plain)
+
+                            if !unreadIds.isEmpty {
+                                Button {
+                                    Task { await store.markAlkemioNotificationsRead(ids: unreadIds) }
+                                } label: {
+                                    Text(ClarityStrings.feedMarkRead)
+                                        .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                hasUnread
+                    ? ClarityTokens.Colors.accent.opacity(0.06)
+                    : ClarityTokens.Colors.surfaceRaised.opacity(0.6),
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(
+                        hasUnread ? ClarityTokens.Colors.accent.opacity(0.32) : ClarityTokens.Colors.separator,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+            .onTapGesture {
+                if let primary = items.first {
+                    store.selectNotification(primary.id, startDwellTimer: true)
+                }
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items, id: \.id) { item in
+                        notificationRow(item)
+                    }
+                }
+                .padding(.leading, 14)
             }
         }
     }

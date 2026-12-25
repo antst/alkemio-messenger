@@ -32,6 +32,7 @@ public struct PdfDocumentWindowView: View {
     @State private var saveToastTask: Task<Void, Never>?
     @State private var loadedPdfDocument: PDFDocument?
     @State private var loadedPdfPath: String?
+    @State private var loadedReloadGeneration: Int = -1
     @State private var pdfParseFailed: Bool = false
 
     public init(
@@ -44,6 +45,10 @@ public struct PdfDocumentWindowView: View {
         self.documentId = documentId
         self.isCompactPhone = isCompactPhone
         self.onClose = onClose
+    }
+
+    private var reloadGeneration: Int {
+        store.pdfReloadGenerationByDocId[documentId] ?? 0
     }
 
     private var cachedPdf: FfiCachedPdfDocument? {
@@ -144,7 +149,7 @@ public struct PdfDocumentWindowView: View {
                 await store.openPdfDocument(documentId: documentId)
             }
         }
-        .task(id: cachedPdf?.localPath) {
+        .task(id: "\(documentId):\(cachedPdf?.localPath ?? ""):\(reloadGeneration)") {
             await loadPdfDocumentOffMainActor()
         }
         .onDisappear {
@@ -158,10 +163,12 @@ public struct PdfDocumentWindowView: View {
         guard let path = cachedPdf?.localPath, !path.isEmpty else {
             loadedPdfDocument = nil
             loadedPdfPath = nil
+            loadedReloadGeneration = -1
             pdfParseFailed = false
             return
         }
-        if loadedPdfPath == path && loadedPdfDocument != nil {
+        let targetGen = reloadGeneration
+        if loadedPdfPath == path && loadedReloadGeneration == targetGen && loadedPdfDocument != nil {
             return
         }
         pdfParseFailed = false
@@ -169,14 +176,16 @@ public struct PdfDocumentWindowView: View {
         let parsed: PDFDocument? = await Task.detached(priority: .userInitiated) {
             PDFDocument(url: fileUrl)
         }.value
-        guard !Task.isCancelled, cachedPdf?.localPath == path else { return }
+        guard !Task.isCancelled, cachedPdf?.localPath == path, reloadGeneration == targetGen else { return }
         if let parsed {
             loadedPdfDocument = parsed
             loadedPdfPath = path
+            loadedReloadGeneration = targetGen
             pdfParseFailed = false
         } else {
             loadedPdfDocument = nil
             loadedPdfPath = path
+            loadedReloadGeneration = targetGen
             pdfParseFailed = true
         }
     }
@@ -308,6 +317,15 @@ public struct PdfDocumentWindowView: View {
                 #endif
             }
 
+            ClarityIconButton(
+                icon: .statusRefresh,
+                size: 14,
+                buttonSize: 28,
+                helpText: ClarityStrings.officeReload
+            ) {
+                Task { await store.reloadPdfDocument(documentId: documentId) }
+            }
+
             if let webUrl = canonicalWebUrl {
                 ClarityIconButton(
                     icon: .messageExternalLink,
@@ -345,7 +363,7 @@ public struct PdfDocumentWindowView: View {
                         }
                     }
                     .foregroundStyle(
-                        isDiscussionOpen ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
+                        isDiscussionOpen ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textSecondary
                     )
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -418,7 +436,8 @@ public struct PdfDocumentWindowView: View {
                 pdfParseFailed = false
                 loadedPdfDocument = nil
                 loadedPdfPath = nil
-                Task { await store.openPdfDocument(documentId: documentId, forceReload: true) }
+                loadedReloadGeneration = -1
+                Task { await store.reloadPdfDocument(documentId: documentId) }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -448,7 +467,9 @@ public struct PdfDocumentWindowView: View {
                 try FileManager.default.removeItem(at: destUrl)
             }
             try FileManager.default.copyItem(at: sourceUrl, to: destUrl)
-            showTransientSaveToast("Saved to \(destUrl.lastPathComponent)")
+            showTransientSaveToast(
+                ClarityStrings.format(ClarityStrings.pdfSavedTo, ["filename": destUrl.lastPathComponent])
+            )
         } catch {
             showTransientSaveToast(UserFacingError.message(for: error))
         }

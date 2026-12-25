@@ -50,6 +50,17 @@ public struct SpaceDetailReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ClarityTokens.Colors.surfaceCanvas)
 
+            if !isCompactPhone, let dockedMemoId = store.dockedSpaceMemoId {
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                MemoEditorWindowView(
+                    session: store.memoSession(for: dockedMemoId),
+                    isDocked: true,
+                    onPopOut: { store.popOutDockedSpaceMemo() },
+                    onClose: { store.closeDockedSpaceMemo(closeSession: true) }
+                )
+                .frame(minWidth: 380, idealWidth: 460, maxHeight: .infinity)
+            }
+
             if !isCompactPhone,
                let discussion = store.spaceDiscussion,
                discussion.roomKind != .updates
@@ -476,10 +487,45 @@ public struct SpaceDetailReaderView: View {
 
             Spacer()
 
+            if !isCompactPhone && doc.docType == .memo {
+                let isDockedHere = (store.dockedSpaceMemoId == doc.id)
+                Button {
+                    if isDockedHere {
+                        store.closeDockedSpaceMemo(closeSession: true)
+                    } else {
+                        store.dockSpaceMemo(
+                            documentId: doc.id,
+                            title: doc.title,
+                            fallbackUrl: doc.url ?? post.url
+                        )
+                    }
+                } label: {
+                    Text(ClarityStrings.spacesMemoDock)
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(
+                            isDockedHere ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textPrimary
+                        )
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            isDockedHere ? ClarityTokens.Colors.accent.opacity(0.1) : ClarityTokens.Colors.surfaceCanvas,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                .strokeBorder(
+                                    isDockedHere ? ClarityTokens.Colors.accent.opacity(0.5) : ClarityTokens.Colors.separator,
+                                    lineWidth: 1
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
             Button {
                 launchDocument(doc, from: post)
             } label: {
-                Text(openLabel(for: doc.docType))
+                Text(doc.docType == .memo && !isCompactPhone ? ClarityStrings.spacesMemoPopout : openLabel(for: doc.docType))
                     .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                     .padding(.horizontal, 12)

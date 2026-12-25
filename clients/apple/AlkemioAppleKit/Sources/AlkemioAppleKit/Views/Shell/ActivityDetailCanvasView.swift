@@ -23,7 +23,6 @@ public struct ActivityDetailCanvasView: View {
     private let isCompactPhone: Bool
     private let onBack: (() -> Void)?
 
-    @Environment(\.openURL) private var openURL
     @State private var copiedLinkFeedback: Bool = false
 
     public init(
@@ -382,7 +381,7 @@ public struct ActivityDetailCanvasView: View {
                 ) {
                     store.openNotificationTarget(
                         item,
-                        openInBrowser: { openURL($0) },
+                        openInBrowser: { MessengerStore.openExternalURLInOS($0) },
                         forceBrowser: false
                     )
                 }

@@ -19,9 +19,10 @@ import UIKit
 ///   app shortcuts.
 public struct MemoEditorWindowView: View {
     @Bindable public var session: MemoDocumentSession
+    public let isDocked: Bool
+    public let onPopOut: (() -> Void)?
     public let onClose: (() -> Void)?
 
-    @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var showPresencePopover: Bool = false
@@ -34,9 +35,13 @@ public struct MemoEditorWindowView: View {
 
     public init(
         session: MemoDocumentSession,
+        isDocked: Bool = false,
+        onPopOut: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.session = session
+        self.isDocked = isDocked
+        self.onPopOut = onPopOut
         self.onClose = onClose
     }
 
@@ -93,21 +98,25 @@ public struct MemoEditorWindowView: View {
         .background(ClarityTokens.Colors.surfaceCanvas)
         #if os(macOS)
         .background(
-            MemoWindowCloseInterceptor(
-                onAttachWindow: { window in
-                    if hostWindow !== window {
-                        hostWindow = window
-                    }
-                },
-                shouldConfirmClose: {
-                    !bypassCloseConfirmation && session.requiresUnsavedCloseConfirmation
-                },
-                onNeedsConfirmation: { session.showUnsavedCloseAlert = true },
-                onConfirmedClose: {
-                    session.closeWindowNow()
-                    onClose?()
+            Group {
+                if !isDocked {
+                    MemoWindowCloseInterceptor(
+                        onAttachWindow: { window in
+                            if hostWindow !== window {
+                                hostWindow = window
+                            }
+                        },
+                        shouldConfirmClose: {
+                            !bypassCloseConfirmation && session.requiresUnsavedCloseConfirmation
+                        },
+                        onNeedsConfirmation: { session.showUnsavedCloseAlert = true },
+                        onConfirmedClose: {
+                            session.closeWindowNow()
+                            onClose?()
+                        }
+                    )
                 }
-            )
+            }
         )
         #endif
         .focusedSceneValue(\.activeMemoSession, session)
@@ -115,7 +124,7 @@ public struct MemoEditorWindowView: View {
             session.ensureOpened()
         }
         .onDisappear {
-            if !session.isClosed && !session.requiresUnsavedCloseConfirmation {
+            if !isDocked && !session.isClosed && !session.requiresUnsavedCloseConfirmation {
                 session.closeWindowNow()
             }
         }
@@ -243,6 +252,29 @@ public struct MemoEditorWindowView: View {
 
             // Honest status pill
             statusPillView
+
+            if isDocked {
+                if let onPopOut {
+                    ClarityIconButton(
+                        icon: .docPopOut,
+                        size: 14,
+                        buttonSize: 28,
+                        helpText: ClarityStrings.spacesMemoPopout
+                    ) {
+                        onPopOut()
+                    }
+                }
+                if let onClose {
+                    ClarityIconButton(
+                        icon: .actionClose,
+                        size: 13.5,
+                        buttonSize: 28,
+                        helpText: ClarityStrings.inspectorClose
+                    ) {
+                        onClose()
+                    }
+                }
+            }
 
             // Floating format palette toggle
             if session.canEdit {

@@ -432,7 +432,7 @@ extension RichMessageView {
                   let attrEnd = AttributedString.Index(swiftRange.upperBound, within: result)
             else { continue }
             result[attrStart..<attrEnd].link = url
-            result[attrStart..<attrEnd].foregroundColor = ClarityTokens.Colors.accent
+            result[attrStart..<attrEnd].foregroundColor = ClarityTokens.Colors.accentText
             result[attrStart..<attrEnd].underlineStyle = .single
         }
         return result

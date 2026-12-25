@@ -538,14 +538,19 @@ public final class MessengerStore {
     public var pdfDocumentsByDocId: [String: FfiCachedPdfDocument] = [:]
     public var pdfErrorByDocId: [String: String] = [:]
     public var pdfWebUrlByDocId: [String: String] = [:]
+    public var pdfReloadGenerationByDocId: [String: Int] = [:]
     public var pdfLoadingDocIds: Set<String> = []
     public var openPdfWindowIds: Set<String> = []
     public var pdfDiscussionVisibleByDocId: [String: Bool] = [:]
     public var pdfDiscussionMetaByDocId: [String: (roomId: String, title: String)] = [:]
     public var pdfDiscussionsByDocId: [String: SpaceDiscussionContext] = [:]
     public var presentedIOSPdfDocId: String?
+    /// Optional docked Memo split-view document ID inside the Space Workbench (`WP-M7-1d`, `⌘\`).
+    public var dockedSpaceMemoId: String?
     @ObservationIgnored public var onOpenPdfWindow: ((String) -> Void)?
     @ObservationIgnored public var onClosePdfWindow: ((String) -> Void)?
+    /// Brings the main Alkemio macOS window forward when an in-app link is clicked inside a pop-out window.
+    @ObservationIgnored public var onFocusMainWindow: (() -> Void)?
 
     var spaceLoadEpoch: UInt64 = 0
     var spacePostsEpoch: UInt64 = 0
@@ -652,7 +657,7 @@ public final class MessengerStore {
     /// Active native Memo document sessions keyed by `documentId` (`WP-COLLAB-1b`).
     /// Marked `@ObservationIgnored` so closing a Memo window never triggers a spurious `WindowGroup`
     /// re-evaluation that recreates a session for the closing document.
-    @ObservationIgnored public private(set) var openMemoSessions: [String: MemoDocumentSession] = [:]
+    @ObservationIgnored public internal(set) var openMemoSessions: [String: MemoDocumentSession] = [:]
     /// Active native Whiteboard viewer sessions keyed by `documentId` (`WP-COLLAB-2b`).
     @ObservationIgnored public private(set) var openWhiteboardSessions: [String: WhiteboardDocumentSession] = [:]
     /// Active full-screen Memo document ID presented on iOS/iPadOS (`AdaptiveMessengerShellView`).
@@ -7779,9 +7784,12 @@ public final class MessengerStore {
         if section != .activity {
             cancelNotificationDwellTimer()
         }
-        if section != .spaces && spaceDiscussion != nil {
-            Task { @MainActor [weak self] in
-                await self?.closeSpaceDiscussion()
+        if section != .spaces {
+            closeDockedSpaceMemo(closeSession: true)
+            if spaceDiscussion != nil {
+                Task { @MainActor [weak self] in
+                    await self?.closeSpaceDiscussion()
+                }
             }
         }
         selectedNavSection = section
@@ -7854,8 +7862,8 @@ public final class MessengerStore {
     }
 
     /// Opens a notification's target (marking it read immediately and cancelling any dwell timer).
-    /// Chat targets switch to `Chats` and select the room; Memos open in their own pop-out/full-screen
-    /// editor; Whiteboards and web links open in the browser.
+    /// Chat targets switch to `Chats`; Document targets open natively; non-document Space/Post/Comment
+    /// targets route in-app to Spaces/Discussion when `!forceBrowser`; web links open in the OS browser.
     public func openNotificationTarget(
         _ item: FfiAlkemioNotificationItem,
         openInBrowser: (URL) -> Void,
@@ -7867,6 +7875,19 @@ public final class MessengerStore {
             selectNavSection(.chats)
             selectRoom(roomId)
             return
+        }
+        if !forceBrowser, item.documentTarget == nil {
+            if let roomId = item.targetRoomId, !roomId.isEmpty,
+               let messageId = item.targetMessageId, !messageId.isEmpty
+            {
+                Task { await self.openNotificationCommentDeepLink(item) }
+                return
+            }
+            if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                Task { await self.selectSpaceLens(spaceId, initialPostId: item.targetPostId) }
+                return
+            }
         }
         handleNotificationDocumentTap(item, openInBrowser: openInBrowser, forceBrowser: forceBrowser)
     }
@@ -7921,6 +7942,48 @@ public final class MessengerStore {
 
     public func clearSelectedNotification() {
         selectNotification(nil, startDwellTimer: false)
+    }
+
+    public func markAlkemioNotificationsRead(ids: [String]) async {
+        cancelNotificationDwellTimer()
+        let unreadIds = ids.filter { id in
+            alkemioNotifications.first(where: { $0.id == id })?.isRead == false
+        }
+        guard !unreadIds.isEmpty else { return }
+        let previousUnread = alkemioNotificationsUnreadCount
+        let unreadIdSet = Set(unreadIds)
+        for idx in alkemioNotifications.indices where unreadIdSet.contains(alkemioNotifications[idx].id) {
+            alkemioNotifications[idx].isRead = true
+        }
+        alkemioNotificationsUnreadCount = previousUnread > UInt32(unreadIds.count)
+            ? previousUnread - UInt32(unreadIds.count)
+            : 0
+        let capturedSession = sessionEpoch
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+        do {
+            let serverUnread: UInt32?
+            if let override = alkemioNotificationsMarkReadOverride {
+                serverUnread = try await override(unreadIds)
+            } else {
+                serverUnread = try await clientBox.client?.markAlkemioNotificationsRead(notificationUuids: unreadIds)
+            }
+            if sessionEpoch == capturedSession, let serverUnread {
+                alkemioNotificationsUnreadCount = serverUnread
+            }
+        } catch {
+            if sessionEpoch == capturedSession {
+                for idx in alkemioNotifications.indices where unreadIdSet.contains(alkemioNotifications[idx].id) {
+                    alkemioNotifications[idx].isRead = false
+                }
+                alkemioNotificationsUnreadCount = previousUnread
+                errorBanner = describeError(error)
+            }
+        }
     }
 
     public func markAllAlkemioNotificationsRead() async {
@@ -9174,24 +9237,31 @@ public final class MessengerStore {
     ) {
         switch kind {
         case .memo:
-            dismissActiveMobileDocumentCovers(keepingMemoId: id)
+            let dismissed = dismissActiveMobileDocumentCovers(keepingMemoId: id)
             _ = memoSession(for: id, fallbackTitle: title, fallbackUrl: fallbackUrl)
             if let onOpenDocumentWindow {
                 onOpenDocumentWindow(id)
             } else {
-                activeMobileDocumentId = id
+                presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
+                    self?.activeMobileDocumentId = id
+                }
             }
         case .whiteboard:
-            dismissActiveMobileDocumentCovers(keepingBoardId: id)
+            let dismissed = dismissActiveMobileDocumentCovers(keepingBoardId: id)
             _ = whiteboardSession(for: id, fallbackTitle: title, fallbackUrl: fallbackUrl)
             if let onOpenWhiteboardWindow {
                 onOpenWhiteboardWindow(id)
             } else {
-                activeMobileWhiteboardId = id
+                presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
+                    self?.activeMobileWhiteboardId = id
+                }
             }
         case .officeText, .officeSheet, .officeSlides, .officeDrawing:
-            dismissActiveMobileDocumentCovers(keepingWopiId: id)
+            let dismissed = dismissActiveMobileDocumentCovers(keepingWopiId: id)
             Task { @MainActor [weak self] in
+                if dismissed {
+                    try? await Task.sleep(nanoseconds: 35_000_000)
+                }
                 await self?.openWopiDocument(
                     documentId: id,
                     webUrl: fallbackUrl,
@@ -9200,8 +9270,11 @@ public final class MessengerStore {
                 )
             }
         case .pdf:
-            dismissActiveMobileDocumentCovers(keepingPdfId: id)
+            let dismissed = dismissActiveMobileDocumentCovers(keepingPdfId: id)
             Task { @MainActor [weak self] in
+                if dismissed {
+                    try? await Task.sleep(nanoseconds: 35_000_000)
+                }
                 await self?.openPdfDocument(
                     documentId: id,
                     webUrl: fallbackUrl,

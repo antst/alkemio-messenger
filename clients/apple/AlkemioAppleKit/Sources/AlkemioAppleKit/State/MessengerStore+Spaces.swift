@@ -29,23 +29,49 @@ extension MessengerStore {
     /// Dismisses any active iOS/iPadOS `.fullScreenCover` document viewer/editor (and tears down
     /// WOPI refresh timers / `wopi:<id>` & `pdf:<id>` `RoomInterest` slots) so navigating from a
     /// document's Discussion drawer or switching document kinds never leaves the destination hidden.
+    /// Returns `true` if a cover was dismissed so cover-to-cover switches can sequence presentation.
+    @discardableResult
     public func dismissActiveMobileDocumentCovers(
         keepingWopiId: String? = nil,
         keepingPdfId: String? = nil,
         keepingMemoId: String? = nil,
         keepingBoardId: String? = nil
-    ) {
+    ) -> Bool {
+        var didDismiss = false
         if let activeWopi = presentedIOSWopiDocId, activeWopi != keepingWopiId {
             closeWopiDocument(documentId: activeWopi)
+            didDismiss = true
         }
         if let activePdf = presentedIOSPdfDocId, activePdf != keepingPdfId {
             closePdfDocument(documentId: activePdf)
+            didDismiss = true
         }
         if let activeMemo = activeMobileDocumentId, activeMemo != keepingMemoId {
             activeMobileDocumentId = nil
+            didDismiss = true
         }
         if let activeBoard = activeMobileWhiteboardId, activeBoard != keepingBoardId {
             activeMobileWhiteboardId = nil
+            didDismiss = true
+        }
+        return didDismiss
+    }
+
+    /// Sequences a replacement iOS `.fullScreenCover` presentation on the next tick when another
+    /// cover was just dismissed so SwiftUI never drops the replacement cover.
+    func presentMobileCoverAfterDismiss(
+        didDismissPrevious: Bool,
+        present: @escaping @MainActor () -> Void
+    ) {
+        guard didDismissPrevious else {
+            present()
+            return
+        }
+        let capturedSession = sessionEpoch
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            guard let self, self.sessionEpoch == capturedSession else { return }
+            present()
         }
     }
 
@@ -74,6 +100,7 @@ extension MessengerStore {
                 dismissActiveMobileDocumentCovers()
                 selectNavSection(.chats)
                 selectRoom(roomId)
+                onFocusMainWindow?()
             case .document(let docTarget):
                 openDocument(
                     id: docTarget.id,
@@ -92,6 +119,7 @@ extension MessengerStore {
                 }
                 if let spaceId, !spaceId.isEmpty {
                     await selectSpaceLens(spaceId, initialPostId: postId)
+                    onFocusMainWindow?()
                 } else if let url, let parsed = URL(string: url) {
                     openExternal(parsed)
                 }
@@ -103,6 +131,7 @@ extension MessengerStore {
                     spaceReturnTarget = SpaceReturnTarget(title: currentRoom.title, roomId: currentRoom.id)
                 }
                 await selectSpaceLens(spaceId)
+                onFocusMainWindow?()
             case .externalUrl(let url):
                 if let parsed = URL(string: url) {
                     openExternal(parsed)
@@ -250,7 +279,8 @@ extension MessengerStore {
         let myPostsEpoch = spacePostsEpoch
         let capturedSession = sessionEpoch
 
-        // Release any active Space discussion / updates RoomInterest leases before switching lens.
+        // Release any active Space discussion / updates RoomInterest leases and docked Memo before switching lens.
+        closeDockedSpaceMemo(closeSession: true)
         await closeSpaceDiscussion()
         guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
 
@@ -787,12 +817,14 @@ extension MessengerStore {
             )
         }
         if !isBackgroundRefresh {
-            dismissActiveMobileDocumentCovers(keepingWopiId: documentId)
+            let dismissed = dismissActiveMobileDocumentCovers(keepingWopiId: documentId)
             openWopiWindowIds.insert(documentId)
             #if os(macOS)
             onOpenWopiWindow?(documentId)
             #else
-            presentedIOSWopiDocId = documentId
+            presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
+                self?.presentedIOSWopiDocId = documentId
+            }
             #endif
             // Clicking an already-open document brings the existing window forward without re-minting.
             if !forceReload && wopiSessionsByDocId[documentId] != nil {
@@ -1001,6 +1033,10 @@ extension MessengerStore {
         return token
     }
 
+    public func reloadPdfDocument(documentId: String) async {
+        await openPdfDocument(documentId: documentId, forceReload: true)
+    }
+
     public func openPdfDocument(
         documentId: String,
         webUrl: String? = nil,
@@ -1018,12 +1054,14 @@ extension MessengerStore {
                 title: discussionTitle ?? ClarityStrings.spacesDiscussion
             )
         }
-        dismissActiveMobileDocumentCovers(keepingPdfId: documentId)
+        let dismissed = dismissActiveMobileDocumentCovers(keepingPdfId: documentId)
         openPdfWindowIds.insert(documentId)
         #if os(macOS)
         onOpenPdfWindow?(documentId)
         #else
-        presentedIOSPdfDocId = documentId
+        presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
+            self?.presentedIOSPdfDocId = documentId
+        }
         #endif
         if !forceReload && pdfDocumentsByDocId[documentId] != nil {
             return
@@ -1035,12 +1073,20 @@ extension MessengerStore {
 
         let capturedSession = sessionEpoch
         do {
-            let cached = try await client.fetchDocumentPdf(documentUuid: documentId)
+            let cached: FfiCachedPdfDocument
+            if forceReload {
+                cached = try await client.reloadDocumentPdf(documentUuid: documentId)
+            } else {
+                cached = try await client.fetchDocumentPdf(documentUuid: documentId)
+            }
             guard sessionEpoch == capturedSession,
                   pdfOpenEpochsByDocId[documentId] == nextOpenEpoch,
                   openPdfWindowIds.contains(documentId)
             else { return }
             pdfDocumentsByDocId[documentId] = cached
+            if forceReload {
+                pdfReloadGenerationByDocId[documentId] = (pdfReloadGenerationByDocId[documentId] ?? 0) + 1
+            }
             if let canonicalUrl = cached.url, !canonicalUrl.isEmpty {
                 pdfWebUrlByDocId[documentId] = canonicalUrl
             }
@@ -1180,6 +1226,7 @@ extension MessengerStore {
         pdfDocumentsByDocId.removeValue(forKey: documentId)
         pdfErrorByDocId.removeValue(forKey: documentId)
         pdfWebUrlByDocId.removeValue(forKey: documentId)
+        pdfReloadGenerationByDocId.removeValue(forKey: documentId)
         pdfLoadingDocIds.remove(documentId)
         pdfDiscussionVisibleByDocId.removeValue(forKey: documentId)
         pdfDiscussionMetaByDocId.removeValue(forKey: documentId)
@@ -1259,6 +1306,7 @@ extension MessengerStore {
         pdfDocumentsByDocId.removeAll()
         pdfErrorByDocId.removeAll()
         pdfWebUrlByDocId.removeAll()
+        pdfReloadGenerationByDocId.removeAll()
         pdfLoadingDocIds.removeAll()
         pdfDiscussionVisibleByDocId.removeAll()
         pdfDiscussionMetaByDocId.removeAll()
@@ -1266,5 +1314,149 @@ extension MessengerStore {
         pdfDiscussionEpochsByDocId.removeAll()
         pdfOpenEpochsByDocId.removeAll()
         presentedIOSPdfDocId = nil
+        closeDockedSpaceMemo(closeSession: true)
+    }
+
+    // MARK: - Docked Memo Split View (`WP-M7-1d`, `⌘\`) & Spaces Keyboard Commands
+
+    public func dockSpaceMemo(
+        documentId: String,
+        title: String? = nil,
+        fallbackUrl: String? = nil
+    ) {
+        if let existing = dockedSpaceMemoId, existing != documentId {
+            closeMemoSession(documentId: existing)
+        }
+        _ = memoSession(for: documentId, fallbackTitle: title, fallbackUrl: fallbackUrl)
+        dockedSpaceMemoId = documentId
+    }
+
+    public func closeDockedSpaceMemo(closeSession: Bool = true) {
+        guard let docId = dockedSpaceMemoId else { return }
+        dockedSpaceMemoId = nil
+        if closeSession {
+            closeMemoSession(documentId: docId)
+        }
+    }
+
+    /// Promotes the currently docked Memo into a dedicated pop-out `MemoEditorWindow` without
+    /// tearing down its live Yjs session.
+    public func popOutDockedSpaceMemo() {
+        guard let docId = dockedSpaceMemoId else { return }
+        dockedSpaceMemoId = nil
+        openDocument(id: docId, kind: .memo)
+    }
+
+    /// Toggles the docked Memo split pane (`⌘\`): closes if open, otherwise docks the active post's
+    /// Memo attachment if present.
+    public func toggleDockedSpaceMemo() {
+        if dockedSpaceMemoId != nil {
+            closeDockedSpaceMemo(closeSession: true)
+            return
+        }
+        if let post = selectedSpacePost,
+           let doc = post.document,
+           doc.docType == .memo
+        {
+            dockSpaceMemo(documentId: doc.id, title: doc.title, fallbackUrl: doc.url ?? post.url)
+        }
+    }
+
+    /// Context-routed `⌘⇧I` (`spaces_open_outline` vs Chat Info): toggles Space Outline when in a
+    /// Space Lens, otherwise toggles Chat Info when in Chats.
+    public func toggleContextOutlineOrChatInfo() {
+        if isSpacesSectionActive && activeSpaceLensId != nil {
+            if showSpaceOutlineSheet {
+                showSpaceOutlineSheet = false
+            } else {
+                Task { await self.openSpaceOutline() }
+            }
+        } else if selectedRoomId != nil {
+            toggleInspector(.roomInfo)
+        }
+    }
+
+    /// Context-routed `⌃Tab` (`spaces_return_strip` vs Chat folder cycling).
+    /// Returns `true` if a Return strip action was triggered.
+    @discardableResult
+    public func triggerSpaceReturnStrip() -> Bool {
+        guard let target = spaceReturnTarget else { return false }
+        spaceReturnTarget = nil
+        if let roomId = target.roomId {
+            selectNavSection(.chats)
+            selectRoom(roomId)
+            return true
+        }
+        if let spaceId = target.spaceId {
+            Task { await self.selectSpaceLens(spaceId, initialPostId: target.postId) }
+            return true
+        }
+        if target.title == ClarityStrings.navActivity {
+            selectNavSection(.activity)
+            return true
+        }
+        return true
+    }
+
+    /// `⌘⇧D` (`spaces_toggle_discussion`): toggles the active Space post's Comments drawer.
+    public func toggleActiveSpaceDiscussion() {
+        guard isSpacesSectionActive, activeSpaceLensId != nil else { return }
+        if spaceDiscussion != nil {
+            Task { await self.closeSpaceDiscussion() }
+            return
+        }
+        if let post = selectedSpacePost, let room = post.room, post.commentsEnabled {
+            Task {
+                await self.openSpaceDiscussion(
+                    roomId: room.id,
+                    kind: room.kind,
+                    title: post.title,
+                    canSend: room.canCreateMessage
+                )
+            }
+        }
+    }
+
+    /// `⌘⇧R` (`spaces_toggle_review`): toggles Callout Review Mode on the active post.
+    public func toggleActiveSpaceReviewMode() {
+        guard isSpacesSectionActive, activeSpaceLensId != nil else { return }
+        if reviewModePostId != nil {
+            exitReviewMode()
+        } else if let post = selectedSpacePost, post.responseKind != nil {
+            Task { await self.openReviewMode(for: post) }
+        }
+    }
+
+    /// `⌘[` (`spaces_journey_back`): exits Review Mode -> or closes active Space Lens back to Switcher.
+    public func navigateSpaceBack() {
+        guard isSpacesSectionActive else { return }
+        if reviewModePostId != nil {
+            exitReviewMode()
+        } else if activeSpaceLensId != nil {
+            Task { await self.selectSpaceLens(nil) }
+        } else if spaceReturnTarget != nil {
+            _ = triggerSpaceReturnStrip()
+        }
+    }
+
+    /// `⌥⌘→` / `⌥⌘←` (`spaces_next_stage` / `spaces_prev_stage`): steps across visible Space stages.
+    public func stepSpaceStage(delta: Int) async {
+        guard isSpacesSectionActive, activeSpaceLensId != nil else { return }
+        let stages = visibleActiveSpaceStages
+        guard !stages.isEmpty else { return }
+        if let currentId = activeSpaceStageId,
+           let idx = stages.firstIndex(where: { $0.id == currentId })
+        {
+            let nextIdx = idx + delta
+            if nextIdx >= 0 && nextIdx < stages.count {
+                await setSpaceStage(stages[nextIdx].id)
+            } else if delta < 0 {
+                await setSpaceStage(nil)
+            }
+        } else if delta > 0 {
+            await setSpaceStage(stages[0].id)
+        } else {
+            await setSpaceStage(stages[stages.count - 1].id)
+        }
     }
 }

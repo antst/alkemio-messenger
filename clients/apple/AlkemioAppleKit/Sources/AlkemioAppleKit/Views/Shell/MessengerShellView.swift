@@ -338,6 +338,40 @@ public struct MessengerShellView: View {
                 onClearSelection: { store.clearSelectedNotification() }
             )
         )
+        .background(
+            SpacesKeyboardShortcutMonitor(
+                isEnabled: {
+                    store.sessionState == .signedIn
+                        && store.callSurfaceMode != .stage
+                        && !store.showQuickSwitcher
+                        && !store.showNewChatSheet
+                        && !store.showSettingsSheet
+                        && !store.showActorProfileSheet
+                        && store.lightboxMedia == nil
+                        && store.folderEditorTarget == nil
+                },
+                onControlTab: {
+                    if store.triggerSpaceReturnStrip() {
+                        return true
+                    }
+                    // Context-routed Ctrl+Tab: cycle Chat folders when no Return strip is active.
+                    if store.selectedNavSection == .chats && !store.chatFolders.isEmpty {
+                        let currentIdx = store.chatFolders.firstIndex(where: { $0.folder.id == store.selectedFolderId }) ?? -1
+                        let nextIdx = (currentIdx + 1) % store.chatFolders.count
+                        store.selectFolder(store.chatFolders[nextIdx])
+                        return true
+                    }
+                    return false
+                },
+                onEscape: {
+                    if store.isSpacesSectionActive && store.reviewModePostId != nil {
+                        store.exitReviewMode()
+                        return true
+                    }
+                    return false
+                }
+            )
+        )
         #endif
         .environment(\.openURL, OpenURLAction { url in
             store.handleInAppURL(url) ? .handled : .systemAction
@@ -587,6 +621,86 @@ private struct ActivityKeyboardTriageMonitor: NSViewRepresentable {
             if chars == "m" && flags == .shift {
                 onMarkAllRead()
                 return nil
+            }
+            return event
+        }
+    }
+}
+
+/// Main-window monitor for context-routed Spaces shortcuts (`⌃Tab` Return strip vs Chat folder
+/// cycling, `Esc` to exit Callout Review Mode) without clashing with text inputs or pop-out windows.
+private struct SpacesKeyboardShortcutMonitor: NSViewRepresentable {
+    let isEnabled: () -> Bool
+    let onControlTab: () -> Bool
+    let onEscape: () -> Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isEnabled: isEnabled, onControlTab: onControlTab, onEscape: onEscape)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.install(hostView: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onControlTab = onControlTab
+        context.coordinator.onEscape = onEscape
+        context.coordinator.install(hostView: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.uninstall()
+    }
+
+    final class Coordinator {
+        var isEnabled: () -> Bool
+        var onControlTab: () -> Bool
+        var onEscape: () -> Bool
+        private weak var hostView: NSView?
+        private var monitor: Any?
+
+        init(
+            isEnabled: @escaping () -> Bool,
+            onControlTab: @escaping () -> Bool,
+            onEscape: @escaping () -> Bool
+        ) {
+            self.isEnabled = isEnabled
+            self.onControlTab = onControlTab
+            self.onEscape = onEscape
+        }
+
+        func install(hostView: NSView) {
+            self.hostView = hostView
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                return self.handleKeyDown(event)
+            }
+        }
+
+        func uninstall() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+            guard isEnabled() else { return event }
+            guard let hostWindow = hostView?.window, event.window === hostWindow else { return event }
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            if event.keyCode == 48 && flags == .control { // Ctrl+Tab
+                return onControlTab() ? nil : event
+            }
+            if event.keyCode == 53 && flags.isEmpty { // Escape
+                if hostWindow.firstResponder is NSTextView {
+                    return event
+                }
+                return onEscape() ? nil : event
             }
             return event
         }
