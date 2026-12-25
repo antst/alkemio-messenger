@@ -12,12 +12,16 @@ import AppKit
 public struct FolderStripView: View {
     public static let folderDragPrefix = "alkemio-folder:"
 
+    private struct FolderChipDragState: Equatable {
+        let folderId: String
+        let translationX: CGFloat
+    }
+
     @Bindable var store: MessengerStore
     @State private var pendingDeleteFolder: FfiChatFolderSummary?
     @State private var dropTargetedFolderId: String?
-    @State private var draggingFolderId: String?
+    @GestureState private var activeDrag: FolderChipDragState? = nil
     @State private var dragTargetFolderId: String?
-    @State private var dragTranslationX: CGFloat = 0
     @State private var chipFramesById: [String: CGRect] = [:]
     @State private var isScrolledFromLeading: Bool = false
 
@@ -258,8 +262,8 @@ public struct FolderStripView: View {
     private func folderChip(_ summary: FfiChatFolderSummary) -> some View {
         let folderId = summary.folder.id
         let isSelected = store.isFolderSelected(summary)
-        let isDragging = (draggingFolderId == folderId)
-        let isReorderTarget = (draggingFolderId != nil && dragTargetFolderId == folderId && !isDragging)
+        let isDragging = (activeDrag?.folderId == folderId)
+        let isReorderTarget = (activeDrag != nil && dragTargetFolderId == folderId && !isDragging)
         let isDropTargeted = (dropTargetedFolderId == folderId) || isReorderTarget
         let title = Self.displayTitle(for: summary.folder)
         let showUnread = summary.folder.kind != .all
@@ -270,43 +274,49 @@ public struct FolderStripView: View {
 
         let reorderGesture = LongPressGesture(minimumDuration: 0.25)
             .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("folder-strip-content")))
-            .onChanged { value in
-                switch value {
-                case .second(true, let drag):
-                    if draggingFolderId != folderId {
-                        draggingFolderId = folderId
-                        dragTargetFolderId = folderId
+            .updating($activeDrag) { value, state, _ in
+                if case .second(true, let drag) = value {
+                    if state?.folderId != folderId {
                         MobileHaptics.light()
                     }
-                    if let drag {
-                        dragTranslationX = drag.translation.width
-                        let nextTarget = Self.targetFolderId(
-                            forDragX: drag.location.x,
-                            orderedIds: displayedFolders.map(\.folder.id),
-                            framesById: chipFramesById
-                        )
-                        if let nextTarget, nextTarget != dragTargetFolderId {
-                            dragTargetFolderId = nextTarget
-                            MobileHaptics.selection()
-                        }
-                    }
-                default:
-                    break
+                    state = FolderChipDragState(
+                        folderId: folderId,
+                        translationX: drag?.translation.width ?? 0
+                    )
                 }
             }
-            .onEnded { _ in
-                let movedId = draggingFolderId
-                let targetId = dragTargetFolderId
-                draggingFolderId = nil
+            .onChanged { value in
+                if case .second(true, let drag) = value, let drag {
+                    let nextTarget = Self.targetFolderId(
+                        forDragX: drag.location.x,
+                        orderedIds: displayedFolders.map(\.folder.id),
+                        framesById: chipFramesById
+                    )
+                    if let nextTarget, nextTarget != dragTargetFolderId {
+                        dragTargetFolderId = nextTarget
+                        MobileHaptics.selection()
+                    }
+                }
+            }
+            .onEnded { value in
+                let finalTarget: String?
+                if case .second(true, let drag) = value, let drag {
+                    finalTarget = Self.targetFolderId(
+                        forDragX: drag.location.x,
+                        orderedIds: displayedFolders.map(\.folder.id),
+                        framesById: chipFramesById
+                    ) ?? dragTargetFolderId
+                } else {
+                    finalTarget = nil
+                }
                 dragTargetFolderId = nil
-                dragTranslationX = 0
-                guard let movedId, let targetId, movedId != targetId else { return }
+                guard let targetId = finalTarget, folderId != targetId else { return }
                 let allIds = store.chatFolders.isEmpty
                     ? displayedFolders.map(\.folder.id)
                     : store.chatFolders.map(\.folder.id)
                 guard let reordered = Self.reorderedFolderIds(
                     allFolderIds: allIds,
-                    movingId: movedId,
+                    movingId: folderId,
                     targetId: targetId
                 ) else { return }
                 Task {
@@ -315,7 +325,7 @@ public struct FolderStripView: View {
             }
 
         Button {
-            guard draggingFolderId == nil else { return }
+            guard activeDrag == nil else { return }
             store.selectFolder(summary)
         } label: {
             HStack(spacing: 5) {
@@ -379,10 +389,15 @@ public struct FolderStripView: View {
             }
         )
         .scaleEffect(isDragging ? 1.06 : 1.0)
-        .offset(x: isDragging ? dragTranslationX : 0)
+        .offset(x: isDragging ? (activeDrag?.translationX ?? 0) : 0)
         .shadow(color: isDragging ? Color.black.opacity(0.18) : .clear, radius: isDragging ? 6 : 0, y: isDragging ? 2 : 0)
         .zIndex(isDragging ? 10 : 0)
         .simultaneousGesture(reorderGesture)
+        .onChange(of: activeDrag == nil) { _, ended in
+            if ended {
+                dragTargetFolderId = nil
+            }
+        }
         .dropDestination(for: String.self) { payloads, _ in
             defer {
                 dropTargetedFolderId = nil

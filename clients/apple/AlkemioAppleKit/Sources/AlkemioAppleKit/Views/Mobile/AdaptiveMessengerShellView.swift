@@ -113,6 +113,7 @@ public struct AdaptiveMessengerShellView: View {
                         await store.loadMyProfile(silent: true)
                     }
                     store.hydrateOpenedActivityItemIds()
+                    await store.startSpaceLiveEventsSubscription()
                     if store.experimentalSpacesEnabled {
                         store.bootstrapExperimentalSpaces()
                     }

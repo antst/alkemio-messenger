@@ -370,6 +370,7 @@ final class WPM7Phase2Tests: XCTestCase {
     @MainActor
     func testLiveEventsPostChangedFilteringAndPersistedOpenedMentionsOnNext() async {
         let (store, mock) = makeMockStore()
+        store.appPreferences.experimentalSpacesEnabled = true
         store.activeSpaceLensId = "space-1"
         store.activeSpaceStageId = "stage-2"
 
@@ -649,6 +650,45 @@ final class WPM7Phase2Tests: XCTestCase {
         XCTAssertFalse(store.isPlatformForumActive)
         XCTAssertEqual(mock.listMySpacesCallCount, 0)
 
+        // When OFF: live `.notificationsUnreadCountChanged` still updates Activity unread count,
+        // while Space-specific live events are ignored
+        await store.handleSpaceLiveEvent(.notificationsUnreadCountChanged(count: 4))
+        XCTAssertEqual(store.alkemioNotificationsUnreadCount, 4)
+        let ignoredPost = makePhase2Post(id: "post-ignored-off", title: "Ignored", spaceId: "space-1")
+        store.activeSpaceLensId = "space-1"
+        await store.handleSpaceLiveEvent(.postChanged(post: ignoredPost))
+        XCTAssertTrue(store.activeSpacePosts.isEmpty)
+        store.activeSpaceLensId = nil
+
+        // When OFF: Space notification in `openNotificationTarget` falls back to external browser
+        let spaceNotif = FfiAlkemioNotificationItem(
+            id: "55555555-5555-4555-8555-555555555555",
+            category: "POST",
+            kind: "post_created",
+            title: "New Proposal",
+            body: "Check out the new proposal",
+            actorName: "Elena Novak",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_760_000_000_000,
+            browserUrl: "https://alkem.io/hub/climate-lab/posts/post-1",
+            documentTarget: nil,
+            targetRoomId: nil,
+            targetMessageId: nil,
+            targetSpaceId: "11111111-1111-4111-8111-111111111111",
+            targetSpaceName: "Climate Resilience Lab",
+            targetPostId: "post-1",
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .moved
+        )
+        var openedExternalUrls: [URL] = []
+        store.openNotificationTarget(spaceNotif, openInBrowser: { openedExternalUrls.append($0) }, forceBrowser: false)
+        XCTAssertEqual(openedExternalUrls.map(\.absoluteString), ["https://alkem.io/hub/climate-lab/posts/post-1"])
+        XCTAssertNil(store.activeSpaceLensId)
+
         // Toggle OFF -> ON via updateAppPreferences triggers Spaces bootstrap
         var enabledPrefs = FfiAppPreferences.defaultPreferences
         enabledPrefs.experimentalSpacesEnabled = true
@@ -663,7 +703,8 @@ final class WPM7Phase2Tests: XCTestCase {
         XCTAssertTrue(store.isSpacesSectionActive)
         store.activeSpaceLensId = "11111111-1111-4111-8111-111111111111"
 
-        // Toggle ON -> OFF tears down Spaces runtime state and returns cleanly to `.chats`
+        // Toggle ON -> OFF tears down Spaces runtime state and returns cleanly to `.chats`,
+        // while keeping `spaceLiveSubscription` alive for `.notificationsUnreadCountChanged`!
         var disabledPrefs = enabledPrefs
         disabledPrefs.experimentalSpacesEnabled = false
         await store.updateAppPreferences(disabledPrefs)
@@ -672,7 +713,7 @@ final class WPM7Phase2Tests: XCTestCase {
         XCTAssertFalse(store.isSpacesSectionActive)
         XCTAssertNil(store.activeSpaceLensId)
         XCTAssertFalse(store.isPlatformForumActive)
-        XCTAssertNil(store.spaceLiveSubscription)
+        XCTAssertNotNil(store.spaceLiveSubscription)
     }
 
     func testFolderDragTargetIndexAndReorderAcrossBuiltInAndCustomFolders() {

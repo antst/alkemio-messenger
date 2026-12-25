@@ -188,6 +188,7 @@ public struct MessengerShellView: View {
                 await store.syncChatFoldersFromServer()
                 store.hydrateOpenedActivityItemIds()
                 await store.loadAlkemioNotifications(reset: true)
+                await store.startSpaceLiveEventsSubscription()
                 if store.experimentalSpacesEnabled {
                     store.bootstrapExperimentalSpaces()
                 }

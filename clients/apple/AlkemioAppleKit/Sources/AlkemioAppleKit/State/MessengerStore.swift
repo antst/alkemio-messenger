@@ -603,6 +603,7 @@ public final class MessengerStore {
     public var persistedOpenedActivityItemIds: Set<String> = []
 
     @ObservationIgnored var spaceLiveSubscription: FfiSubscription?
+    @ObservationIgnored var experimentalSpacesBootstrapTask: Task<Void, Never>?
     @ObservationIgnored var spaceSearchEpoch: UInt64 = 0
     @ObservationIgnored var publishingDraftIds: Set<String> = []
     @ObservationIgnored var lastSubmittedSpaceSearch: (
@@ -8018,7 +8019,7 @@ public final class MessengerStore {
             selectRoom(roomId)
             return
         }
-        if !forceBrowser, item.documentTarget == nil {
+        if !forceBrowser, experimentalSpacesEnabled, item.documentTarget == nil {
             if let roomId = item.targetRoomId, !roomId.isEmpty,
                let messageId = item.targetMessageId, !messageId.isEmpty
             {

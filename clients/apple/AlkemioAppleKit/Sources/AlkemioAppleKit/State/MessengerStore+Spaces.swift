@@ -723,30 +723,46 @@ extension MessengerStore {
     /// - From Chats/Activity: restores last active Space lens (or Switcher on cold launch).
     /// - While already in Spaces with an active lens: toggles sidebar-only Switcher, keeping
     ///   Column 3's active item open.
-    /// Bootstraps Spaces data, drafts, Forum, and live updates when `experimentalSpacesEnabled`
+    /// Bootstraps Spaces data, drafts, Forum, and live context when `experimentalSpacesEnabled`
     /// is enabled (called on sign-in when enabled, or immediately on `false -> true` toggle).
+    /// Coalesced via `experimentalSpacesBootstrapTask` so rapid toggles never launch duplicate
+    /// bootstrap passes, and re-checks `experimentalSpacesEnabled` + `sessionEpoch` after awaits.
     public func bootstrapExperimentalSpaces() {
-        guard experimentalSpacesEnabled else { return }
+        guard experimentalSpacesEnabled, experimentalSpacesBootstrapTask == nil else { return }
+        let capturedEpoch = sessionEpoch
         loadPostDrafts()
-        Task { @MainActor [weak self] in
-            guard let self, self.experimentalSpacesEnabled else { return }
+        experimentalSpacesBootstrapTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.sessionEpoch == capturedEpoch {
+                    self.experimentalSpacesBootstrapTask = nil
+                }
+            }
+            guard let self, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
             await self.loadSpaces(refreshRemote: true)
+            guard !Task.isCancelled, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
             await self.loadPlatformForum()
-            await self.startSpaceLiveEventsSubscription()
+            guard !Task.isCancelled, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
+            if self.spaceLiveSubscription == nil {
+                await self.startSpaceLiveEventsSubscription()
+            }
+            guard !Task.isCancelled, self.sessionEpoch == capturedEpoch, self.experimentalSpacesEnabled else { return }
             self.syncSpaceLiveContext()
         }
     }
 
     /// Tears down all Spaces runtime state immediately when `experimentalSpacesEnabled` toggles
     /// `true -> false`, returning cleanly to `.chats` if currently viewing Spaces.
+    /// Keeps `spaceLiveSubscription` alive so `.notificationsUnreadCountChanged` continues updating
+    /// the Activity badge live while clearing `liveContext` to empty.
     public func teardownExperimentalSpaces() {
+        experimentalSpacesBootstrapTask?.cancel()
+        experimentalSpacesBootstrapTask = nil
         closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
         if spaceDiscussion != nil {
             Task { @MainActor [weak self] in
                 await self?.closeSpaceDiscussion()
             }
         }
-        stopSpaceLiveEventsSubscription()
         exitReviewMode()
         activeSpaceLensId = nil
         activeSpaceDetail = nil
@@ -758,6 +774,8 @@ extension MessengerStore {
         spaceReturnTarget = nil
         if selectedNavSection == .spaces {
             selectNavSection(.chats)
+        } else {
+            syncSpaceLiveContext()
         }
     }
 
