@@ -1395,16 +1395,38 @@ impl LocalStore {
             }
             if let Some(prev_row) = existing {
                 let prev = &prev_row.summary;
+                // Compare incoming vs persisted previews using each event's OWN verified server
+                // timestamp when known (never conflating `last_message_id` with an unrelated
+                // `sdk_ts_ms` / `recency_stamp` bump from reactions, receipts, or cross-device
+                // `m.fully_read` projections).
+                let prev_id_own_ts = match prev.last_message_id {
+                    Some(pid) => message_timestamp_on(&tx, &room_key, pid)?,
+                    None => None,
+                };
+                let incoming_id_own_ts = match merged.last_message_id {
+                    Some(iid) => message_timestamp_on(&tx, &room_key, iid)?,
+                    None => None,
+                };
+                let prev_compare_ts = prev_id_own_ts.or(prev.last_message_ts_ms);
+                let incoming_compare_ts = incoming_id_own_ts.or(merged.last_message_ts_ms);
                 let incoming_is_same = merged.last_message_id.is_some()
                     && merged.last_message_id == prev.last_message_id;
-                let incoming_is_older = match (merged.last_message_ts_ms, prev.last_message_ts_ms) {
-                    (Some(inc), Some(old)) => inc < old,
+                let incoming_is_older = match (incoming_compare_ts, prev_compare_ts) {
+                    (Some(inc), Some(old)) => {
+                        inc < old
+                            || (inc == old
+                                && prev_id_own_ts.is_some()
+                                && merged
+                                    .last_message_id
+                                    .zip(prev.last_message_id)
+                                    .is_some_and(|(inc_id, old_id)| inc_id.0 < old_id.0))
+                    }
                     _ => false,
                 };
                 if merged.last_message_id.is_none() || incoming_is_same || incoming_is_older {
                     // Preserve the reconciled preview/id when Sliding Sync omits it, repeats the
                     // same event (which may have been edited or redacted after reconciliation),
-                    // or reports an older timestamp than our reconciled cache.
+                    // or reports an older event than our reconciled cache.
                     merged.last_message_id = prev.last_message_id;
                     merged.last_message_preview = prev.last_message_preview.clone();
                 }
@@ -3182,10 +3204,42 @@ impl LocalStore {
                             .flatten()
                             .is_none()
                 });
+                let prev_id_own_ts = match prev_id {
+                    Some(pid) => message_timestamp_on(&tx, &room_key, pid)?,
+                    None => None,
+                };
+                let concurrent_sync_pending = match expected_fence {
+                    Some((_, captured_rev)) => tx
+                        .query_row(
+                            "SELECT dirty_rev FROM room_sync_state WHERE room_id = ?1",
+                            params![room_key],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .map_err(sql_err)?
+                        .is_some_and(|cur_rev| cur_rev != captured_rev),
+                    None => false,
+                };
+                // Compare `latest` against `prev_id`'s OWN verified timestamp rather than
+                // `room.last_message_ts_ms` (which may be inflated by non-message events such as
+                // reactions, receipts, or Sliding Sync `recency_stamp`). When `prev_id` is not
+                // cached and no concurrent Sliding Sync tick bumped `dirty_rev` while `/messages`
+                // was in flight, the authoritative `/messages` head supersedes the uncached id.
+                let latest_beats_prev = match prev_id_own_ts {
+                    Some(own_ts) => {
+                        latest.timestamp_ms > own_ts
+                            || (latest.timestamp_ms == own_ts
+                                && prev_id.is_none_or(|pid| latest.id.0 >= pid.0))
+                    }
+                    None => {
+                        (!concurrent_sync_pending && !reset_cutoff_unverified)
+                            || latest.timestamp_ms >= prev_ts.unwrap_or(i64::MIN)
+                    }
+                };
                 let should_adopt = prev_id == Some(latest.id)
                     || prev_id.is_none()
                     || prev_id_purged
-                    || latest.timestamp_ms >= prev_ts.unwrap_or(i64::MIN);
+                    || latest_beats_prev;
                 if should_adopt {
                     room.last_message_id = Some(latest.id);
                     room.last_message_preview = preview_for_timeline_item(&latest);
@@ -6433,6 +6487,7 @@ impl LocalStore {
         }
         for rid in touched_rooms {
             preview_cleared |= resolve_pending_receipts_on(&tx, rid)?;
+            preview_cleared |= refresh_room_preview_from_latest_sent_on(&tx, rid)?;
         }
         hydrate_timeline_items_on(&tx, &mut sanitized)?;
         tx.commit().map_err(sql_err)?;
@@ -11385,6 +11440,81 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, spec: &str) -> Do
         .map_err(sql_err)?;
     }
     Ok(())
+}
+
+/// Advances `rooms.last_message_id` / `last_message_preview` / `last_message_ts_ms` from the
+/// newest server-observed `.sent` message in `messages` when a foreground history/thread fetch
+/// discovers a newer message than the cached preview (comparing against `prev_id`'s OWN verified
+/// timestamp rather than an unrelated `sdk_ts_ms` / `recency_stamp` bump). Returns `Ok(true)` if
+/// the room summary changed so callers emit `RoomsUpdated`.
+fn refresh_room_preview_from_latest_sent_on(
+    tx: &rusqlite::Transaction<'_>,
+    room_id: RoomId,
+) -> DomainResult<bool> {
+    let room_key = room_id.0.to_string();
+    let Some((raw_room, reset_cutoff_unverified)) = tx
+        .query_row(
+            "SELECT summary_json, reset_cutoff_unverified FROM rooms WHERE id = ?1",
+            params![room_key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+        )
+        .optional()
+        .map_err(sql_err)?
+    else {
+        return Ok(false);
+    };
+    if reset_cutoff_unverified {
+        return Ok(false);
+    }
+    let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw_room) else {
+        return Ok(false);
+    };
+    let Some(latest) = tx
+        .query_row(
+            "SELECT item_json FROM messages WHERE room_id = ?1 AND send_state = 'sent' AND server_ts_observed = 1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+            params![room_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .and_then(|s| serde_json::from_str::<TimelineItem>(&s).ok())
+    else {
+        return Ok(false);
+    };
+    let prev_id = room.last_message_id;
+    let prev_preview = room.last_message_preview.clone();
+    let prev_ts = room.last_message_ts_ms;
+    let prev_id_own_ts = match prev_id {
+        Some(pid) => message_timestamp_on(tx, &room_key, pid)?,
+        None => None,
+    };
+    let prev_compare_ts = prev_id_own_ts.or(prev_ts);
+    let latest_beats_prev = match prev_compare_ts {
+        Some(old_ts) => {
+            latest.timestamp_ms > old_ts
+                || (latest.timestamp_ms == old_ts && prev_id.is_none_or(|pid| latest.id.0 >= pid.0))
+        }
+        None => true,
+    };
+    let should_adopt = prev_id.is_none() || prev_id == Some(latest.id) || latest_beats_prev;
+    if !should_adopt {
+        return Ok(false);
+    }
+    let next_preview = preview_for_timeline_item(&latest);
+    let next_ts = Some(prev_ts.map_or(latest.timestamp_ms, |t| t.max(latest.timestamp_ms)));
+    if prev_id == Some(latest.id) && prev_preview == next_preview && prev_ts == next_ts {
+        return Ok(false);
+    }
+    room.last_message_id = Some(latest.id);
+    room.last_message_preview = next_preview;
+    room.last_message_ts_ms = next_ts;
+    let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+    tx.execute(
+        "UPDATE rooms SET last_message_ts_ms = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+        params![room.last_message_ts_ms, updated_json, now_ms(), room_key],
+    )
+    .map_err(sql_err)?;
+    Ok(true)
 }
 
 fn preview_for_timeline_item(item: &TimelineItem) -> Option<String> {
@@ -18304,5 +18434,196 @@ mod tests {
         assert!(by_id[&dm_vc].is_virtual_contributor);
         assert_eq!(by_id[&dm_human].peer_presence, Some(PresenceState::Online));
         assert!(!by_id[&dm_human].is_virtual_contributor);
+    }
+
+    #[test]
+    fn room_preview_never_regresses_on_cross_device_read_or_inflated_sdk_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let m1_id = MessageId(Uuid::new_v4());
+        let m2_id = MessageId(Uuid::new_v4());
+
+        // Seed M1 (ts = 1000) and M2 (ts = 2000) as server-observed sent messages.
+        let mut m1 = sample_sent(room_id, m1_id, "Older message M1");
+        m1.timestamp_ms = 1_000;
+        let mut m2 = sample_sent(room_id, m2_id, "Newest message M2");
+        m2.timestamp_ms = 2_000;
+
+        // 1. Initial room has M1 preview, then an unrelated SDK activity bump (reaction /
+        //    cross-device m.fully_read / recency_stamp) inflates `last_message_ts_ms` to 2500.
+        let mut initial = sample_room(room_id.0, RoomKind::Direct, false, 1_000, 1);
+        initial.last_message_id = Some(m1_id);
+        initial.last_message_preview = Some("Older message M1".into());
+        store.sync_rooms(&[initial]).unwrap();
+        store.upsert_messages_batch(&[m1.clone()]).unwrap();
+
+        let mut inflated_tick = sample_room(room_id.0, RoomKind::Direct, false, 2_500, 0);
+        inflated_tick.last_message_id = None;
+        inflated_tick.last_message_preview = None;
+        inflated_tick.fully_read_event_id = Some(m2_id);
+        store.sync_rooms(&[inflated_tick]).unwrap();
+        let after_inflate = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_inflate.last_message_id, Some(m1_id));
+        assert_eq!(after_inflate.last_message_ts_ms, Some(2_500));
+
+        // 2. Reconciling M2 (ts = 2000 < inflated 2500) MUST still adopt M2 because M2 > M1 (1000)!
+        let snapshot = store.snapshot_dirty_room(room_id).unwrap().unwrap();
+        let outcome = store
+            .complete_room_reconcile_with_edit_work(
+                RoomReconcileCommit {
+                    room_id,
+                    items: &[m1.clone(), m2.clone()],
+                    event_timestamps: &[],
+                    missing_events: &[],
+                    rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                    relation_links: &[],
+                    redacted_reactions: &[],
+                    newest_event_id: Some(m2_id),
+                    expected_fence: Some((snapshot.membership_gen, snapshot.dirty_rev)),
+                    max_event_write_seq: Some(snapshot.event_write_seq),
+                    cleared_targets: &snapshot.dirty_targets,
+                },
+                &[],
+                &HashMap::new(),
+                &[],
+                &HashMap::new(),
+                Some(snapshot.history_read_ticket),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ReconcileCommitOutcome::Committed {
+                summary_updated: true
+            }
+        ));
+        let after_reconcile = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_reconcile.last_message_id, Some(m2_id));
+        assert_eq!(
+            after_reconcile.last_message_preview.as_deref(),
+            Some("Newest message M2")
+        );
+
+        // 3. Cross-device Mac read (`m.fully_read` projection) re-emits stale Sliding Sync
+        //    in-memory preview M1 (own ts = 1000) paired with `sdk_ts_ms = 3000`.
+        //    `try_sync_rooms_fenced` MUST compare M1's own ts (1000) vs M2's own ts (2000)
+        //    and NEVER regress the chat list preview back to M1!
+        let mut stale_projection = sample_room(room_id.0, RoomKind::Direct, false, 3_000, 0);
+        stale_projection.last_message_id = Some(m1_id);
+        stale_projection.last_message_preview = Some("Older message M1".into());
+        stale_projection.fully_read_event_id = Some(m2_id);
+        store.sync_rooms(&[stale_projection]).unwrap();
+        let after_stale = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_stale.last_message_id, Some(m2_id));
+        assert_eq!(
+            after_stale.last_message_preview.as_deref(),
+            Some("Newest message M2")
+        );
+
+        // 4. Foreground history fetch (`upsert_messages_batch_fenced`) discovering M3 (ts = 2800,
+        //    still below inflated `last_message_ts_ms = 3000`) MUST heal the preview to M3 and
+        //    flag `preview_cleared = true` so `RoomsUpdated` is emitted!
+        let m3_id = MessageId(Uuid::new_v4());
+        let mut m3 = sample_sent(room_id, m3_id, "History fetched M3");
+        m3.timestamp_ms = 2_800;
+        let fence = store.snapshot_room_read_fence(room_id).unwrap();
+        let hist_outcome = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                fence,
+                &[m3],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+            )
+            .unwrap();
+        assert!(hist_outcome.preview_cleared);
+        let after_hist = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_hist.last_message_id, Some(m3_id));
+        assert_eq!(
+            after_hist.last_message_preview.as_deref(),
+            Some("History fetched M3")
+        );
+
+        // 5. Fresh Sliding Sync tick carrying M4 (ts = 2900, below inflated 3000) MUST still
+        //    beat M3 (own ts = 2800) immediately!
+        let m4_id = MessageId(Uuid::new_v4());
+        let mut fresh_sync = sample_room(room_id.0, RoomKind::Direct, false, 2_900, 0);
+        fresh_sync.last_message_id = Some(m4_id);
+        fresh_sync.last_message_preview = Some("Fresh sync M4".into());
+        store.sync_rooms(&[fresh_sync]).unwrap();
+        let after_fresh = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_fresh.last_message_id, Some(m4_id));
+        assert_eq!(
+            after_fresh.last_message_preview.as_deref(),
+            Some("Fresh sync M4")
+        );
+
+        // 6. Concurrent Sliding Sync race: while reconcile was in flight (captured_rev),
+        //    a newer uncached event M5 (ts = 4000) bumped `dirty_rev` and `last_message_id`.
+        //    Committing the older reconcile page (M3 at ts = 2800) MUST NOT regress M5!
+        let m5_id = MessageId(Uuid::new_v4());
+        store.mark_rooms_dirty(&[room_id]).unwrap();
+        let stale_snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
+        let mut concurrent_m5 = sample_room(room_id.0, RoomKind::Direct, false, 4_000, 1);
+        concurrent_m5.last_message_id = Some(m5_id);
+        concurrent_m5.last_message_preview = Some("In-flight M5".into());
+        store.sync_rooms(&[concurrent_m5]).unwrap();
+        store.mark_rooms_dirty(&[room_id]).unwrap();
+        store
+            .complete_room_reconcile_with_edit_work(
+                RoomReconcileCommit {
+                    room_id,
+                    items: &[m1, m2],
+                    event_timestamps: &[],
+                    missing_events: &[],
+                    rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                    relation_links: &[],
+                    redacted_reactions: &[],
+                    newest_event_id: Some(m2_id),
+                    expected_fence: Some((stale_snap.membership_gen, stale_snap.dirty_rev)),
+                    max_event_write_seq: Some(stale_snap.event_write_seq),
+                    cleared_targets: &stale_snap.dirty_targets,
+                },
+                &[],
+                &HashMap::new(),
+                &[],
+                &HashMap::new(),
+                Some(stale_snap.history_read_ticket),
+            )
+            .unwrap();
+        let after_race = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_race.last_message_id, Some(m5_id));
+        assert_eq!(
+            after_race.last_message_preview.as_deref(),
+            Some("In-flight M5")
+        );
+
+        // 7. Thread reply fetched via `upsert_messages_batch_fenced` becoming newest message
+        //    updates the room preview cleanly.
+        let reply_id = MessageId(Uuid::new_v4());
+        let mut thread_reply = sample_sent(room_id, reply_id, "Latest thread reply");
+        thread_reply.timestamp_ms = 5_000;
+        thread_reply.thread_root_id = Some(m2_id);
+        let fence2 = store.snapshot_room_read_fence(room_id).unwrap();
+        let reply_outcome = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                fence2,
+                &[thread_reply],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+            )
+            .unwrap();
+        assert!(reply_outcome.preview_cleared);
+        let after_reply = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_reply.last_message_id, Some(reply_id));
+        assert_eq!(
+            after_reply.last_message_preview.as_deref(),
+            Some("Latest thread reply")
+        );
     }
 }

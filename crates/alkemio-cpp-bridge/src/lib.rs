@@ -553,6 +553,45 @@ pub mod ffi {
         ReferenceStripOverlayDrawer,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppActivityFeedTapAction {
+        SelectOrPushDetail,
+        OpenDocument,
+        OpenChatRoom,
+        OpenBrowser,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CppActivityFeedTapInput {
+        pub has_native_document_target: bool,
+        pub has_matched_chat_room: bool,
+        pub has_http_url: bool,
+        pub is_compact_phone: bool,
+        pub force_browser: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppActivityOpenTargetAction {
+        OpenDocument,
+        OpenChatRoom,
+        OpenCommentDeepLink,
+        OpenSpace,
+        OpenBrowser,
+        None,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CppActivityOpenTargetInput {
+        pub has_native_document_target: bool,
+        pub has_matched_chat_room: bool,
+        pub has_comment_deep_link: bool,
+        pub has_space_target: bool,
+        pub has_http_url: bool,
+        pub experimental_spaces_enabled: bool,
+        pub supports_standalone_comment_sheet: bool,
+        pub force_browser: bool,
+    }
+
     #[derive(Debug, Clone)]
     pub struct CppActivityBriefingGroup {
         pub group_id: String,
@@ -2727,6 +2766,10 @@ pub mod ffi {
         fn safe_wopi_browser_url(canonical_web_url: &str, editor_url: &str) -> String;
         fn is_personal_mention_notification(kind: &str) -> bool;
         fn post_needs_user_attention_json(post_json: &str) -> bool;
+        fn resolve_activity_feed_tap(input: CppActivityFeedTapInput) -> CppActivityFeedTapAction;
+        fn resolve_activity_open_target(
+            input: CppActivityOpenTargetInput,
+        ) -> CppActivityOpenTargetAction;
     }
 }
 
@@ -4559,6 +4602,63 @@ pub fn post_needs_user_attention_json(post_json: &str) -> bool {
     serde_json::from_str::<alkemio_domain::PostItem>(post_json)
         .map(|p| alkemio_domain::post_needs_user_attention(&p))
         .unwrap_or(false)
+}
+
+pub fn resolve_activity_feed_tap(
+    input: ffi::CppActivityFeedTapInput,
+) -> ffi::CppActivityFeedTapAction {
+    match alkemio_domain::resolve_activity_feed_tap(alkemio_domain::ActivityFeedTapInput {
+        has_native_document_target: input.has_native_document_target,
+        has_matched_chat_room: input.has_matched_chat_room,
+        has_http_url: input.has_http_url,
+        is_compact_phone: input.is_compact_phone,
+        force_browser: input.force_browser,
+    }) {
+        alkemio_domain::ActivityFeedTapAction::SelectOrPushDetail => {
+            ffi::CppActivityFeedTapAction::SelectOrPushDetail
+        }
+        alkemio_domain::ActivityFeedTapAction::OpenDocument => {
+            ffi::CppActivityFeedTapAction::OpenDocument
+        }
+        alkemio_domain::ActivityFeedTapAction::OpenChatRoom => {
+            ffi::CppActivityFeedTapAction::OpenChatRoom
+        }
+        alkemio_domain::ActivityFeedTapAction::OpenBrowser => {
+            ffi::CppActivityFeedTapAction::OpenBrowser
+        }
+    }
+}
+
+pub fn resolve_activity_open_target(
+    input: ffi::CppActivityOpenTargetInput,
+) -> ffi::CppActivityOpenTargetAction {
+    match alkemio_domain::resolve_activity_open_target(alkemio_domain::ActivityOpenTargetInput {
+        has_native_document_target: input.has_native_document_target,
+        has_matched_chat_room: input.has_matched_chat_room,
+        has_comment_deep_link: input.has_comment_deep_link,
+        has_space_target: input.has_space_target,
+        has_http_url: input.has_http_url,
+        experimental_spaces_enabled: input.experimental_spaces_enabled,
+        supports_standalone_comment_sheet: input.supports_standalone_comment_sheet,
+        force_browser: input.force_browser,
+    }) {
+        alkemio_domain::ActivityOpenTargetAction::OpenDocument => {
+            ffi::CppActivityOpenTargetAction::OpenDocument
+        }
+        alkemio_domain::ActivityOpenTargetAction::OpenChatRoom => {
+            ffi::CppActivityOpenTargetAction::OpenChatRoom
+        }
+        alkemio_domain::ActivityOpenTargetAction::OpenCommentDeepLink => {
+            ffi::CppActivityOpenTargetAction::OpenCommentDeepLink
+        }
+        alkemio_domain::ActivityOpenTargetAction::OpenSpace => {
+            ffi::CppActivityOpenTargetAction::OpenSpace
+        }
+        alkemio_domain::ActivityOpenTargetAction::OpenBrowser => {
+            ffi::CppActivityOpenTargetAction::OpenBrowser
+        }
+        alkemio_domain::ActivityOpenTargetAction::None => ffi::CppActivityOpenTargetAction::None,
+    }
 }
 
 fn base_cpp_core_event(kind: ffi::CppCoreEventKind) -> ffi::CppCoreEvent {

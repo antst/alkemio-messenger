@@ -216,19 +216,20 @@ Rectangle {
 
     function openGroupInDiscussion(m) {
         if (!root.appController || !m) return
-        const prim = m.primaryItem || ({})
         const primId = m.primaryItemId ? String(m.primaryItemId) : ""
-        if (!root.appController.experimentalSpacesEnabled) {
-            const primUrl = prim.effectiveUrl ? String(prim.effectiveUrl).trim() : ""
-            if (primUrl.length > 0 && /^https?:\/\/[^\/\s]+/i.test(primUrl) &&
-                typeof root.appController.openExternalUrl === "function") {
-                if (primId.length > 0 && typeof root.appController.markNotificationRead === "function") {
-                    root.appController.markNotificationRead(primId)
-                }
-                root.appController.openExternalUrl(primUrl)
-                return
-            }
+        if (primId.length > 0 && typeof root.appController.openActivityGroupDiscussion === "function") {
+            root.appController.openActivityGroupDiscussion(primId)
+            return
         }
+        // Fallback for lightweight QML mocks without `openActivityGroupDiscussion`:
+        // When Spaces is OFF, stay in-app by selecting the primary item in Detail (never jump straight to browser!).
+        if (!root.appController.experimentalSpacesEnabled) {
+            if (primId.length > 0 && typeof root.appController.selectNotification === "function") {
+                root.appController.selectNotification(primId)
+            }
+            return
+        }
+        const prim = m.primaryItem || ({})
         const rid = prim.targetRoomId ? String(prim.targetRoomId) : ""
         const mid = prim.targetMessageId ? String(prim.targetMessageId) : ""
         const sid = m.targetSpaceId ? String(m.targetSpaceId) : (prim.targetSpaceId ? String(prim.targetSpaceId) : "")
@@ -989,6 +990,14 @@ Rectangle {
                                                 root.appController.selectNotification(String(briefDelegate.modelData.primaryItemId))
                                             }
                                         }
+                                        onDoubleClicked: (mouse) => {
+                                            if (mouse.button !== Qt.LeftButton || !root.appController ||
+                                                !briefDelegate.modelData || !briefDelegate.modelData.primaryItemId) return
+                                            root.appController.selectNotification(String(briefDelegate.modelData.primaryItemId))
+                                            if (typeof root.appController.openSelectedNotification === "function") {
+                                                root.appController.openSelectedNotification(false)
+                                            }
+                                        }
                                     }
 
                                     ColumnLayout {
@@ -1345,18 +1354,7 @@ Rectangle {
                             onDoubleClicked: (mouse) => {
                                 if (mouse.button !== Qt.LeftButton || !root.appController || briefDelegate.nid.length === 0) return
                                 root.appController.selectNotification(briefDelegate.nid)
-                                const m = briefDelegate.modelData
-                                if (m.targetRoomId && String(m.targetRoomId).length > 0 &&
-                                    m.targetMessageId && String(m.targetMessageId).length > 0 &&
-                                    typeof root.appController.openCommentDeepLink === "function") {
-                                    root.appController.openCommentDeepLink(
-                                        String(m.targetRoomId), String(m.targetMessageId),
-                                        m.targetSpaceId ? String(m.targetSpaceId) : "",
-                                        m.targetPostId ? String(m.targetPostId) : "",
-                                        root.subjectTitleForItem(m))
-                                } else {
-                                    root.appController.openSelectedNotification(false)
-                                }
+                                root.appController.openSelectedNotification(false)
                             }
                         }
 

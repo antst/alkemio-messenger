@@ -208,6 +208,23 @@ int main() {
     // WP-M7-2: Phase 2 Contribute, Watch, Search, Forum, Live Context & mention helper smoke
     assert(alkemio::cpp_bridge::is_personal_mention_notification("user_mentioned"));
     assert(!alkemio::cpp_bridge::is_personal_mention_notification("organization_mention"));
+    assert(alkemio::cpp_bridge::resolve_activity_feed_tap(
+               alkemio::cpp_bridge::CppActivityFeedTapInput{false, false, true, true, false}) ==
+           alkemio::cpp_bridge::CppActivityFeedTapAction::SelectOrPushDetail);
+    assert(alkemio::cpp_bridge::resolve_activity_feed_tap(
+               alkemio::cpp_bridge::CppActivityFeedTapInput{true, false, true, true, false}) ==
+           alkemio::cpp_bridge::CppActivityFeedTapAction::OpenDocument);
+    assert(alkemio::cpp_bridge::resolve_activity_feed_tap(
+               alkemio::cpp_bridge::CppActivityFeedTapInput{false, false, false, false, true}) ==
+           alkemio::cpp_bridge::CppActivityFeedTapAction::SelectOrPushDetail);
+    assert(alkemio::cpp_bridge::resolve_activity_open_target(
+               alkemio::cpp_bridge::CppActivityOpenTargetInput{
+                   true, false, true, true, true, false, false, false}) ==
+           alkemio::cpp_bridge::CppActivityOpenTargetAction::OpenDocument);
+    assert(alkemio::cpp_bridge::resolve_activity_open_target(
+               alkemio::cpp_bridge::CppActivityOpenTargetInput{
+                   false, false, true, true, true, false, false, false}) ==
+           alkemio::cpp_bridge::CppActivityOpenTargetAction::OpenBrowser);
     auto liveCtxOk = client->set_live_context("", "", "");
     assert(!liveCtxOk.error.has_error);
     auto spaceLiveEvents = client->subscribe_space_live_events();

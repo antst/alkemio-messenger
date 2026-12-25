@@ -78,8 +78,10 @@ Rectangle {
                                               ? String(item.invitationAcceptEvent) : "ACCEPT"
     readonly property string declineEventVerb: (hasNotifSelection && item.invitationRejectEvent && String(item.invitationRejectEvent).length > 0)
                                                ? String(item.invitationRejectEvent) : "REJECT"
+    readonly property bool spacesEnabled: Boolean(root.appController && root.appController.experimentalSpacesEnabled)
     readonly property bool hasCommentDeepLink: targetRoomId.length > 0 && targetMessageId.length > 0
-    readonly property bool hasInlineItemAction: Boolean(isSpaceInvitation || hasCommentDeepLink)
+    readonly property bool canReplyInApp: spacesEnabled && hasCommentDeepLink
+    readonly property bool hasInlineItemAction: Boolean(isSpaceInvitation || canReplyInApp)
     readonly property int queueIndex: (appController && appController.activityQueueIndex !== undefined) ? appController.activityQueueIndex : -1
     readonly property int queueTotal: (appController && appController.activityQueueTotal !== undefined) ? appController.activityQueueTotal : 0
     readonly property bool queueActive: Boolean(
@@ -685,10 +687,12 @@ Rectangle {
                                     variant: "secondary"
                                     active: true
                                     implicitHeight: 38
-                                    iconSource: (root.appController && root.appController.experimentalSpacesEnabled)
+                                    iconSource: root.spacesEnabled
                                                 ? ClarityIcons.navSpaces
                                                 : ClarityIcons.messageExternalLink
-                                    text: root.openInSpaceLabel
+                                    text: root.spacesEnabled
+                                          ? root.openInSpaceLabel
+                                          : ClarityStrings.spacesOpenInBrowser
                                     onClicked: if (root.appController) {
                                         if (root.appController.experimentalSpacesEnabled) {
                                             if (typeof root.appController.openSpaceFromNotification === "function") {
@@ -924,10 +928,11 @@ Rectangle {
                                     onClicked: if (root.appController) root.appController.openSelectedNotification(false)
                                 }
 
-                                // 1c. Exact Comment Deep-Link (`Reply` per `§3.4` & Opus #15)
+                                // 1c. Exact Comment Deep-Link (`Reply` per `§3.4` & Rust `resolveActivityOpenTarget`)
+                                // Shown ONLY when Experimental Spaces is enabled (Qt Comments lives inside SpaceWorkCanvas).
                                 ClarityButton {
                                     objectName: "activityDetailCommentDeepLinkBtn"
-                                    visible: root.hasCommentDeepLink
+                                    visible: root.canReplyInApp
                                     variant: root.hasNativeItemAction ? "secondary" : "primary"
                                     active: root.hasNativeItemAction
                                     implicitHeight: 38
@@ -941,20 +946,23 @@ Rectangle {
                                     }
                                 }
 
-                                // 2. `Open in <Space>` — filled if no inline item action; tonal (`secondary` + `active: true`) when demoted!
-                                // When Experimental Spaces is off, opens the notification's external browser URL cleanly.
+                                // 2. `Open in <Space>` (when Spaces ON) OR single clean `Open in browser` (when Spaces OFF).
                                 ClarityButton {
                                     objectName: "activityDetailOpenSpaceBtn"
-                                    visible: root.hasSpaceTarget && !root.isSpaceInvitation
+                                    visible: !root.isSpaceInvitation && (root.spacesEnabled
+                                             ? root.hasSpaceTarget
+                                             : (root.hasSpaceTarget || (!root.hasNativeItemAction && root.hasValidHttpUrl)))
                                     variant: (root.hasInlineItemAction || root.hasNativeItemAction) ? "secondary" : "primary"
                                     active: root.hasInlineItemAction || root.hasNativeItemAction
                                     implicitHeight: 38
-                                    iconSource: (root.appController && root.appController.experimentalSpacesEnabled)
+                                    iconSource: root.spacesEnabled
                                                 ? ClarityIcons.navSpaces
                                                 : ClarityIcons.messageExternalLink
-                                    text: root.openInSpaceLabel
+                                    text: root.spacesEnabled
+                                          ? root.openInSpaceLabel
+                                          : ClarityStrings.spacesOpenInBrowser
                                     onClicked: if (root.appController) {
-                                        if (root.appController.experimentalSpacesEnabled) {
+                                        if (root.spacesEnabled) {
                                             if (typeof root.appController.openSpaceFromNotification === "function") {
                                                 root.appController.openSpaceFromNotification(
                                                     root.targetSpaceId, root.targetPostId, root.selectedId)

@@ -498,7 +498,7 @@ public struct AlkemioNotificationsFeedView: View {
     }
 
     private func trailingOpenGlyph(for item: FfiAlkemioNotificationItem) -> ClarityIcon {
-        if item.documentTarget != nil {
+        if let target = item.documentTarget, target.kind != .other {
             return .docPopOut
         }
         if store.matchedChatRoomId(for: item) != nil {
@@ -508,31 +508,39 @@ public struct AlkemioNotificationsFeedView: View {
     }
 
     private func handlePrimaryTap(on item: FfiAlkemioNotificationItem) {
-        if isCompactPhone {
-            // Compact phone: direct open for Memo, Whiteboard, or matched Chat; push Detail for others.
-            let isDirectOpen = item.documentTarget != nil || store.matchedChatRoomId(for: item) != nil
-            if isDirectOpen {
-                if MessengerStore.isPersonalMentionNotification(item) {
-                    store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
-                }
-                store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: false)
-            } else {
-                store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
-                onPushDetail?(item.id)
-            }
-            return
-        }
         #if os(macOS)
-        if NSEvent.modifierFlags.contains(.command) {
+        let forceBrowser = NSEvent.modifierFlags.contains(.command)
+        #else
+        let forceBrowser = false
+        #endif
+        switch store.activityFeedTapAction(
+            for: item,
+            isCompactPhone: isCompactPhone,
+            forceBrowser: forceBrowser
+        ) {
+        case .openBrowser:
             store.openNotificationTarget(
                 item,
-                openInBrowser: { MessengerStore.openExternalURLInOS($0) },
+                openInBrowser: {
+                    #if os(macOS)
+                    MessengerStore.openExternalURLInOS($0)
+                    #else
+                    openURL($0)
+                    #endif
+                },
                 forceBrowser: true
             )
-            return
+        case .openDocument, .openChatRoom:
+            if MessengerStore.isPersonalMentionNotification(item) {
+                store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
+            }
+            store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: false)
+        case .selectOrPushDetail:
+            store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
+            if isCompactPhone {
+                onPushDetail?(item.id)
+            }
         }
-        #endif
-        store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
     }
 
     private func notificationRow(_ item: FfiAlkemioNotificationItem) -> some View {
@@ -956,10 +964,7 @@ public struct AlkemioNotificationsFeedView: View {
             .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
             .onTapGesture {
                 if let primary = primaryItem ?? items.first {
-                    store.openActivityItemFromBriefing(primary, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
-                    if isCompactPhone {
-                        onPushDetail?(primary.id)
-                    }
+                    handlePrimaryTap(on: primary)
                 }
             }
             .contextMenu {
@@ -1000,7 +1005,11 @@ public struct AlkemioNotificationsFeedView: View {
                         }
                         if extraCount > 0, let primary = primaryItem ?? items.first {
                             Button {
-                                Task { await store.openNotificationCommentDeepLink(primary) }
+                                if store.experimentalSpacesEnabled {
+                                    Task { await store.openNotificationCommentDeepLink(primary) }
+                                } else {
+                                    handlePrimaryTap(on: primary)
+                                }
                             } label: {
                                 Text(
                                     ClarityStrings.format(
@@ -1028,11 +1037,7 @@ public struct AlkemioNotificationsFeedView: View {
         let author = child.actorName ?? child.actorAvatarMonogram
         let timeStr = formatCompactTimestamp(child.createdAtMs)
         return Button {
-            if child.targetRoomId != nil && child.targetMessageId != nil {
-                Task { await store.openNotificationCommentDeepLink(child) }
-            } else {
-                handlePrimaryTap(on: child)
-            }
+            handlePrimaryTap(on: child)
         } label: {
             HStack(alignment: .top, spacing: 6) {
                 if !child.isRead {

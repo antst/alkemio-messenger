@@ -34,6 +34,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -662,5 +663,164 @@ class AdaptiveShellUiTest {
         composeRule.waitForIdle()
         assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
         composeRule.onNodeWithText(ClarityStrings.spacesOpenInBrowser).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp")
+    fun compactPhoneActivityTapsPushDetailForStackedAndNonStackedSpaceCardsAndOpenNativeDocs() {
+        // 1. Collapsed stacked card on compact Phone (Spaces OFF) -> pushes ActivityDetailCanvas (NEVER browser!)
+        val collapsedStore = createDemoStore("phone-activity-grouped")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = collapsedStore, overrideWidthDp = 393)
+        }
+        composeRule.waitForIdle()
+        assertFalse(collapsedStore.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertNull(collapsedStore.uiState.value.selectedNotificationId)
+
+        composeRule.onNodeWithText("Municipal Mobility Proposals").performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            io.alkem.messenger.core.DemoFixtureFactory.DEMO_NOTIF_GRP_M1_ID,
+            collapsedStore.uiState.value.selectedNotificationId,
+        )
+        assertNull(collapsedStore.uiState.value.pendingExternalBrowserUrl)
+        assertNull(collapsedStore.uiState.value.activeDiscussion)
+        composeRule.onNodeWithText(ClarityStrings.spacesOpenInBrowser).assertIsDisplayed()
+
+        // Go back to Activity feed, expand the stacked group, and tap an expanded child row -> pushes Detail!
+        composeRule.onNodeWithContentDescription(ClarityStrings.spacesCmdJourneyBack).performClick()
+        composeRule.waitForIdle()
+        assertNull(collapsedStore.uiState.value.selectedNotificationId)
+
+        val expandDesc = ClarityStrings.activityGroupExpand.replace("{count}", "3")
+        composeRule.onNodeWithContentDescription(expandDesc).performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Aligned Utrecht telemetry figures", substring = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            io.alkem.messenger.core.DemoFixtureFactory.DEMO_NOTIF_GRP_M2_ID,
+            collapsedStore.uiState.value.selectedNotificationId,
+        )
+        assertNull(collapsedStore.uiState.value.pendingExternalBrowserUrl)
+        assertNull(collapsedStore.uiState.value.activeDiscussion)
+
+        // Go back to Activity feed and tap a non-stacked Space card (no doc/chat) -> pushes Detail!
+        // Note: NotificationCard uses combinedClickable with onDoubleClick, so advance past double-tap window.
+        composeRule.onNodeWithContentDescription(ClarityStrings.spacesCmdJourneyBack).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(androidx.compose.ui.test.hasScrollAction())
+            .performScrollToNode(androidx.compose.ui.test.hasText("Open Energy Transition", substring = true))
+        composeRule.onNodeWithText("Open Energy Transition").performClick()
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+        assertEquals(
+            io.alkem.messenger.core.DemoFixtureFactory.DEMO_NOTIF_4_ID,
+            collapsedStore.uiState.value.selectedNotificationId,
+        )
+        assertNull(collapsedStore.uiState.value.pendingExternalBrowserUrl)
+
+        // Go back and tap native Memo notification -> opens native Memo viewer directly (no browser!)
+        composeRule.onNodeWithContentDescription(ClarityStrings.spacesCmdJourneyBack).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(androidx.compose.ui.test.hasScrollAction())
+            .performScrollToNode(androidx.compose.ui.test.hasText("Climate Lab Policy Sprint", substring = true))
+        composeRule.onNodeWithText("Climate Lab Policy Sprint").performClick()
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+        assertEquals("doc-memo-policy", collapsedStore.uiState.value.activePhoneMemoId)
+        assertNull(collapsedStore.uiState.value.pendingExternalBrowserUrl)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp")
+    fun compactPhoneActivityFeedRoutesMatchedChatDirectlyAndGuardsOverflowMoreInDiscussion() {
+        val baseTs = 1_776_000_000_000L
+        // 6 stacked items on the same post with NO comment deep-link & Spaces OFF -> `+1 more in Discussion ›`
+        // MUST select Detail instead of jumping straight to external Chrome!
+        val spaceOnlyStacked = (1..6).map { idx ->
+            uniffi.alkemio_ffi.FfiAlkemioNotificationItem(
+                id = "notif-stack-$idx",
+                category = "post",
+                kind = if (idx == 1) "mention" else "reply",
+                title = "Grid Storage Roadmap",
+                body = "Member $idx replied on Q3 milestone",
+                actorName = "Member $idx",
+                actorAvatarMxc = null,
+                actorAvatarMonogram = "M$idx",
+                actorAvatarColorIndex = (idx % 6).toUByte(),
+                isRead = false,
+                createdAtMs = baseTs - idx * 60_000L,
+                browserUrl = "https://example.org/spaces/climate-lab/posts/grid-storage",
+                documentTarget = null,
+                targetRoomId = null,
+                targetMessageId = null,
+                targetSpaceId = "space-climate-lab",
+                targetSpaceName = "Climate Lab",
+                targetPostId = "post-grid-storage",
+                briefingSection = uniffi.alkemio_ffi.FfiActivityBriefingSection.NEEDS_YOU,
+            )
+        }
+        val chatItem = uniffi.alkemio_ffi.FfiAlkemioNotificationItem(
+            id = "notif-matched-chat",
+            category = "chat",
+            kind = "mention",
+            title = "Release Sync",
+            body = "Alex mentioned you in Release Sync",
+            actorName = "Alex Rivera",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "AR",
+            actorAvatarColorIndex = 2u.toUByte(),
+            isRead = false,
+            createdAtMs = baseTs - 900_000L,
+            browserUrl = "https://example.org/rooms/room-release",
+            documentTarget = null,
+            targetRoomId = null,
+            targetMessageId = null,
+            targetSpaceId = null,
+            targetSpaceName = null,
+            briefingSection = uniffi.alkemio_ffi.FfiActivityBriefingSection.NEEDS_YOU,
+        )
+        val notifications = spaceOnlyStacked + chatItem
+        val briefing = io.alkem.messenger.core.classifyActivityBriefing(notifications)
+        val groupId = briefing.needsYouGroups.first { it.isGrouped }.groupId
+        val uiState = io.alkem.messenger.core.AlkemioUiState(
+            alkemioNotifications = notifications,
+            expandedActivityGroupIds = setOf(groupId),
+        )
+        val selectedIds = mutableListOf<String>()
+        val openedIds = mutableListOf<String>()
+
+        composeRule.setContent {
+            io.alkem.messenger.design.AlkemioClarityTheme {
+                io.alkem.messenger.ui.activity.ActivityFeedScreen(
+                    uiState = uiState,
+                    isCompact = true,
+                    showCloseButton = false,
+                    resolveChatRoomId = { if (it.id == "notif-matched-chat") "room-release" else null },
+                    onClose = {},
+                    onRefresh = {},
+                    onLoadMore = {},
+                    onSelectFilter = {},
+                    onSelectNotification = { selectedIds.add(it) },
+                    onOpenNotification = { openedIds.add(it.id) },
+                    onMarkAllRead = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // 1. `+1 more in Discussion ›` when Spaces OFF & no doc/chat/comment -> selects primary Detail (NOT browser!)
+        val moreLabel = ClarityStrings.activityGroupMoreInDiscussion.replace("{count}", "1")
+        composeRule.onNodeWithText(moreLabel).performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf("notif-stack-1"), selectedIds)
+        assertTrue("Space-only overflow must not jump straight to external browser", openedIds.isEmpty())
+
+        // 2. Matched Chat card on compact Phone -> opens Chat directly via onOpenNotification!
+        composeRule.onNodeWithText("Release Sync").performScrollTo().performClick()
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+        assertEquals(listOf("notif-matched-chat"), openedIds)
     }
 }

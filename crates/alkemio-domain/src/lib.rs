@@ -76,14 +76,15 @@ pub use profile::{
 pub use room::{ActiveCallMembership, PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};
 pub use settings::{
-    ActivityBriefingGroup, ActivityBriefingSection, ActivityBriefingSummary,
-    ActivityGroupReasonKind, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode,
+    ActivityBriefingGroup, ActivityBriefingSection, ActivityBriefingSummary, ActivityFeedTapAction,
+    ActivityFeedTapInput, ActivityGroupReasonKind, ActivityOpenTargetAction,
+    ActivityOpenTargetInput, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode,
     AppPreferences, AppearancePreference, InvitationAction, NotificationDecision,
     NotificationDocumentTarget, NotificationPolicyInput, NotificationScope, NotificationSound,
     PushRouteTarget, SendKeyBehavior, classify_activity_briefing_section, classify_push_url,
     compute_effective_badge_count, evaluate_message_notification, group_activity_briefing_items,
-    is_personal_mention_notification, resolve_invitation_verbs_from_events,
-    resolve_same_origin_url, summarize_activity_briefing,
+    is_personal_mention_notification, resolve_activity_feed_tap, resolve_activity_open_target,
+    resolve_invitation_verbs_from_events, resolve_same_origin_url, summarize_activity_briefing,
 };
 pub use spaces::{
     AlkemioSearchBucket, AlkemioSearchHit, AlkemioSearchQuery, AlkemioSearchResultType,

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use alkemio_core::CoreEvent;
 use alkemio_domain::{
-    ActivityBriefingGroup, ActivityBriefingSummary, ActivityGroupReasonKind, AlkemioLinkTarget,
+    ActivityBriefingGroup, ActivityBriefingSummary, ActivityFeedTapAction, ActivityFeedTapInput,
+    ActivityGroupReasonKind, ActivityOpenTargetAction, ActivityOpenTargetInput, AlkemioLinkTarget,
     AlkemioNotificationItem, AlkemioSearchBucket, AlkemioSearchHit, AlkemioSearchQuery,
     AlkemioSearchResultType, CachedPdfDocument, ContinueWorkingItem,
     CreateStandaloneDocumentRequest, CreatedPostResult, DockedMemoLayoutMode, DocumentId,
@@ -30,6 +31,8 @@ use alkemio_domain::{
     group_activity_briefing_items as domain_group_activity_briefing_items,
     is_personal_mention_notification as domain_is_personal_mention_notification,
     post_needs_user_attention as domain_post_needs_user_attention,
+    resolve_activity_feed_tap as domain_resolve_activity_feed_tap,
+    resolve_activity_open_target as domain_resolve_activity_open_target,
     resolve_docked_memo_layout as domain_resolve_docked_memo_layout,
     safe_wopi_browser_url as domain_safe_wopi_browser_url,
     should_show_poll_results as domain_should_show_poll_results,
@@ -1446,6 +1449,108 @@ pub fn safe_wopi_browser_url(
     editor_url: String,
 ) -> Option<String> {
     domain_safe_wopi_browser_url(canonical_web_url.as_deref(), &editor_url)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiActivityFeedTapAction {
+    SelectOrPushDetail,
+    OpenDocument,
+    OpenChatRoom,
+    OpenBrowser,
+}
+
+impl From<ActivityFeedTapAction> for FfiActivityFeedTapAction {
+    fn from(a: ActivityFeedTapAction) -> Self {
+        match a {
+            ActivityFeedTapAction::SelectOrPushDetail => Self::SelectOrPushDetail,
+            ActivityFeedTapAction::OpenDocument => Self::OpenDocument,
+            ActivityFeedTapAction::OpenChatRoom => Self::OpenChatRoom,
+            ActivityFeedTapAction::OpenBrowser => Self::OpenBrowser,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiActivityFeedTapInput {
+    pub has_native_document_target: bool,
+    pub has_matched_chat_room: bool,
+    pub has_http_url: bool,
+    pub is_compact_phone: bool,
+    pub force_browser: bool,
+}
+
+impl From<FfiActivityFeedTapInput> for ActivityFeedTapInput {
+    fn from(v: FfiActivityFeedTapInput) -> Self {
+        Self {
+            has_native_document_target: v.has_native_document_target,
+            has_matched_chat_room: v.has_matched_chat_room,
+            has_http_url: v.has_http_url,
+            is_compact_phone: v.is_compact_phone,
+            force_browser: v.force_browser,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiActivityOpenTargetAction {
+    OpenDocument,
+    OpenChatRoom,
+    OpenCommentDeepLink,
+    OpenSpace,
+    OpenBrowser,
+    None,
+}
+
+impl From<ActivityOpenTargetAction> for FfiActivityOpenTargetAction {
+    fn from(a: ActivityOpenTargetAction) -> Self {
+        match a {
+            ActivityOpenTargetAction::OpenDocument => Self::OpenDocument,
+            ActivityOpenTargetAction::OpenChatRoom => Self::OpenChatRoom,
+            ActivityOpenTargetAction::OpenCommentDeepLink => Self::OpenCommentDeepLink,
+            ActivityOpenTargetAction::OpenSpace => Self::OpenSpace,
+            ActivityOpenTargetAction::OpenBrowser => Self::OpenBrowser,
+            ActivityOpenTargetAction::None => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiActivityOpenTargetInput {
+    pub has_native_document_target: bool,
+    pub has_matched_chat_room: bool,
+    pub has_comment_deep_link: bool,
+    pub has_space_target: bool,
+    pub has_http_url: bool,
+    pub experimental_spaces_enabled: bool,
+    pub supports_standalone_comment_sheet: bool,
+    pub force_browser: bool,
+}
+
+impl From<FfiActivityOpenTargetInput> for ActivityOpenTargetInput {
+    fn from(v: FfiActivityOpenTargetInput) -> Self {
+        Self {
+            has_native_document_target: v.has_native_document_target,
+            has_matched_chat_room: v.has_matched_chat_room,
+            has_comment_deep_link: v.has_comment_deep_link,
+            has_space_target: v.has_space_target,
+            has_http_url: v.has_http_url,
+            experimental_spaces_enabled: v.experimental_spaces_enabled,
+            supports_standalone_comment_sheet: v.supports_standalone_comment_sheet,
+            force_browser: v.force_browser,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn resolve_activity_feed_tap(input: FfiActivityFeedTapInput) -> FfiActivityFeedTapAction {
+    domain_resolve_activity_feed_tap(input.into()).into()
+}
+
+#[uniffi::export]
+pub fn resolve_activity_open_target(
+    input: FfiActivityOpenTargetInput,
+) -> FfiActivityOpenTargetAction {
+    domain_resolve_activity_open_target(input.into()).into()
 }
 
 #[uniffi::export]

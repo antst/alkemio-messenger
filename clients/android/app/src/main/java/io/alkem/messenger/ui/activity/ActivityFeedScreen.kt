@@ -65,6 +65,8 @@ import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.formatActivityGroupReason
 import io.alkem.messenger.core.formatActivitySinceLabel
 import io.alkem.messenger.core.formatActivitySinceSubtitle
+import io.alkem.messenger.core.resolveActivityFeedTapForItem
+import io.alkem.messenger.core.resolveActivityOpenTargetForItem
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -76,6 +78,8 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.ui.trackTextInputFocus
+import uniffi.alkemio_ffi.FfiActivityFeedTapAction
+import uniffi.alkemio_ffi.FfiActivityOpenTargetAction
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiPostItem
 
@@ -823,12 +827,15 @@ private fun BriefingGroupOrRow(
                 .border(1.dp, cardBorder, cardShape)
                 .combinedClickable(
                     onClick = {
-                        // Tapping the card opens `group.primaryItemId` (mention-first per §3.4)!
-                        if (isCompact) {
-                            onOpenNotification(primary)
-                        } else {
-                            onSelectNotification(primary.id)
-                        }
+                        // Tapping the card routes `group.primaryItemId` (mention-first per §3.4)
+                        // through the unified Rust `resolveActivityFeedTap` contract.
+                        handleActivityFeedItemTap(
+                            item = primary,
+                            isCompact = isCompact,
+                            resolveChatRoomId = resolveChatRoomId,
+                            onSelectNotification = onSelectNotification,
+                            onOpenNotification = onOpenNotification,
+                        )
                     },
                     onLongClick = { showContextMenu = true },
                 )
@@ -1048,7 +1055,13 @@ private fun BriefingGroupOrRow(
                                 .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                                 .background(if (childSelected) colors.surfaceSelected else Color.Transparent)
                                 .clickable {
-                                    if (isCompact) onOpenNotification(child) else onSelectNotification(child.id)
+                                    handleActivityFeedItemTap(
+                                        item = child,
+                                        isCompact = isCompact,
+                                        resolveChatRoomId = resolveChatRoomId,
+                                        onSelectNotification = onSelectNotification,
+                                        onOpenNotification = onOpenNotification,
+                                    )
                                 }
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                         ) {
@@ -1097,7 +1110,26 @@ private fun BriefingGroupOrRow(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clickable { onOpenNotification(primary) }
+                                .clickable {
+                                    when (
+                                        resolveActivityOpenTargetForItem(
+                                            item = primary,
+                                            matchedChatRoomId = resolveChatRoomId(primary),
+                                            experimentalSpacesEnabled = uiState.appPreferences.experimentalSpacesEnabled,
+                                            supportsStandaloneCommentSheet = true,
+                                            forceBrowser = false,
+                                        )
+                                    ) {
+                                        FfiActivityOpenTargetAction.OPEN_DOCUMENT,
+                                        FfiActivityOpenTargetAction.OPEN_CHAT_ROOM,
+                                        FfiActivityOpenTargetAction.OPEN_COMMENT_DEEP_LINK,
+                                        FfiActivityOpenTargetAction.OPEN_SPACE,
+                                        -> onOpenNotification(primary)
+                                        FfiActivityOpenTargetAction.OPEN_BROWSER,
+                                        FfiActivityOpenTargetAction.NONE,
+                                        -> onSelectNotification(primary.id)
+                                    }
+                                }
                                 .padding(horizontal = 8.dp),
                         ) {
                             Text(
@@ -1147,7 +1179,6 @@ private fun BriefingNotificationRow(
 ) {
     val item = groupView.primaryItem
     val reasonLine = formatActivityGroupReason(groupView.group, fallbackBody = item.body)
-    val chatRoomId = resolveChatRoomId(item)
     val isSelectedRow = !isCompact && uiState.selectedNotificationId == item.id
     val inviteAction = uiState.activeInvitationActionFor(item)
     val showInviteActions = inviteAction != null
@@ -1186,21 +1217,40 @@ private fun BriefingNotificationRow(
         },
         onToggleRead = { onToggleRead(item.id) },
         onClick = {
-            if (isCompact) {
-                if (item.documentTarget != null ||
-                    chatRoomId != null ||
-                    (!item.targetRoomId.isNullOrBlank() && !item.targetMessageId.isNullOrBlank())
-                ) {
-                    onOpenNotification(item)
-                } else {
-                    onSelectNotification(item.id)
-                }
-            } else {
-                onSelectNotification(item.id)
-            }
+            handleActivityFeedItemTap(
+                item = item,
+                isCompact = isCompact,
+                resolveChatRoomId = resolveChatRoomId,
+                onSelectNotification = onSelectNotification,
+                onOpenNotification = onOpenNotification,
+            )
         },
         onDoubleClick = { onOpenNotification(item) },
     )
+}
+
+private fun handleActivityFeedItemTap(
+    item: FfiAlkemioNotificationItem,
+    isCompact: Boolean,
+    resolveChatRoomId: (FfiAlkemioNotificationItem) -> String?,
+    onSelectNotification: (String) -> Unit,
+    onOpenNotification: (FfiAlkemioNotificationItem) -> Unit,
+    forceBrowser: Boolean = false,
+) {
+    when (
+        resolveActivityFeedTapForItem(
+            item = item,
+            matchedChatRoomId = resolveChatRoomId(item),
+            isCompactPhone = isCompact,
+            forceBrowser = forceBrowser,
+        )
+    ) {
+        FfiActivityFeedTapAction.OPEN_DOCUMENT,
+        FfiActivityFeedTapAction.OPEN_CHAT_ROOM,
+        FfiActivityFeedTapAction.OPEN_BROWSER,
+        -> onOpenNotification(item)
+        FfiActivityFeedTapAction.SELECT_OR_PUSH_DETAIL -> onSelectNotification(item.id)
+    }
 }
 
 /**

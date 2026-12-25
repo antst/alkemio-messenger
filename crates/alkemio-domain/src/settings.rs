@@ -303,6 +303,133 @@ pub fn resolve_invitation_verbs_from_events(
     Some((accept, reject))
 }
 
+/// Canonical routing decision when a user performs a primary tap/click on ANY Activity briefing
+/// card — non-stacked row, collapsed stacked group card (using `primary_item`), OR expanded
+/// stacked child row.
+///
+/// Guarantees 100% parity between stacked and non-stacked Activity items across Apple, Android,
+/// and Qt Desktop, and guarantees primary taps NEVER unexpectedly bounce straight to an external
+/// browser unless `force_browser` is explicitly requested (e.g. `Cmd+Click`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityFeedTapAction {
+    /// Select the notification in Column 3 (Desktop/Tablet) or push Activity Detail (Compact Phone).
+    SelectOrPushDetail,
+    /// Open the notification's native Document (Memo, Whiteboard, Office, PDF) directly.
+    OpenDocument,
+    /// Switch directly to the notification's matched native Matrix Chat room.
+    OpenChatRoom,
+    /// Open the notification's external web URL in the OS browser (only when `force_browser`).
+    OpenBrowser,
+}
+
+/// Inputs for [`resolve_activity_feed_tap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActivityFeedTapInput {
+    /// `true` iff the item has a native in-app `document_target` (`kind != DocumentKind::Other`).
+    pub has_native_document_target: bool,
+    /// `true` iff the item resolves to an already-known native Matrix Chat room in `Chats`.
+    pub has_matched_chat_room: bool,
+    /// `true` iff a safe HTTP(S) fallback URL is available (required when `force_browser` is set).
+    pub has_http_url: bool,
+    /// `true` on single-column compact phones (iPhone, Android phone); `false` on split layouts.
+    pub is_compact_phone: bool,
+    /// `true` when the user explicitly requested external browser open (e.g. `Cmd+Click`).
+    pub force_browser: bool,
+}
+
+/// Canonical routing decision when explicitly opening an Activity notification's target
+/// (from Detail CTA, double-click / Enter, `+N more in Discussion`, or direct open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityOpenTargetAction {
+    /// Open the notification's native Document (Memo, Whiteboard, Office, PDF).
+    OpenDocument,
+    /// Switch to the notification's matched native Matrix Chat room.
+    OpenChatRoom,
+    /// Deep-link into the in-app Comments / Discussion room (only when `experimental_spaces_enabled`
+    /// OR `supports_standalone_comment_sheet` is true).
+    OpenCommentDeepLink,
+    /// Open the target Space (and optional Post) in Space Lens (only when `experimental_spaces_enabled`).
+    OpenSpace,
+    /// Fall back to opening the notification's HTTP(S) URL in the OS browser.
+    OpenBrowser,
+    /// No actionable target available.
+    None,
+}
+
+/// Inputs for [`resolve_activity_open_target`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActivityOpenTargetInput {
+    /// `true` iff the item has a native in-app `document_target` (`kind != DocumentKind::Other`).
+    pub has_native_document_target: bool,
+    /// `true` iff the item resolves to an already-known native Matrix Chat room in `Chats`.
+    pub has_matched_chat_room: bool,
+    /// `true` iff both `target_room_id` and `target_message_id` are present.
+    pub has_comment_deep_link: bool,
+    /// `true` iff `target_space_id` is present.
+    pub has_space_target: bool,
+    /// `true` iff a safe HTTP(S) fallback URL is available.
+    pub has_http_url: bool,
+    /// Current `AppPreferences::experimental_spaces_enabled` flag.
+    pub experimental_spaces_enabled: bool,
+    /// `true` on clients whose in-app Comments sheet can open over Activity without Space Lens
+    /// (e.g. Android's standalone Discussion sheet); `false` when Comments lives inside Space Lens.
+    pub supports_standalone_comment_sheet: bool,
+    /// `true` when the user explicitly requested external browser open.
+    pub force_browser: bool,
+}
+
+/// Resolves the canonical primary tap/click action for ANY Activity feed card (non-stacked row,
+/// collapsed stacked group card, or expanded stacked child row).
+pub fn resolve_activity_feed_tap(input: ActivityFeedTapInput) -> ActivityFeedTapAction {
+    if input.force_browser {
+        return if input.has_http_url {
+            ActivityFeedTapAction::OpenBrowser
+        } else {
+            ActivityFeedTapAction::SelectOrPushDetail
+        };
+    }
+    if input.is_compact_phone {
+        if input.has_native_document_target {
+            return ActivityFeedTapAction::OpenDocument;
+        }
+        if input.has_matched_chat_room {
+            return ActivityFeedTapAction::OpenChatRoom;
+        }
+    }
+    ActivityFeedTapAction::SelectOrPushDetail
+}
+
+/// Resolves the canonical explicit open-target action for an Activity notification.
+pub fn resolve_activity_open_target(input: ActivityOpenTargetInput) -> ActivityOpenTargetAction {
+    if input.force_browser {
+        return if input.has_http_url {
+            ActivityOpenTargetAction::OpenBrowser
+        } else {
+            ActivityOpenTargetAction::None
+        };
+    }
+    if input.has_native_document_target {
+        return ActivityOpenTargetAction::OpenDocument;
+    }
+    if input.has_matched_chat_room {
+        return ActivityOpenTargetAction::OpenChatRoom;
+    }
+    if input.has_comment_deep_link
+        && (input.experimental_spaces_enabled || input.supports_standalone_comment_sheet)
+    {
+        return ActivityOpenTargetAction::OpenCommentDeepLink;
+    }
+    if input.has_space_target && input.experimental_spaces_enabled {
+        return ActivityOpenTargetAction::OpenSpace;
+    }
+    if input.has_http_url {
+        return ActivityOpenTargetAction::OpenBrowser;
+    }
+    ActivityOpenTargetAction::None
+}
+
 /// Returns `true` for a personal `@mention` notification targeting the viewer directly
 /// (excluding organization-level and admin-group mention kinds).
 /// Shared across all clients so mention attention-clearing rules never drift (`WP-M7-2a`).
@@ -1355,5 +1482,186 @@ mod tests {
         let roundtripped: AppPreferences =
             serde_json::from_str(&serde_json::to_string(&enabled).unwrap()).unwrap();
         assert!(roundtripped.experimental_spaces_enabled);
+    }
+
+    #[test]
+    fn resolve_activity_feed_tap_keeps_stacked_and_non_stacked_in_app() {
+        // Compact phone: native Document & matched Chat open directly; everything else pushes Detail
+        // (NEVER bounces straight to external browser!).
+        assert_eq!(
+            resolve_activity_feed_tap(ActivityFeedTapInput {
+                has_native_document_target: true,
+                has_matched_chat_room: false,
+                has_http_url: true,
+                is_compact_phone: true,
+                force_browser: false,
+            }),
+            ActivityFeedTapAction::OpenDocument
+        );
+        assert_eq!(
+            resolve_activity_feed_tap(ActivityFeedTapInput {
+                has_native_document_target: false,
+                has_matched_chat_room: true,
+                has_http_url: true,
+                is_compact_phone: true,
+                force_browser: false,
+            }),
+            ActivityFeedTapAction::OpenChatRoom
+        );
+        // Comment/reply/mention on a Space post (no doc, no chat) -> pushes Detail on phone.
+        assert_eq!(
+            resolve_activity_feed_tap(ActivityFeedTapInput {
+                has_native_document_target: false,
+                has_matched_chat_room: false,
+                has_http_url: true,
+                is_compact_phone: true,
+                force_browser: false,
+            }),
+            ActivityFeedTapAction::SelectOrPushDetail
+        );
+        // Desktop / iPad / Tablet: single tap ALWAYS selects in Column 3 unless force_browser.
+        assert_eq!(
+            resolve_activity_feed_tap(ActivityFeedTapInput {
+                has_native_document_target: true,
+                has_matched_chat_room: true,
+                has_http_url: true,
+                is_compact_phone: false,
+                force_browser: false,
+            }),
+            ActivityFeedTapAction::SelectOrPushDetail
+        );
+        // Explicit Cmd+Click opens browser only when an HTTP(S) URL exists; otherwise falls back to Detail.
+        assert_eq!(
+            resolve_activity_feed_tap(ActivityFeedTapInput {
+                has_native_document_target: true,
+                has_matched_chat_room: false,
+                has_http_url: true,
+                is_compact_phone: false,
+                force_browser: true,
+            }),
+            ActivityFeedTapAction::OpenBrowser
+        );
+        assert_eq!(
+            resolve_activity_feed_tap(ActivityFeedTapInput {
+                has_native_document_target: true,
+                has_matched_chat_room: false,
+                has_http_url: false,
+                is_compact_phone: false,
+                force_browser: true,
+            }),
+            ActivityFeedTapAction::SelectOrPushDetail
+        );
+    }
+
+    #[test]
+    fn resolve_activity_open_target_respects_native_priority_and_experimental_spaces_gate() {
+        // Native Document beats comment deep-link even when Spaces is OFF (e.g. Memo/Whiteboard comment).
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_native_document_target: true,
+                has_matched_chat_room: false,
+                has_comment_deep_link: true,
+                has_space_target: true,
+                has_http_url: true,
+                experimental_spaces_enabled: false,
+                supports_standalone_comment_sheet: false,
+                force_browser: false,
+            }),
+            ActivityOpenTargetAction::OpenDocument
+        );
+        // Matched Chat room beats comment deep-link even when Spaces is OFF.
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_native_document_target: false,
+                has_matched_chat_room: true,
+                has_comment_deep_link: true,
+                has_space_target: false,
+                has_http_url: true,
+                experimental_spaces_enabled: false,
+                supports_standalone_comment_sheet: true,
+                force_browser: false,
+            }),
+            ActivityOpenTargetAction::OpenChatRoom
+        );
+        // Space comment when Spaces is OFF & no standalone comment sheet -> OpenBrowser (no duplicate Comments CTA).
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_native_document_target: false,
+                has_matched_chat_room: false,
+                has_comment_deep_link: true,
+                has_space_target: true,
+                has_http_url: true,
+                experimental_spaces_enabled: false,
+                supports_standalone_comment_sheet: false,
+                force_browser: false,
+            }),
+            ActivityOpenTargetAction::OpenBrowser
+        );
+        // Space comment when Spaces is OFF & standalone comment sheet IS supported (Android) -> OpenCommentDeepLink.
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_native_document_target: false,
+                has_matched_chat_room: false,
+                has_comment_deep_link: true,
+                has_space_target: true,
+                has_http_url: true,
+                experimental_spaces_enabled: false,
+                supports_standalone_comment_sheet: true,
+                force_browser: false,
+            }),
+            ActivityOpenTargetAction::OpenCommentDeepLink
+        );
+        // Space comment when Spaces is ON -> OpenCommentDeepLink everywhere.
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_native_document_target: false,
+                has_matched_chat_room: false,
+                has_comment_deep_link: true,
+                has_space_target: true,
+                has_http_url: true,
+                experimental_spaces_enabled: true,
+                supports_standalone_comment_sheet: false,
+                force_browser: false,
+            }),
+            ActivityOpenTargetAction::OpenCommentDeepLink
+        );
+        // Space target only: OpenSpace when Spaces ON, OpenBrowser when Spaces OFF.
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_space_target: true,
+                has_http_url: true,
+                experimental_spaces_enabled: true,
+                ..Default::default()
+            }),
+            ActivityOpenTargetAction::OpenSpace
+        );
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_space_target: true,
+                has_http_url: true,
+                experimental_spaces_enabled: false,
+                ..Default::default()
+            }),
+            ActivityOpenTargetAction::OpenBrowser
+        );
+        // force_browser overrides native targets when URL exists, else None.
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_native_document_target: true,
+                has_http_url: true,
+                force_browser: true,
+                ..Default::default()
+            }),
+            ActivityOpenTargetAction::OpenBrowser
+        );
+        assert_eq!(
+            resolve_activity_open_target(ActivityOpenTargetInput {
+                has_native_document_target: true,
+                has_http_url: false,
+                force_browser: true,
+                ..Default::default()
+            }),
+            ActivityOpenTargetAction::None
+        );
     }
 }

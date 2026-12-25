@@ -92,6 +92,8 @@ public:
     static QString safeWopiBrowserUrl(const QString &canonicalWebUrl, const QString &editorUrl);
     static bool isPersonalMentionNotification(const QString &kind);
     static bool postNeedsUserAttentionJson(const QString &postJson);
+    static ActivityFeedTapAction resolveActivityFeedTap(const ActivityFeedTapInputDto &input);
+    static ActivityOpenTargetAction resolveActivityOpenTarget(const ActivityOpenTargetInputDto &input);
 };
 
 } // namespace alkemio::bridge

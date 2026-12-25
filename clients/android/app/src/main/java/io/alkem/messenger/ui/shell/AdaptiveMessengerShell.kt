@@ -85,6 +85,7 @@ import io.alkem.messenger.core.MobileRootTab
 import io.alkem.messenger.core.SessionState
 import io.alkem.messenger.core.TabletPrimarySection
 import io.alkem.messenger.core.UnifiedDocumentTarget
+import io.alkem.messenger.core.dispatchNotificationOpenTarget
 import io.alkem.messenger.design.AlkemioAppMark
 import io.alkem.messenger.design.AlkemioClarityTheme
 import io.alkem.messenger.design.ClarityAvatar
@@ -390,39 +391,39 @@ private fun SignedInAdaptiveWorkspace(
     ) {
         store.markPersonalMentionOpened(item.id)
         store.markAlkemioNotificationRead(item.id)
-        val docTarget = item.documentTarget
-        val fallbackUrl = (docTarget?.url ?: item.browserUrl)?.trim()?.takeIf { it.isNotEmpty() }
-        if (forceBrowser) {
-            if (fallbackUrl != null) {
-                openSafeBrowserUrl(context, fallbackUrl)
-            }
-            return
-        }
-        when {
-            docTarget != null && docTarget.kind != DocumentKind.OTHER ->
-                openDocumentTarget(docTarget)
-            !item.targetRoomId.isNullOrBlank() && !item.targetMessageId.isNullOrBlank() ->
+        dispatchNotificationOpenTarget(
+            item = item,
+            matchedChatRoomId = store.resolveNotificationChatRoomId(item),
+            experimentalSpacesEnabled = uiState.appPreferences.experimentalSpacesEnabled,
+            forceBrowser = forceBrowser,
+            onOpenDocument = { docTarget -> openDocumentTarget(docTarget) },
+            onOpenChatRoom = { roomId, notificationId ->
+                store.openChatFromNotification(roomId, notificationId)
+            },
+            onOpenCommentDeepLink = { roomId, messageId, title, notificationId ->
                 store.openNotificationCommentContext(
-                    roomId = item.targetRoomId!!,
-                    messageId = item.targetMessageId!!,
-                    title = item.title,
-                    notificationId = item.id,
+                    roomId = roomId,
+                    messageId = messageId,
+                    title = title,
+                    notificationId = notificationId,
                 )
-            !item.targetSpaceId.isNullOrBlank() ->
+            },
+            onOpenSpace = { spaceId, postId, notificationId, fallbackUrl ->
                 store.openNotificationSpaceTarget(
-                    spaceId = item.targetSpaceId!!,
-                    postId = item.targetPostId,
-                    notificationId = item.id,
+                    spaceId = spaceId,
+                    postId = postId,
+                    notificationId = notificationId,
                     fallbackUrl = fallbackUrl,
                 )
-            else -> {
-                val chatRoomId = store.resolveNotificationChatRoomId(item)
-                when {
-                    chatRoomId != null -> store.openChatFromNotification(chatRoomId, item.id)
-                    fallbackUrl != null -> store.openLink(fallbackUrl, isTablet = isTabletDevice)
+            },
+            onOpenBrowser = { url, forced ->
+                if (forced) {
+                    openSafeBrowserUrl(context, url)
+                } else {
+                    store.openLink(url, isTablet = isTabletDevice)
                 }
-            }
-        }
+            },
+        )
     }
 
     val handleOpenLink: (String) -> Unit = { rawUrl ->

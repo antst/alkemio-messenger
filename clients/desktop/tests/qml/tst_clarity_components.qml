@@ -1554,6 +1554,7 @@ Item {
                         }
                     }
                     function selectNotification(id) { selectedNotificationId = id }
+                    property bool experimentalSpacesEnabled: true
                     function openSelectedNotification(forceBrowser) { openCount += 1; lastForceBrowser = forceBrowser }
                     function toggleSelectedNotificationRead() { toggleReadCount += 1 }
                     function copyNotificationLink(url) { lastCopiedUrl = url }
@@ -3164,6 +3165,7 @@ Item {
             const qMock = Qt.createQmlObject(`
                 import QtQuick 6.8
                 QtObject {
+                    property bool experimentalSpacesEnabled: true
                     property string selectedNotificationId: "n2"
                     property var selectedNotification: ({
                         notificationId: "n2", title: "Budget review", body: "Ready",
@@ -4175,6 +4177,197 @@ Item {
             } finally {
                 strip.destroy()
                 folderMock.destroy()
+            }
+        }
+
+        function test_unified_activity_routing_cta_gating_and_group_discussion() {
+            // 1. ActivityDetailPane hides Reply (`activityDetailCommentDeepLinkBtn`) when Spaces is OFF
+            //    and shows ONE clean primary "Open in browser" button (no duplicate browser buttons!).
+            const actMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool experimentalSpacesEnabled: false
+                    property string selectedNotificationId: "notif-comment-1"
+                    property var notifications: QtObject {
+                        property int unreadCount: 1
+                        property int needsYouCount: 1
+                    }
+                    property bool activityQueueActive: false
+                    property int activityQueueIndex: -1
+                    property int activityQueueTotal: 0
+                    property var selectedNotification: ({
+                        notificationId: "notif-comment-1",
+                        title: "Pilot location proposals",
+                        body: "Can we confirm winter storm inspections?",
+                        actorName: "Maya Lin",
+                        actorAvatarMonogram: "ML",
+                        actorAvatarColorIndex: 1,
+                        isRead: false,
+                        targetType: "none",
+                        targetRoomId: "room-comments-1",
+                        targetMessageId: "evt-1",
+                        targetSpaceId: "space-coastal",
+                        targetSpaceName: "Coastal Resilience",
+                        targetPostId: "post-1",
+                        effectiveUrl: "https://alkem.io/coastal/posts/post-1"
+                    })
+                    property string openedExternalUrl: ""
+                    property int openCommentCalls: 0
+                    function openExternalUrl(u) { openedExternalUrl = u }
+                    function markNotificationRead(id) {}
+                    function openCommentDeepLink(r, m, s, p, t) { openCommentCalls += 1 }
+                    function openSpaceFromNotification(s, p, n) {}
+                }
+            `, testRoot)
+            const detailComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/ActivityDetailPane.qml")
+            compare(detailComp.status, Component.Ready)
+            const detail = detailComp.createObject(testRoot, { appController: actMock, width: 760, height: 600 })
+            verify(detail !== null)
+            try {
+                waitForRendering(detail)
+                const replyBtn = findChild(detail, "activityDetailCommentDeepLinkBtn")
+                const openBtn = findChild(detail, "activityDetailOpenSpaceBtn")
+                verify(replyBtn !== null && openBtn !== null)
+
+                // Spaces OFF: Reply hidden, ONE primary "Open in browser" button!
+                compare(replyBtn.visible, false)
+                compare(openBtn.visible, true)
+                compare(openBtn.variant, "primary")
+                compare(openBtn.text, ClarityStrings.spacesOpenInBrowser)
+                compare(openBtn.iconSource, ClarityIcons.messageExternalLink)
+
+                // Spaces ON: Reply visible as primary, "Open in Coastal Resilience" demoted to secondary!
+                actMock.experimentalSpacesEnabled = true
+                compare(replyBtn.visible, true)
+                compare(replyBtn.variant, "primary")
+                compare(openBtn.visible, true)
+                compare(openBtn.variant, "secondary")
+                compare(openBtn.iconSource, ClarityIcons.navSpaces)
+                replyBtn.clicked()
+                compare(actMock.openCommentCalls, 1)
+            } finally {
+                detail.destroy()
+                actMock.destroy()
+            }
+
+            // 2. NotificationsFeedPane `+N more in Discussion ›` selects primaryItemId (never jumps to browser)
+            //    when Spaces is OFF, and opens in-app Discussion when Spaces is ON!
+            const children6 = []
+            for (let i = 1; i <= 6; ++i) {
+                children6.push({
+                    notificationId: "n-grp-" + i,
+                    actorName: "User " + i,
+                    body: "Reply " + i,
+                    timestampText: "1m"
+                })
+            }
+            const feedCtrl = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool experimentalSpacesEnabled: false
+                    property string selectedNotificationId: ""
+                    property string lastSelectedId: ""
+                    property string openedExternalUrl: ""
+                    property int openCommentCalls: 0
+                    property var notifications: QtObject {
+                        property string filter: "all"
+                        property string searchQuery: ""
+                        property bool earlierMode: false
+                        property int unreadCount: 6
+                        property int count: 6
+                        property int distinctSpaceCount: 1
+                        property bool loading: false
+                        property bool loadFailed: false
+                        property var briefingEntries: []
+                    }
+                    function selectNotification(id) {
+                        lastSelectedId = id
+                        selectedNotificationId = id
+                    }
+                    function openExternalUrl(u) { openedExternalUrl = u }
+                    function openCommentDeepLink(r, m, s, p, t) { openCommentCalls += 1 }
+                    function openSpaceFromNotification(s, p, n) {}
+                }
+            `, testRoot)
+            feedCtrl.notifications.briefingEntries = [{
+                entryType: "group",
+                groupId: "grp-1",
+                section: "needs_you",
+                isExpanded: true,
+                primaryItemId: "n-grp-1",
+                itemIds: ["n-grp-1", "n-grp-2", "n-grp-3", "n-grp-4", "n-grp-5", "n-grp-6"],
+                targetSpaceId: "space-coastal",
+                targetSpaceName: "Coastal Resilience",
+                targetPostId: "post-1",
+                targetTitle: "Pilot location proposals",
+                totalCount: 6,
+                unreadCount: 6,
+                primaryItem: {
+                    notificationId: "n-grp-1",
+                    targetRoomId: "room-comments-1",
+                    targetMessageId: "evt-1",
+                    targetSpaceId: "space-coastal",
+                    targetPostId: "post-1",
+                    effectiveUrl: "https://alkem.io/coastal/posts/post-1"
+                },
+                children: children6
+            }]
+            const feedComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
+            compare(feedComp.status, Component.Ready)
+            const feed = feedComp.createObject(testRoot, { appController: feedCtrl, width: 340, height: 600 })
+            verify(feed !== null)
+            try {
+                waitForRendering(feed)
+                const moreRow = findChild(feed, "activityGroupMoreInDiscussion_grp-1")
+                verify(moreRow !== null && moreRow.visible)
+
+                // Spaces OFF -> selects primaryItemId in Detail, zero browser jump!
+                feed.openGroupInDiscussion(feedCtrl.notifications.briefingEntries[0])
+                compare(feedCtrl.lastSelectedId, "n-grp-1")
+                compare(feedCtrl.openedExternalUrl, "")
+                compare(feedCtrl.openCommentCalls, 0)
+
+                // Spaces ON -> opens in-app Discussion!
+                feedCtrl.experimentalSpacesEnabled = true
+                feed.openGroupInDiscussion(feedCtrl.notifications.briefingEntries[0])
+                compare(feedCtrl.openCommentCalls, 1)
+                compare(feedCtrl.openedExternalUrl, "")
+            } finally {
+                feed.destroy()
+                feedCtrl.destroy()
+            }
+
+            // 3. NotificationsFeedPane delegates to AlkemioController.openActivityGroupDiscussion(primaryItemId)
+            //    when present (unified Rust resolveActivityOpenTarget path).
+            const ctrlMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool experimentalSpacesEnabled: false
+                    property string selectedNotificationId: ""
+                    property string lastGroupDiscussionId: ""
+                    property var notifications: QtObject {
+                        property string filter: "all"
+                        property string searchQuery: ""
+                        property bool earlierMode: false
+                        property int unreadCount: 1
+                        property int count: 1
+                        property int distinctSpaceCount: 1
+                        property bool loading: false
+                        property bool loadFailed: false
+                        property var briefingEntries: []
+                    }
+                    function selectNotification(id) { selectedNotificationId = id }
+                    function openActivityGroupDiscussion(primaryItemId) { lastGroupDiscussionId = primaryItemId }
+                }
+            `, testRoot)
+            const feed2 = feedComp.createObject(testRoot, { appController: ctrlMock, width: 340, height: 600 })
+            verify(feed2 !== null)
+            try {
+                feed2.openGroupInDiscussion({ primaryItemId: "n-grp-primary", targetSpaceId: "space-coastal" })
+                compare(ctrlMock.lastGroupDiscussionId, "n-grp-primary")
+            } finally {
+                feed2.destroy()
+                ctrlMock.destroy()
             }
         }
     }
