@@ -33,6 +33,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -47,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
@@ -62,17 +64,148 @@ import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatMessageTime
+import io.alkem.messenger.ui.trackTextInputFocus
 import io.alkem.messenger.ui.timeline.ClarityRichBlockView
 import io.alkem.messenger.ui.timeline.LinkifiedText
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiTimelineItem
 
-private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.46f, 0.72f, 0.94f)
+private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.14f, 0.58f, 0.94f)
 
 /**
- * 3-step height Phone Discussion bottom sheet (`Peek` / `Half` / `Full`) with matching
- * `surfaceSidebar` container (zero white handle seam), `imePadding()` + `navigationBarsPadding()`
- * so the composer is never pushed off-screen and highlighted comments never clip.
+ * Strips leading Markdown quote lines (`> ...`) so the 1-line peek preview shows the actual
+ * reply prose rather than raw quote syntax (`> Estimated...`).
+ */
+internal fun formatDiscussionPeekExcerpt(bodyPlain: String): String {
+    val lines = bodyPlain.lines()
+    val nonQuote = lines
+        .dropWhile { it.trimStart().startsWith(">") }
+        .joinToString(" ") { it.trim() }
+        .trim()
+    if (nonQuote.isNotEmpty()) return nonQuote
+    return lines
+        .joinToString(" ") { it.trimStart().removePrefix(">").trim() }
+        .trim()
+}
+
+/**
+ * Unscrimmed 72–96 dp Peek Comments bar (`docs/SPACES-UX-CONCEPT.md` §3.1 #9):
+ * Shows discussion subject + latest cleaned excerpt with NO composer and NO grey scrim dimming
+ * the reader above. Dragging up or tapping transitions cleanly to Half height; dragging down dismisses.
+ */
+@Composable
+fun DiscussionPeekBar(
+    discussion: ActiveDiscussionState,
+    onExpand: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val density = LocalDensity.current
+    val stepThresholdPx = with(density) { 36.dp.toPx() }
+    val dismissThresholdPx = with(density) { 56.dp.toPx() }
+    val latest = discussion.timeline.lastOrNull()
+    val latestExcerpt = if (latest != null) {
+        val author = latest.senderName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson
+        val cleaned = formatDiscussionPeekExcerpt(latest.bodyPlain)
+        if (cleaned.isNotEmpty()) "$author: $cleaned" else author
+    } else if (discussion.isConnecting) {
+        ClarityStrings.spacesUpdatesConnecting
+    } else {
+        ClarityStrings.spacesEmptyList
+    }
+    val shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp)
+
+    Surface(
+        shape = shape,
+        color = colors.surfaceSidebar,
+        shadowElevation = 6.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, colors.separator, shape)
+            .navigationBarsPadding(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(82.dp)
+                .clickable(onClick = onExpand)
+                .pointerInput(discussion.roomId) {
+                    var accumulatedY = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { accumulatedY = 0f },
+                        onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                        onDragEnd = {
+                            when {
+                                accumulatedY < -stepThresholdPx -> onExpand()
+                                accumulatedY > dismissThresholdPx -> onDismiss()
+                            }
+                        },
+                    )
+                }
+                .padding(horizontal = ClaritySpace.s16.dp, vertical = 6.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(colors.textTertiary.copy(alpha = 0.45f)),
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.SpacesDiscussion,
+                    size = 18.dp,
+                    tint = colors.accentText,
+                )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "${discussion.title} · ${ClarityStrings.spacesComments} (${discussion.timeline.size})",
+                        style = type.rowTitle,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = latestExcerpt,
+                        style = type.secondary,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                ClarityIconView(
+                    icon = ClarityIcon.ActionChevronUp,
+                    size = 16.dp,
+                    tint = colors.textSecondary,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 3-step height Phone Discussion bottom sheet (`Peek` 72–96 dp without composer or scrim / `Half` / `Full`)
+ * with matching `surfaceSidebar` container (zero white handle seam), `imePadding()` +
+ * `navigationBarsPadding()` so the composer grows 1–5 lines cleanly and quotes render as a
+ * removable 1-line chip (`docs/SPACES-UX-CONCEPT.md` §3.1 #9).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,32 +213,52 @@ fun PhoneDiscussionBottomSheet(
     discussion: ActiveDiscussionState,
     mediaPathCache: Map<String, String>,
     initialDetentIndex: Int = 1,
+    detentIndexOverride: Int? = null,
+    onDetentIndexChanged: ((Int) -> Unit)? = null,
     onDismiss: () -> Unit,
     onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
+    onClearQuote: () -> Unit = {},
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
 ) {
     val colors = ClarityTheme.colors
-    var detentIndex by remember(discussion.roomId, initialDetentIndex) {
+    var internalDetentIndex by remember(discussion.roomId, initialDetentIndex) {
         mutableIntStateOf(initialDetentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex))
     }
-    val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)]
+    val detentIndex = (detentIndexOverride ?: internalDetentIndex)
+        .coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)
+
+    fun updateDetent(next: Int) {
+        val clamped = next.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)
+        internalDetentIndex = clamped
+        onDetentIndexChanged?.invoke(clamped)
+    }
+
+    if (detentIndex == 0) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            DiscussionPeekBar(
+                discussion = discussion,
+                onExpand = { updateDetent(1) },
+                onDismiss = onDismiss,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        }
+        return
+    }
+
+    val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex]
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val density = LocalDensity.current
     val stepThresholdPx = with(density) { 48.dp.toPx() }
-    val dismissThresholdPx = with(density) { 72.dp.toPx() }
 
     fun stepDetentByDrag(totalDragY: Float) {
         when {
             totalDragY < -stepThresholdPx && detentIndex < PHONE_SHEET_HEIGHT_DETENTS.lastIndex -> {
-                detentIndex += 1
+                updateDetent(detentIndex + 1)
             }
             totalDragY > stepThresholdPx && detentIndex > 0 -> {
-                detentIndex -= 1
-            }
-            totalDragY > dismissThresholdPx && detentIndex == 0 -> {
-                onDismiss()
+                updateDetent(detentIndex - 1)
             }
         }
     }
@@ -115,14 +268,14 @@ fun PhoneDiscussionBottomSheet(
         sheetState = sheetState,
         containerColor = colors.surfaceSidebar,
         dragHandle = {
-            // Supports both vertical drag gestures (Peek <-> Half <-> Full, swipe-down from Peek dismisses)
-            // and tap-to-cycle across all 3 sheet heights with zero white handle seam.
+            // Supports both vertical drag gestures (Peek <-> Half <-> Full) and tap-to-cycle
+            // across all 3 sheet heights with zero white handle seam.
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceSidebar)
-                    .sizeIn(minHeight = 48.dp)
+                    .sizeIn(minHeight = 32.dp)
                     .pointerInput(detentIndex) {
                         var accumulatedY = 0f
                         detectVerticalDragGestures(
@@ -132,7 +285,7 @@ fun PhoneDiscussionBottomSheet(
                         )
                     }
                     .clickable {
-                        detentIndex = (detentIndex + 1) % PHONE_SHEET_HEIGHT_DETENTS.size
+                        updateDetent((detentIndex + 1) % PHONE_SHEET_HEIGHT_DETENTS.size)
                     }
                     .semantics { contentDescription = "Resize discussion sheet" },
             ) {
@@ -154,6 +307,7 @@ fun PhoneDiscussionBottomSheet(
             onClose = onDismiss,
             onOpenLink = onOpenLink,
             onComposerTextChanged = onComposerTextChanged,
+            onClearQuote = onClearQuote,
             onSend = onSend,
             onToggleReaction = onToggleReaction,
             headerDragModifier = Modifier.pointerInput(detentIndex) {
@@ -188,6 +342,7 @@ fun DiscussionPanel(
     onClose: () -> Unit,
     onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
+    onClearQuote: () -> Unit = {},
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
     headerDragModifier: Modifier = Modifier,
@@ -361,59 +516,112 @@ fun DiscussionPanel(
 
         if (discussion.canSend) {
             HorizontalDivider(color = colors.separator)
-            Row(
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceCanvas)
-                    .padding(horizontal = ClaritySpace.s12.dp, vertical = 10.dp),
+                    .padding(horizontal = ClaritySpace.s12.dp, vertical = 8.dp),
             ) {
-                OutlinedTextField(
-                    value = discussion.composerText,
-                    onValueChange = onComposerTextChanged,
-                    placeholder = {
+                val quote = discussion.quotedExcerpt?.takeIf { it.isNotBlank() }
+                if (quote != null) {
+                    // Removable 1-line quote chip (never raw `> text` in the input field, §3.1 #9)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                            .background(colors.surfaceRaised)
+                            .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
+                            .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(2.5.dp)
+                                .height(18.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent),
+                        )
                         Text(
-                            text = ClarityStrings.spacesComments,
-                            style = type.bodySmall,
+                            text = quote,
+                            style = type.caption.copy(fontStyle = FontStyle.Italic),
                             color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                    },
-                    textStyle = type.bodySmall.copy(color = colors.textPrimary),
-                    maxLines = 4,
-                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = colors.accent,
-                        unfocusedBorderColor = colors.separator,
-                        focusedContainerColor = colors.surfaceRaised,
-                        unfocusedContainerColor = colors.surfaceRaised,
-                        cursorColor = colors.accent,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-                val canSubmit = discussion.composerText.isNotBlank() && !discussion.isSending
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(if (canSubmit) colors.accent else colors.surfaceRaised)
-                        .border(1.dp, if (canSubmit) colors.accent else colors.separator, CircleShape)
-                        .clickable(enabled = canSubmit, onClick = onSend)
-                        .semantics { contentDescription = ClarityStrings.spacesPollSubmit },
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onClearQuote)
+                                .semantics { contentDescription = ClarityStrings.inspectorClose },
+                        ) {
+                            ClarityIconView(
+                                icon = ClarityIcon.ActionClose,
+                                size = 14.dp,
+                                tint = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    if (discussion.isSending) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.textOnAccent,
-                        )
-                    } else {
-                        ClarityIconView(
-                            icon = ClarityIcon.ComposerSend,
-                            size = 18.dp,
-                            tint = if (canSubmit) colors.textOnAccent else colors.textTertiary,
-                        )
+                    OutlinedTextField(
+                        value = discussion.composerText,
+                        onValueChange = onComposerTextChanged,
+                        placeholder = {
+                            Text(
+                                text = ClarityStrings.spacesComments,
+                                style = type.bodySmall,
+                                color = colors.textSecondary,
+                            )
+                        },
+                        textStyle = type.bodySmall.copy(color = colors.textPrimary),
+                        minLines = 1,
+                        maxLines = 5,
+                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.accent,
+                            unfocusedBorderColor = colors.separator,
+                            focusedContainerColor = colors.surfaceRaised,
+                            unfocusedContainerColor = colors.surfaceRaised,
+                            cursorColor = colors.accent,
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .trackTextInputFocus()
+                            .testTag("discussion_composer_input"),
+                    )
+                    val canSubmit = discussion.composerText.isNotBlank() && !discussion.isSending
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(if (canSubmit) colors.accent else colors.surfaceRaised)
+                            .border(1.dp, if (canSubmit) colors.accent else colors.separator, CircleShape)
+                            .clickable(enabled = canSubmit, onClick = onSend)
+                            .semantics { contentDescription = ClarityStrings.spacesPollSubmit },
+                    ) {
+                        if (discussion.isSending) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.textOnAccent,
+                            )
+                        } else {
+                            ClarityIconView(
+                                icon = ClarityIcon.ComposerSend,
+                                size = 18.dp,
+                                tint = if (canSubmit) colors.textOnAccent else colors.textTertiary,
+                            )
+                        }
                     }
                 }
             }

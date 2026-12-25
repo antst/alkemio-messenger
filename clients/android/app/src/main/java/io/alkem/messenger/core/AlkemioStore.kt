@@ -617,8 +617,18 @@ data class AlkemioUiState(
     val activityPollsByPostId: Map<String, FfiPostItem> = emptyMap(),
     val completedActivityQueueIds: Set<String> = emptySet(),
     val expandedActivityGroupIds: Set<String> = emptySet(),
-    // Optional Tablet Docked Memo split view inside Space Workbench (WP-M7-1d)
+    // Calm Activity Briefing UX alignment (WP-M7-1e)
+    val activitySearchQuery: String = "",
+    val activityStillOpenExpandedOverride: Boolean? = null,
+    val showActivityEarlierScreen: Boolean = false,
+    val lastBriefingCaughtUpMs: Long? = null,
+    // Tablet sidebar-only Switcher toggle & Space Working List / Review Mode UX state (WP-M7-1e)
+    val showTabletSpacesSwitcher: Boolean = false,
+    val spacesNeedsYouExpanded: Boolean = false,
+    val expandedReviewParentPostIds: Set<String> = emptySet(),
+    // Optional Tablet Docked Memo split view inside Space Workbench (WP-M7-1d / WP-M7-1e)
     val dockedSpaceMemoId: String? = null,
+    val dockedSpaceMemoOwnerId: String? = null,
     // Isolated Collabora Office (WOPI) WebView & Native PDF Viewer overlays
     val activeWopiDocument: ActiveWopiDocumentState? = null,
     val activePdfDocument: ActivePdfDocumentState? = null,
@@ -640,7 +650,54 @@ data class AlkemioUiState(
         }
 
     val filteredAlkemioNotifications: List<FfiAlkemioNotificationItem>
-        get() = filterAlkemioNotifications(alkemioNotifications, activityFilter)
+        get() {
+            val base = filterAlkemioNotifications(alkemioNotifications, activityFilter)
+            val q = activitySearchQuery.trim()
+            if (q.isEmpty()) return base
+            return base.filter { n ->
+                n.title.contains(q, ignoreCase = true) ||
+                    n.body.contains(q, ignoreCase = true) ||
+                    (n.actorName?.contains(q, ignoreCase = true) == true) ||
+                    (n.targetSpaceName?.contains(q, ignoreCase = true) == true)
+            }
+        }
+
+    // Cached per-snapshot briefing computation (avoids redundant FFI calls during recomposition, Opus #15)
+    private val cachedUnfilteredBriefing: ActivityBriefingSections by lazy(LazyThreadSafetyMode.NONE) {
+        classifyActivityBriefing(
+            items = alkemioNotifications,
+            respondedRequestIds = respondedRequestIds,
+            completedQueueIds = completedActivityQueueIds,
+            votedPollPostIds = activityPollsByPostId
+                .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
+                .keys,
+        )
+    }
+
+    private val cachedFilteredBriefing: ActivityBriefingSections by lazy(LazyThreadSafetyMode.NONE) {
+        if (activityFilter == ActivityFeedFilter.All && activitySearchQuery.isBlank()) {
+            cachedUnfilteredBriefing
+        } else {
+            classifyActivityBriefing(
+                items = filteredAlkemioNotifications,
+                respondedRequestIds = respondedRequestIds,
+                completedQueueIds = completedActivityQueueIds,
+                votedPollPostIds = activityPollsByPostId
+                    .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
+                    .keys,
+            )
+        }
+    }
+
+    /**
+     * Authoritative Activity badge count (§3.4): counts every `Needs you` item once across the
+     * full unfiltered notification set (including items inside collapsed groups).
+     */
+    val activityBadgeCount: UInt
+        get() = cachedUnfilteredBriefing.summary.needsYouBadgeCount
+
+    val isActivityStillOpenExpanded: Boolean
+        get() = activityStillOpenExpandedOverride ?: activityBriefing.summary.stillOpenExpandedByDefault
 
     val selectedNotification: FfiAlkemioNotificationItem?
         get() = selectedNotificationId?.let { id ->
@@ -675,14 +732,7 @@ data class AlkemioUiState(
         get() = filterSpacePosts(spacePosts, activeSpaceScope, activeSpaceStageId)
 
     val activityBriefing: ActivityBriefingSections
-        get() = classifyActivityBriefing(
-            items = filteredAlkemioNotifications,
-            respondedRequestIds = respondedRequestIds,
-            completedQueueIds = completedActivityQueueIds,
-            votedPollPostIds = activityPollsByPostId
-                .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
-                .keys,
-        )
+        get() = cachedFilteredBriefing
 
     /**
      * Authoritative Rust invitation action (`acceptEvent` / `rejectEvent`), hiding Accept/Decline
@@ -691,17 +741,57 @@ data class AlkemioUiState(
     fun activeInvitationActionFor(item: FfiAlkemioNotificationItem): FfiInvitationAction? =
         item.invitationAction?.takeIf { it.requestId !in respondedRequestIds }
 
+    /**
+     * Queue Reader item anchored on `selectedNotificationId` (Opus B5): if the selected item is
+     * still in `needsYouQueue`, returns it directly; if it just left `needsYouQueue` (voted/accepted),
+     * returns `null` so `Next`/`Done` reconciles cleanly without skipping or double-acting.
+     */
     val activeActivityQueueItem: FfiAlkemioNotificationItem?
-        get() = if (activityQueueActive) {
-            activityBriefing.needsYouQueue.getOrNull(activityQueueIndex)
-        } else {
-            null
+        get() {
+            if (!activityQueueActive) return null
+            val queue = activityBriefing.needsYouQueue
+            if (queue.isEmpty()) return null
+            val selId = selectedNotificationId
+            if (selId != null) {
+                queue.firstOrNull { it.id == selId }?.let { return it }
+            }
+            return queue.getOrNull(activityQueueIndex)
+        }
+
+    /**
+     * Current 1-based `(position, total)` for the Queue Reader header (`Needs you · k / n`).
+     */
+    val activeActivityQueueProgress: Pair<Int, Int>?
+        get() {
+            if (!activityQueueActive) return null
+            val queue = activityBriefing.needsYouQueue
+            if (queue.isEmpty()) return null
+            val idx = selectedNotificationId?.let { id -> queue.indexOfFirst { it.id == id } } ?: -1
+            val effectiveIdx = if (idx >= 0) idx else activityQueueIndex.coerceIn(0, queue.lastIndex)
+            return (effectiveIdx + 1) to queue.size
+        }
+
+    /**
+     * Returns `true` when tapping the single Queue Reader button should label `Done` and exit
+     * (either on the last remaining item, or after resolving the last item so no subsequent item exists).
+     */
+    val isOnLastActivityQueueItem: Boolean
+        get() {
+            if (!activityQueueActive) return false
+            val queue = activityBriefing.needsYouQueue
+            if (queue.isEmpty()) return true
+            val idx = selectedNotificationId?.let { id -> queue.indexOfFirst { it.id == id } } ?: -1
+            return if (idx >= 0) {
+                idx >= queue.lastIndex
+            } else {
+                activityQueueIndex >= queue.size
+            }
         }
 
     val tabletSection: TabletPrimarySection
         get() = when {
             showTabletActivityFeed -> TabletPrimarySection.Activity
-            showTabletSpaces || activeSpaceLensId != null -> TabletPrimarySection.Spaces
+            showTabletSpaces -> TabletPrimarySection.Spaces
             else -> TabletPrimarySection.Chats
         }
 
@@ -1302,17 +1392,30 @@ class AlkemioStore(
         if (tab != MobileRootTab.Spaces && _uiState.value.dockedSpaceMemoId != null) {
             closeDockedSpaceMemo()
         }
+        // Phone Spaces tab keeps its back stack; reselecting active Spaces tab reveals the Switcher (§3.1 #3).
+        if (prevTab == MobileRootTab.Spaces && tab == MobileRootTab.Spaces && _uiState.value.activeSpaceLensId != null) {
+            clearSpaceLens()
+            return
+        }
         if (prevTab != tab && _uiState.value.activeDiscussion != null) {
             releaseActiveRoomInterestAsync()
             _uiState.update {
                 it.copy(
                     activeCompactTab = tab,
+                    showActivityEarlierScreen = if (tab != MobileRootTab.Activity) false else it.showActivityEarlierScreen,
+                    activityQueueActive = if (tab != MobileRootTab.Activity) false else it.activityQueueActive,
                     activeDiscussion = null,
                     showPhoneDiscussionSheet = false,
                 )
             }
         } else {
-            _uiState.update { it.copy(activeCompactTab = tab) }
+            _uiState.update {
+                it.copy(
+                    activeCompactTab = tab,
+                    showActivityEarlierScreen = if (tab != MobileRootTab.Activity) false else it.showActivityEarlierScreen,
+                    activityQueueActive = if (tab != MobileRootTab.Activity) false else it.activityQueueActive,
+                )
+            }
         }
         if (tab == MobileRootTab.Chats) {
             maybeMarkSelectedRoomRead()
@@ -1341,12 +1444,25 @@ class AlkemioStore(
         if (section != TabletPrimarySection.Spaces && _uiState.value.dockedSpaceMemoId != null) {
             closeDockedSpaceMemo()
         }
+        // Tablet Spaces rail (§3.2):
+        // - Cold launch (no active Space): opens Switcher.
+        // - From Chats/Activity with active Space: restores that Space (Switcher hidden).
+        // - Already on Spaces with active Space: toggles sidebar-only Switcher keeping current item open!
+        val nextShowTabletSwitcher = when {
+            section != TabletPrimarySection.Spaces -> false
+            _uiState.value.activeSpaceLensId == null -> true
+            prevSection == TabletPrimarySection.Spaces -> !_uiState.value.showTabletSpacesSwitcher
+            else -> false
+        }
         if (prevSection != section && _uiState.value.activeDiscussion != null) {
             releaseActiveRoomInterestAsync()
             _uiState.update {
                 it.copy(
                     showTabletActivityFeed = section == TabletPrimarySection.Activity,
                     showTabletSpaces = section == TabletPrimarySection.Spaces,
+                    showTabletSpacesSwitcher = nextShowTabletSwitcher,
+                    showActivityEarlierScreen = if (section != TabletPrimarySection.Activity) false else it.showActivityEarlierScreen,
+                    activityQueueActive = if (section != TabletPrimarySection.Activity) false else it.activityQueueActive,
                     activeDiscussion = null,
                     showPhoneDiscussionSheet = false,
                 )
@@ -1356,6 +1472,9 @@ class AlkemioStore(
                 it.copy(
                     showTabletActivityFeed = section == TabletPrimarySection.Activity,
                     showTabletSpaces = section == TabletPrimarySection.Spaces,
+                    showTabletSpacesSwitcher = nextShowTabletSwitcher,
+                    showActivityEarlierScreen = if (section != TabletPrimarySection.Activity) false else it.showActivityEarlierScreen,
+                    activityQueueActive = if (section != TabletPrimarySection.Activity) false else it.activityQueueActive,
                 )
             }
         }
@@ -3179,7 +3298,7 @@ class AlkemioStore(
 
     fun loadAlkemioNotifications(reset: Boolean = true) {
         if (_uiState.value.isDemoMode) {
-            val items = DemoFixtureFactory.notifications()
+            val items = _uiState.value.alkemioNotifications.ifEmpty { DemoFixtureFactory.notifications() }
             _uiState.update {
                 it.copy(
                     alkemioNotifications = items,
@@ -3187,6 +3306,7 @@ class AlkemioStore(
                     alkemioNotificationsHasMore = false,
                     isLoadingAlkemioNotifications = false,
                     alkemioNotificationsError = null,
+                    activityStillOpenExpandedOverride = if (reset) null else it.activityStillOpenExpandedOverride,
                 )
             }
             return
@@ -3205,6 +3325,7 @@ class AlkemioStore(
                         alkemioNotificationsEndCursor = page.endCursor,
                         alkemioNotificationsHasMore = page.hasNextPage,
                         isLoadingAlkemioNotifications = false,
+                        activityStillOpenExpandedOverride = if (reset) null else state.activityStillOpenExpandedOverride,
                     )
                 }
                 hydrateActivityBriefingTargets(page.items)
@@ -3228,7 +3349,29 @@ class AlkemioStore(
     fun selectNotification(id: String?, startDwellTimer: Boolean = true) {
         notificationDwellJob?.cancel()
         notificationDwellJob = null
-        _uiState.update { it.copy(selectedNotificationId = id) }
+        _uiState.update { current ->
+            if (id == null) {
+                current.copy(
+                    selectedNotificationId = null,
+                    activityQueueActive = false,
+                )
+            } else {
+                val queue = current.activityBriefing.needsYouQueue
+                val queueIdx = queue.indexOfFirst { it.id == id }
+                if (queueIdx >= 0) {
+                    current.copy(
+                        selectedNotificationId = id,
+                        activityQueueActive = true,
+                        activityQueueIndex = queueIdx,
+                    )
+                } else {
+                    current.copy(
+                        selectedNotificationId = id,
+                        activityQueueActive = false,
+                    )
+                }
+            }
+        }
         if (id == null || !startDwellTimer) return
 
         val item = _uiState.value.alkemioNotifications.firstOrNull { it.id == id } ?: return
@@ -5922,12 +6065,10 @@ class AlkemioStore(
         }
         if (!shouldTearDown) {
             _uiState.update { st ->
+                val clearingDock = surfaceHolder == MEMO_HOLDER_SPACE_DOCK && st.dockedSpaceMemoId == cleanId
                 st.copy(
-                    dockedSpaceMemoId = if (surfaceHolder == MEMO_HOLDER_SPACE_DOCK && st.dockedSpaceMemoId == cleanId) {
-                        null
-                    } else {
-                        st.dockedSpaceMemoId
-                    },
+                    dockedSpaceMemoId = if (clearingDock) null else st.dockedSpaceMemoId,
+                    dockedSpaceMemoOwnerId = if (clearingDock) null else st.dockedSpaceMemoOwnerId,
                     activePhoneMemoId = if (surfaceHolder == MEMO_HOLDER_PHONE_OVERLAY && st.activePhoneMemoId == cleanId) {
                         null
                     } else {
@@ -5942,10 +6083,12 @@ class AlkemioStore(
         val session = openMemoSessions.remove(cleanId)
         memoCommandMutexes.remove(cleanId)
         _uiState.update { st ->
+            val clearingDock = st.dockedSpaceMemoId == cleanId
             st.copy(
                 openMemos = st.openMemos - cleanId,
                 activePhoneMemoId = if (st.activePhoneMemoId == cleanId) null else st.activePhoneMemoId,
-                dockedSpaceMemoId = if (st.dockedSpaceMemoId == cleanId) null else st.dockedSpaceMemoId,
+                dockedSpaceMemoId = if (clearingDock) null else st.dockedSpaceMemoId,
+                dockedSpaceMemoOwnerId = if (clearingDock) null else st.dockedSpaceMemoOwnerId,
             )
         }
         maybeMarkSelectedRoomRead()
@@ -7198,6 +7341,20 @@ class AlkemioStore(
         returnTitle: String? = null,
         openSpacesSection: Boolean = true,
     ) {
+        // Re-selecting the already active Space simply dismisses the Switcher without wiping post/review/scroll state (Opus #11)
+        if (spaceId == _uiState.value.activeSpaceLensId && _uiState.value.activeSpaceDetail != null) {
+            _uiState.update {
+                it.copy(
+                    activeCompactTab = if (openSpacesSection) MobileRootTab.Spaces else it.activeCompactTab,
+                    showTabletSpaces = if (openSpacesSection) true else it.showTabletSpaces,
+                    showTabletSpacesSwitcher = false,
+                    showTabletActivityFeed = if (openSpacesSection) false else it.showTabletActivityFeed,
+                    showActivityEarlierScreen = if (openSpacesSection) false else it.showActivityEarlierScreen,
+                    activityQueueActive = if (openSpacesSection) false else it.activityQueueActive,
+                )
+            }
+            return
+        }
         if (_uiState.value.dockedSpaceMemoId != null) {
             closeDockedSpaceMemo()
         }
@@ -7216,10 +7373,14 @@ class AlkemioStore(
             it.copy(
                 activeCompactTab = if (openSpacesSection) MobileRootTab.Spaces else it.activeCompactTab,
                 showTabletSpaces = if (openSpacesSection) true else it.showTabletSpaces,
+                showTabletSpacesSwitcher = false,
                 showTabletActivityFeed = if (openSpacesSection) false else it.showTabletActivityFeed,
+                showActivityEarlierScreen = if (openSpacesSection) false else it.showActivityEarlierScreen,
+                activityQueueActive = if (openSpacesSection) false else it.activityQueueActive,
                 activeSpaceLensId = spaceId,
                 activeSpaceScope = SpaceScope.ALL,
                 activeSpaceStageId = null,
+                spacesNeedsYouExpanded = false,
                 activeSpacePost = null,
                 reviewModeActive = false,
                 reviewModeResponses = emptyList(),
@@ -7620,9 +7781,48 @@ class AlkemioStore(
         }
     }
 
+    fun setTabletSpacesSwitcherVisible(visible: Boolean) {
+        _uiState.update { it.copy(showTabletSpacesSwitcher = visible) }
+    }
+
+    fun setSpacesNeedsYouExpanded(expanded: Boolean) {
+        _uiState.update { it.copy(spacesNeedsYouExpanded = expanded) }
+    }
+
+    fun toggleReviewParentExpanded(postId: String) {
+        _uiState.update { st ->
+            val next = if (postId in st.expandedReviewParentPostIds) {
+                st.expandedReviewParentPostIds - postId
+            } else {
+                st.expandedReviewParentPostIds + postId
+            }
+            st.copy(expandedReviewParentPostIds = next)
+        }
+    }
+
+    fun updateActivitySearchQuery(query: String) {
+        _uiState.update { it.copy(activitySearchQuery = query) }
+    }
+
+    fun toggleActivityStillOpenExpanded() {
+        _uiState.update { st ->
+            val current = st.isActivityStillOpenExpanded
+            st.copy(activityStillOpenExpandedOverride = !current)
+        }
+    }
+
+    fun setActivityEarlierScreenVisible(visible: Boolean) {
+        _uiState.update { it.copy(showActivityEarlierScreen = visible) }
+    }
+
     fun selectReviewResponse(index: Int) {
         val responses = _uiState.value.reviewModeResponses
         if (index !in responses.indices) return
+        val wasDiscussionOpen = _uiState.value.activeDiscussion != null &&
+            _uiState.value.activeDiscussion?.ownerTag != "updates"
+        val prevOpenPhoneSheet = _uiState.value.showPhoneDiscussionSheet
+        val targetResp = responses[index]
+        val nextRoom = targetResp.room ?: _uiState.value.activeSpacePost?.room
         if (_uiState.value.activeDiscussion?.ownerTag == "response") {
             releaseActiveRoomInterestAsync()
         }
@@ -7630,6 +7830,18 @@ class AlkemioStore(
             it.copy(
                 activeResponseIndex = index,
                 activeDiscussion = if (it.activeDiscussion?.ownerTag == "response") null else it.activeDiscussion,
+            )
+        }
+        // In Review Mode, Discussion follows each selected response cleanly (§3.2).
+        if (wasDiscussionOpen && nextRoom != null) {
+            openDiscussionRoom(
+                roomId = nextRoom.id,
+                kind = nextRoom.kind,
+                title = targetResp.title,
+                canSend = nextRoom.canCreateMessage,
+                canReact = nextRoom.canReact,
+                openPhoneSheet = prevOpenPhoneSheet,
+                ownerTag = "response",
             )
         }
     }
@@ -7907,9 +8119,16 @@ class AlkemioStore(
         }
     }
 
+    fun clearDiscussionQuote() {
+        _uiState.update { st ->
+            val cur = st.activeDiscussion ?: return@update st
+            st.copy(activeDiscussion = cur.copy(quotedExcerpt = null))
+        }
+    }
+
     /**
-     * Pre-fills a Markdown blockquote into the attached Discussion composer and ensures
-     * the Discussion drawer/sheet is open for the post or document.
+     * Attaches a removable 1-line quote chip to the Discussion composer (never raw `> text`
+     * dumped into the input field, §3.1 #9) and ensures the Discussion panel/sheet is open.
      */
     fun quoteInDiscussion(
         excerpt: String,
@@ -7918,16 +8137,15 @@ class AlkemioStore(
         title: String = ClarityStrings.spacesDiscussion,
         openPhoneSheet: Boolean = true,
     ) {
-        val trimmed = excerpt.trim().take(280)
+        val trimmed = excerpt.trim().replace(Regex("\\s+"), " ").take(280)
         if (trimmed.isEmpty()) return
-        val quoted = trimmed.lines().joinToString("\n") { "> $it" } + "\n\n"
         val current = _uiState.value.activeDiscussion
         if (current != null && (roomId == null || current.roomId == roomId)) {
-            val nextText = if (current.composerText.isBlank()) quoted else "${current.composerText.trimEnd()}\n$quoted"
             _uiState.update {
                 it.copy(
-                    activeDiscussion = current.copy(composerText = nextText),
+                    activeDiscussion = current.copy(quotedExcerpt = trimmed),
                     showPhoneDiscussionSheet = if (openPhoneSheet) true else it.showPhoneDiscussionSheet,
+                    phoneDiscussionDetentIndex = if (openPhoneSheet && it.phoneDiscussionDetentIndex == 0) 1 else it.phoneDiscussionDetentIndex,
                 )
             }
         } else if (!roomId.isNullOrBlank()) {
@@ -7938,14 +8156,22 @@ class AlkemioStore(
                 openPhoneSheet = openPhoneSheet,
                 ownerTag = "post",
             )
-            updateDiscussionComposerText(quoted)
+            _uiState.update { st ->
+                val cur = st.activeDiscussion ?: return@update st
+                st.copy(
+                    activeDiscussion = cur.copy(quotedExcerpt = trimmed),
+                    phoneDiscussionDetentIndex = if (openPhoneSheet) 1 else st.phoneDiscussionDetentIndex,
+                )
+            }
         }
     }
 
     fun sendDiscussionMessage() {
         val disc = _uiState.value.activeDiscussion ?: return
-        val body = disc.composerText.trim()
-        if (body.isEmpty() || disc.isSending) return
+        val rawBody = disc.composerText.trim()
+        val quote = disc.quotedExcerpt?.trim()?.takeIf { it.isNotEmpty() }
+        if (rawBody.isEmpty() || disc.isSending) return
+        val body = if (quote != null) "> $quote\n\n$rawBody" else rawBody
 
         if (_uiState.value.isDemoMode) {
             val syntheticId = "disc-local-${System.currentTimeMillis()}"
@@ -7983,6 +8209,7 @@ class AlkemioStore(
                 st.copy(
                     activeDiscussion = cur.copy(
                         composerText = "",
+                        quotedExcerpt = null,
                         timeline = cur.timeline + synthetic,
                     ),
                 )
@@ -7995,7 +8222,7 @@ class AlkemioStore(
         viewModelScope.launch {
             _uiState.update { st ->
                 val cur = st.activeDiscussion ?: return@update st
-                st.copy(activeDiscussion = cur.copy(isSending = true, composerText = ""))
+                st.copy(activeDiscussion = cur.copy(isSending = true, composerText = "", quotedExcerpt = null))
             }
             val result = withContext(ioDispatcher) {
                 runCatching { gw.sendTextMessage(roomUuid = disc.roomId, plain = body) }
@@ -8015,7 +8242,8 @@ class AlkemioStore(
                     st.copy(
                         activeDiscussion = cur.copy(
                             isSending = false,
-                            composerText = if (cur.composerText.isBlank()) body else cur.composerText,
+                            composerText = if (cur.composerText.isBlank()) rawBody else cur.composerText,
+                            quotedExcerpt = cur.quotedExcerpt ?: quote,
                             errorMessage = UserFacingError.message(err),
                         ),
                     )
@@ -8207,6 +8435,10 @@ class AlkemioStore(
         }
     }
 
+    fun markBriefingReachedFinishLine(nowMs: Long = System.currentTimeMillis()) {
+        _uiState.update { it.copy(lastBriefingCaughtUpMs = nowMs) }
+    }
+
     fun startActivityQueue() {
         val queue = _uiState.value.activityBriefing.needsYouQueue
         if (queue.isEmpty()) return
@@ -8220,14 +8452,24 @@ class AlkemioStore(
         }
     }
 
+    /**
+     * Advances the Queue Reader anchored on `selectedNotificationId` (Opus B5):
+     * - If the currently viewed item is still in `needsYouQueue`, advances to `idx + 1` (or exits on last item
+     *   without touching skipped items).
+     * - If the currently viewed item just left `needsYouQueue` (e.g. user voted or accepted an invitation),
+     *   lands on the item that shifted into `activityQueueIndex` so the next item is NEVER skipped,
+     *   or exits cleanly if no subsequent item remains.
+     */
     fun nextActivityQueueItem() {
-        val queue = _uiState.value.activityBriefing.needsYouQueue
+        val st = _uiState.value
+        val queue = st.activityBriefing.needsYouQueue
         if (queue.isEmpty()) {
             exitActivityQueue()
             return
         }
-        val nextIdx = _uiState.value.activityQueueIndex + 1
-        if (nextIdx >= queue.size) {
+        val selectedIdx = st.selectedNotificationId?.let { id -> queue.indexOfFirst { it.id == id } } ?: -1
+        val nextIdx = if (selectedIdx >= 0) selectedIdx + 1 else st.activityQueueIndex
+        if (nextIdx !in queue.indices) {
             exitActivityQueue()
         } else {
             _uiState.update {
@@ -8240,32 +8482,52 @@ class AlkemioStore(
         }
     }
 
+    /**
+     * Single Queue Reader button handler (`Next` -> `Done` on last item, §3.4 & Opus B5):
+     * Never marks skipped items read on the server; exits cleanly on `Done` even after resolving
+     * the final item.
+     */
+    fun stepActivityQueue() {
+        if (_uiState.value.isOnLastActivityQueueItem) {
+            exitActivityQueue()
+        } else {
+            nextActivityQueueItem()
+        }
+    }
+
     fun completeCurrentActivityQueueItem() {
-        val current = _uiState.value.activeActivityQueueItem ?: return
+        val st = _uiState.value
+        val queue = st.activityBriefing.needsYouQueue
+        // Anchor strictly to `selectedNotificationId` so resolving an item never marks a skipped item read!
+        val current = st.selectedNotificationId?.let { id -> queue.firstOrNull { it.id == id } }
+        if (current == null) {
+            nextActivityQueueItem()
+            return
+        }
+        val currentIdx = queue.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
         markAlkemioNotificationRead(current.id)
-        _uiState.update { st ->
-            val nextCompleted = st.completedActivityQueueIds + current.id
+        _uiState.update { cur ->
+            val nextCompleted = cur.completedActivityQueueIds + current.id
             val remaining = classifyActivityBriefing(
-                items = st.filteredAlkemioNotifications,
-                respondedRequestIds = st.respondedRequestIds,
+                items = cur.filteredAlkemioNotifications,
+                respondedRequestIds = cur.respondedRequestIds,
                 completedQueueIds = nextCompleted,
-                votedPollPostIds = st.activityPollsByPostId
+                votedPollPostIds = cur.activityPollsByPostId
                     .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
                     .keys,
             ).needsYouQueue
-            if (remaining.isEmpty()) {
-                st.copy(
+            if (remaining.isEmpty() || currentIdx >= remaining.size) {
+                cur.copy(
                     completedActivityQueueIds = nextCompleted,
                     activityQueueActive = false,
                     activityQueueIndex = 0,
                 )
             } else {
-                val nextIdx = st.activityQueueIndex.coerceIn(0, remaining.lastIndex)
-                st.copy(
+                cur.copy(
                     completedActivityQueueIds = nextCompleted,
                     activityQueueActive = true,
-                    activityQueueIndex = nextIdx,
-                    selectedNotificationId = remaining[nextIdx].id,
+                    activityQueueIndex = currentIdx,
+                    selectedNotificationId = remaining[currentIdx].id,
                 )
             }
         }
@@ -8349,23 +8611,22 @@ class AlkemioStore(
     }
 
     /**
-     * Opens a Memo inside the Tablet Space Workbench split pane (`WP-M7-1d`), sharing the
-     * native Yjs Memo session via ref-counted surface holders and closing any competing
-     * right-hand Discussion column.
+     * Opens a Memo inside the Tablet Space Workbench split pane (`WP-M7-1d` / `WP-M7-1e`),
+     * sharing the native Yjs Memo session via ref-counted surface holders.
+     * Per `docs/SPACES-UX-CONCEPT.md` §2: docking a Memo NEVER closes an open Discussion;
+     * active thread, open/closed state, and draft are preserved across docking and resize!
      */
     fun dockSpaceMemo(
         documentId: String,
         title: String,
         browserUrl: String? = null,
+        ownerPostId: String? = null,
     ) {
         val cleanId = documentId.trim()
         if (cleanId.isEmpty()) return
         val prevDocked = _uiState.value.dockedSpaceMemoId
         if (prevDocked != null && prevDocked != cleanId) {
             closeMemoDocument(prevDocked, surfaceHolder = MEMO_HOLDER_SPACE_DOCK)
-        }
-        if (_uiState.value.activeDiscussion != null && _uiState.value.activeDiscussion?.ownerTag != "updates") {
-            closeDiscussionRoom()
         }
         val opened = openMemoDocument(
             documentId = cleanId,
@@ -8375,7 +8636,36 @@ class AlkemioStore(
             surfaceHolder = MEMO_HOLDER_SPACE_DOCK,
         )
         if (opened && _uiState.value.openMemos.containsKey(cleanId)) {
-            _uiState.update { it.copy(dockedSpaceMemoId = cleanId) }
+            val resolvedOwner = ownerPostId
+                ?: _uiState.value.activeSpacePost?.id
+                ?: _uiState.value.spacePosts.firstOrNull { it.document?.id == cleanId }?.id
+            _uiState.update {
+                it.copy(
+                    dockedSpaceMemoId = cleanId,
+                    dockedSpaceMemoOwnerId = resolvedOwner,
+                )
+            }
+        }
+    }
+
+    /**
+     * Toggles docking for a Memo attachment card (`Open beside` / `Showing beside ✓`, §2).
+     */
+    fun toggleDockSpaceMemo(
+        documentId: String,
+        title: String,
+        browserUrl: String? = null,
+        ownerPostId: String? = null,
+    ) {
+        if (_uiState.value.dockedSpaceMemoId == documentId.trim()) {
+            closeDockedSpaceMemo()
+        } else {
+            dockSpaceMemo(
+                documentId = documentId,
+                title = title,
+                browserUrl = browserUrl,
+                ownerPostId = ownerPostId,
+            )
         }
     }
 
@@ -8401,7 +8691,7 @@ class AlkemioStore(
             holders.add(handoverToken)
             holders.remove(MEMO_HOLDER_SPACE_DOCK)
         }
-        _uiState.update { it.copy(dockedSpaceMemoId = null) }
+        _uiState.update { it.copy(dockedSpaceMemoId = null, dockedSpaceMemoOwnerId = null) }
         return handoverToken
     }
 
@@ -8445,6 +8735,7 @@ class AlkemioStore(
         _uiState.update {
             it.copy(
                 dockedSpaceMemoId = null,
+                dockedSpaceMemoOwnerId = null,
                 activePhoneMemoId = dockedId,
             )
         }

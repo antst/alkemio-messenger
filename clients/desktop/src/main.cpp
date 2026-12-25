@@ -98,7 +98,9 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("spaces-lens-outline") ||
                             scene == QLatin1String("spaces-poll-quote") ||
                             scene == QLatin1String("spaces-review-mode") ||
+                            scene == QLatin1String("spaces-sidebar-switcher") ||
                             scene == QLatin1String("activity-briefing") ||
+                            scene == QLatin1String("activity-briefing-expanded") ||
                             scene == QLatin1String("activity-office-pdf") ||
                             scene == QLatin1String("activity-office-detail") ||
                             scene == QLatin1String("activity-grouped-collapsed") ||

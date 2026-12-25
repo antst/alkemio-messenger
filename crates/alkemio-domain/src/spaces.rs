@@ -314,6 +314,32 @@ pub struct PollOptionItem {
     pub mine: bool,
 }
 
+/// Mirrors `server-go`'s `PollDocument.ResultsVisible` (`internal/app/post_content.go:73,131`):
+/// missing/unspecified defaults to `Visible`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PollResultsVisibility {
+    #[default]
+    Visible,
+    TotalOnly,
+    Hidden,
+}
+
+impl PollResultsVisibility {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "hidden" => Self::Hidden,
+            "total-only" | "total_only" => Self::TotalOnly,
+            _ => Self::Visible,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollContentView {
     pub question: String,
@@ -326,6 +352,60 @@ pub struct PollContentView {
     pub min_choices: u32,
     /// Maximum selectable options (`0` means unlimited).
     pub max_choices: u32,
+    /// Mirrors `server-go`'s `PollDocument.ResultsVisible` (`Visible` by default when omitted).
+    #[serde(default)]
+    pub results_visibility: PollResultsVisibility,
+}
+
+/// Returns `true` when per-option poll counts/percentages should be displayed, matching
+/// `server-go`'s `PollResults` (`internal/app/post_content.go:98-126`): requires the server to
+/// have supplied option counts (`has_option_counts`) AND either `Visible` or `has_voted`.
+pub fn should_show_poll_results(
+    has_voted: bool,
+    results_visibility: PollResultsVisibility,
+    has_option_counts: bool,
+) -> bool {
+    has_option_counts && (results_visibility == PollResultsVisibility::Visible || has_voted)
+}
+
+/// Returns `true` when the poll's total voter count should be displayed, matching `server-go`'s
+/// `PollResults`: shown whenever the server sent a total and visibility is not `Hidden` (or the
+/// user has voted).
+pub fn should_show_poll_total(
+    has_voted: bool,
+    results_visibility: PollResultsVisibility,
+    has_total: bool,
+) -> bool {
+    has_total && (results_visibility != PollResultsVisibility::Hidden || has_voted)
+}
+
+/// Responsive 4-tier layout mode for a docked Memo alongside its owning object and Discussion
+/// (`docs/SPACES-UX-CONCEPT.md` §2, measured in logical window content width before subtracting
+/// the rail and sidebar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockedMemoLayoutMode {
+    /// `>= 1640`: Rail + working-list sidebar + full reference + Memo + side-by-side Discussion.
+    FullWorkbench,
+    /// `1340..=1639`: Rail + full reference + Memo + side-by-side Discussion (sidebar auto-hidden).
+    AutoHideSidebar,
+    /// `1000..=1339`: Rail + 1-line reference strip + Memo + side-by-side Discussion (sidebar hidden).
+    ReferenceStripSideDiscussion,
+    /// `< 1000`: Rail + 1-line reference strip + Memo + attached Discussion overlay drawer.
+    ReferenceStripOverlayDrawer,
+}
+
+/// Resolves the canonical 4-tier docked Memo layout mode from logical window content width.
+pub fn resolve_docked_memo_layout(window_width_logical: u32) -> DockedMemoLayoutMode {
+    if window_width_logical >= 1640 {
+        DockedMemoLayoutMode::FullWorkbench
+    } else if window_width_logical >= 1340 {
+        DockedMemoLayoutMode::AutoHideSidebar
+    } else if window_width_logical >= 1000 {
+        DockedMemoLayoutMode::ReferenceStripSideDiscussion
+    } else {
+        DockedMemoLayoutMode::ReferenceStripOverlayDrawer
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,5 +1005,106 @@ mod tests {
         assert_eq!(out[1].space_title.as_deref(), Some("Coastal"));
         // Whiteboard follows by timestamp
         assert_eq!(out[2].object_id, board_id);
+    }
+
+    #[test]
+    fn docked_memo_breakpoints_and_poll_result_visibility_match_spec() {
+        assert_eq!(
+            resolve_docked_memo_layout(1640),
+            DockedMemoLayoutMode::FullWorkbench
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1639),
+            DockedMemoLayoutMode::AutoHideSidebar
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1340),
+            DockedMemoLayoutMode::AutoHideSidebar
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1339),
+            DockedMemoLayoutMode::ReferenceStripSideDiscussion
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1000),
+            DockedMemoLayoutMode::ReferenceStripSideDiscussion
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(999),
+            DockedMemoLayoutMode::ReferenceStripOverlayDrawer
+        );
+
+        assert_eq!(
+            PollResultsVisibility::from_wire(None),
+            PollResultsVisibility::Visible
+        );
+        assert_eq!(
+            PollResultsVisibility::from_wire(Some("total-only")),
+            PollResultsVisibility::TotalOnly
+        );
+        assert_eq!(
+            PollResultsVisibility::from_wire(Some("hidden")),
+            PollResultsVisibility::Hidden
+        );
+
+        // Matches server-go PollResults: Visible shows counts when present; TotalOnly shows total
+        // before vote & option counts after vote; Hidden hides both until vote (never draws empty
+        // counts when server omits them).
+        assert!(should_show_poll_results(
+            false,
+            PollResultsVisibility::Visible,
+            true
+        ));
+        assert!(!should_show_poll_results(
+            false,
+            PollResultsVisibility::Visible,
+            false
+        ));
+        assert!(!should_show_poll_results(
+            false,
+            PollResultsVisibility::TotalOnly,
+            true
+        ));
+        assert!(should_show_poll_results(
+            true,
+            PollResultsVisibility::TotalOnly,
+            true
+        ));
+        assert!(!should_show_poll_results(
+            false,
+            PollResultsVisibility::Hidden,
+            true
+        ));
+        assert!(!should_show_poll_results(
+            true,
+            PollResultsVisibility::Hidden,
+            false
+        ));
+        assert!(should_show_poll_results(
+            true,
+            PollResultsVisibility::Hidden,
+            true
+        ));
+
+        assert!(should_show_poll_total(
+            false,
+            PollResultsVisibility::Visible,
+            true
+        ));
+        assert!(should_show_poll_total(
+            false,
+            PollResultsVisibility::TotalOnly,
+            true
+        ));
+        assert!(!should_show_poll_total(
+            false,
+            PollResultsVisibility::Hidden,
+            true
+        ));
+        assert!(should_show_poll_total(
+            true,
+            PollResultsVisibility::Hidden,
+            true
+        ));
     }
 }

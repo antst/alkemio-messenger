@@ -1,10 +1,11 @@
 import AlkemioFFI
 import Foundation
 
-/// Scope filter pills inside a Space Lens Working List (`WP-M7-1b` / `WP-M7-1c`).
+/// Scope filter pills inside a Space Lens Working List (`WP-M7-1e`, §3).
+/// Note: `Needs you (n)` is rendered as a dedicated deduplicated band above `This stage`,
+/// never as a scope chip.
 public enum SpaceWorkingScope: String, CaseIterable, Identifiable, Sendable {
     case all
-    case needsYou
     case posts
     case docs
     case updates
@@ -14,7 +15,6 @@ public enum SpaceWorkingScope: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .all: return ClarityStrings.spacesScopeAll
-        case .needsYou: return ClarityStrings.spacesScopeNeedsYou
         case .posts: return ClarityStrings.spacesScopePosts
         case .docs: return ClarityStrings.spacesScopeDocs
         case .updates: return ClarityStrings.spacesScopeUpdates
@@ -156,8 +156,85 @@ public struct SpacePollSelectionState: Equatable, Sendable {
     }
 }
 
-/// Pure, unit-testable formatter for Rust-grouped Activity Briefing cards (`WP-M7-1d`).
+/// Pure, unit-testable formatter for Rust-grouped Activity Briefing cards (`WP-M7-1d` / `WP-M7-1e`).
 public enum ActivityBriefingGroupFormatter {
+    /// Subject-first work title for Line 1 of a collapsed Activity card (`§3.4`).
+    public static func workTitle(for group: FfiActivityBriefingGroup, fallbackTitle: String? = nil) -> String {
+        if let t = group.targetTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        if let f = fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !f.isEmpty {
+            return f
+        }
+        return ClarityStrings.navActivity
+    }
+
+    /// Subject-first reason / excerpt for Line 2 of a collapsed Activity card (`§3.4`).
+    /// Follows Rust `reasonKind` priority: mention -> reply -> commentsOnResponse -> latestUpdate.
+    public static func reasonText(for group: FfiActivityBriefingGroup, fallbackBody: String? = nil) -> String {
+        let actor = (group.reasonActor?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? group.actorNames.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            ?? "Someone"
+        let excerpt = (group.reasonExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? (fallbackBody?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? ""
+
+        switch group.reasonKind {
+        case .mention:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupReasonMentioned,
+                ["actor": actor, "excerpt": excerpt]
+            )
+        case .reply:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupReasonReplied,
+                ["actor": actor, "excerpt": excerpt]
+            )
+        case .commentsOnResponse:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupReasonCommentsOnResponse,
+                ["count": "\(group.totalCount)"]
+            )
+        case .latestUpdate, .none:
+            if !excerpt.isEmpty {
+                return ClarityStrings.format(
+                    ClarityStrings.activityGroupReasonLatest,
+                    ["actor": actor, "excerpt": excerpt]
+                )
+            }
+            return actor
+        }
+    }
+
+    /// Quiet header subtitle: `"Since yesterday · 1 Space"` / `"Since yesterday · N Spaces"` (`§3.4`).
+    public static func sinceSubtitle(
+        distinctSpaceCount: UInt32,
+        sinceLabel: String = ClarityStrings.activitySinceYesterday
+    ) -> String {
+        if distinctSpaceCount == 1 {
+            return ClarityStrings.format(
+                ClarityStrings.activitySinceSpacesOne,
+                ["since": sinceLabel]
+            )
+        }
+        return ClarityStrings.format(
+            ClarityStrings.activitySinceSpacesMany,
+            ["since": sinceLabel, "count": "\(distinctSpaceCount)"]
+        )
+    }
+
+    /// Primary navigation CTA label: `"Open in <Space>"` when real Space name is known,
+    /// `"Open in Space"` when unknown — NEVER generic `"Spaces"`.
+    public static func openInSpaceLabel(spaceName: String?) -> String {
+        if let name = spaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return ClarityStrings.format(ClarityStrings.activityOpenInNamedSpace, ["space": name])
+        }
+        return ClarityStrings.spacesOpenInSpace
+    }
+
     public static func summary(for group: FfiActivityBriefingGroup) -> String {
         let count = "\(group.totalCount)"
         let target = (group.targetTitle?.isEmpty == false ? group.targetTitle : nil)
@@ -212,6 +289,7 @@ public struct ActivityBriefingSectioning: Equatable, Sendable {
     public let movedGroups: [FfiActivityBriefingGroup]
     public let stillOpenGroups: [FfiActivityBriefingGroup]
     public let earlierGroups: [FfiActivityBriefingGroup]
+    public let summary: FfiActivityBriefingSummary
 
     public init(
         items: [FfiAlkemioNotificationItem],
@@ -273,6 +351,12 @@ public struct ActivityBriefingSectioning: Equatable, Sendable {
         self.movedGroups = mvGroups
         self.stillOpenGroups = soGroups
         self.earlierGroups = erGroups
+        self.summary = summarizeActivityBriefing(
+            items: items,
+            answeredRequestIds: answeredArr,
+            votedPollPostIds: votedArr,
+            completedQueueItemIds: completedArr
+        )
     }
 
     /// Returns `(1-based index, total)` if `notificationId` is in the `Needs you` queue.

@@ -3,10 +3,10 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
 
-// Single Space Outline Sheet/Drawer (`ADR-0018`):
-// Holds Description, Subspaces (click switches lens), Stages (skipping hidden),
-// Leads & Members, external `Join video meeting ↗` (NEVER disguised as LiveKit),
-// `Open in browser`, `Pin/Unpin`, and `Join Space` (with `would_join` preview if non-member).
+// Single Space Outline Sheet/Drawer (`docs/SPACES-UX-CONCEPT.md` §3.1 #5):
+// Space structure FIRST (Description, Subspaces, Stages, Leads & Members),
+// then Space actions BELOW structure (`Pin`/`Unpin`, `Join video meeting ↗` external Jitsi,
+// `Open in browser ↗`, and Space DB links).
 Rectangle {
     id: root
     objectName: "spaceOutlineDrawer"
@@ -26,6 +26,28 @@ Rectangle {
     readonly property var spaceLinks: (detail && detail.links) ? detail.links : []
     readonly property var leads: (detail && detail.leads) ? detail.leads : []
     readonly property var members: (appController && appController.spaceMembers) ? appController.spaceMembers : []
+    // ui-qa #12: Deduplicate Leads out of the Members list so leads aren't listed twice!
+    readonly property var nonLeadMembers: {
+        const leadIds = ({})
+        const leadNames = ({})
+        for (let i = 0; i < leads.length; ++i) {
+            const l = leads[i]
+            if (l && l.id) leadIds[String(l.id)] = true
+            if (l && l.display_name) leadNames[String(l.display_name).trim().toLowerCase()] = true
+        }
+        const out = []
+        for (let j = 0; j < members.length; ++j) {
+            const m = members[j]
+            const a = (m && m.actor) ? m.actor : ({})
+            const aid = a.id ? String(a.id) : ""
+            const aname = a.display_name ? String(a.display_name).trim().toLowerCase() : ""
+            if ((aid.length > 0 && leadIds[aid]) || (aname.length > 0 && leadNames[aname])) {
+                continue
+            }
+            out.push(m)
+        }
+        return out
+    }
     readonly property var membership: (detail && detail.membership) ? detail.membership : ({})
     readonly property var canMap: (detail && detail.can) ? detail.can : ({})
     readonly property bool canJoinSpace: Boolean(canMap && canMap.join)
@@ -42,7 +64,6 @@ Rectangle {
 
     color: ClarityTokens.surfaceCanvas
 
-    // Left hairline separator
     Rectangle {
         anchors.left: parent.left
         anchors.top: parent.top
@@ -120,7 +141,7 @@ Rectangle {
                 width: parent.width - ClarityTokens.space_s32
                 spacing: ClarityTokens.space_s16
 
-                // Space Name + Description
+                // 1. Space Name + Description
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: ClarityTokens.space_s8
@@ -189,163 +210,7 @@ Rectangle {
                     }
                 }
 
-                // Quick Actions: Pin/Unpin, External Join Video Meeting, Open in Browser
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s8
-
-                    ClarityButton {
-                        objectName: "spaceOutlinePinBtn"
-                        variant: "secondary"
-                        implicitHeight: 32
-                        iconSource: root.isPinned ? ClarityIcons.actionUnpin : ClarityIcons.actionPin
-                        text: root.isPinned ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin
-                        onClicked: if (root.appController && root.spaceId.length > 0) {
-                            root.appController.pinSpace(root.spaceId, !root.isPinned)
-                        }
-                    }
-
-                    // External Jitsi meeting link — explicitly external, NEVER disguised as LiveKit!
-                    ClarityButton {
-                        objectName: "spaceOutlineVideoMeetingBtn"
-                        visible: root.videoCallUrl.length > 0
-                        variant: "secondary"
-                        implicitHeight: 32
-                        iconSource: ClarityIcons.messageExternalLink
-                        text: ClarityStrings.spacesJoinVideoMeeting + " ↗"
-                        onClicked: if (root.appController) root.appController.openExternalUrl(root.videoCallUrl)
-                    }
-
-                    ClarityButton {
-                        objectName: "spaceOutlineBrowserBtn"
-                        visible: root.spaceUrl.length > 0
-                        variant: "secondary"
-                        implicitHeight: 32
-                        iconSource: ClarityIcons.messageExternalLink
-                        text: ClarityStrings.spacesOpenInBrowser
-                        onClicked: if (root.appController) root.appController.openExternalUrl(root.spaceUrl)
-                    }
-                }
-
-                // Space DB Links (`Space.links` -> unified `openLink(url)` router!)
-                ColumnLayout {
-                    visible: root.spaceLinks.length > 0
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s4
-
-                    Repeater {
-                        model: root.spaceLinks
-
-                        ClarityButton {
-                            required property var modelData
-                            readonly property string linkUri: modelData.uri ? String(modelData.uri) : (modelData.url ? String(modelData.url) : "")
-                            visible: linkUri.length > 0
-                            Layout.fillWidth: true
-                            variant: "secondary"
-                            alignLeft: true
-                            implicitHeight: 32
-                            iconSource: ClarityIcons.messageLink
-                            text: (modelData.title && String(modelData.title).length > 0) ? String(modelData.title) : linkUri
-                            onClicked: if (root.appController) root.appController.openLink(linkUri)
-                        }
-                    }
-                }
-
-                // Authored Stages (skipping `is_hidden`)
-                ColumnLayout {
-                    visible: root.visibleStages.length > 0
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s8
-
-                    Text {
-                        textFormat: Text.PlainText
-                        text: ClarityStrings.spacesStages.toUpperCase()
-                        color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_caption
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: 0.6
-                    }
-
-                    Repeater {
-                        model: root.visibleStages
-
-                        Rectangle {
-                            required property var modelData
-                            readonly property string stageId: modelData.id ? String(modelData.id) : ""
-                            readonly property bool isCurrent: Boolean(modelData.is_current)
-                            readonly property bool isSelected: root.appController && root.appController.activeSpaceStageId === stageId
-
-                            Layout.fillWidth: true
-                            implicitHeight: stageRow.implicitHeight + ClarityTokens.space_s16
-                            radius: ClarityTokens.radius_r6
-                            color: isSelected ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceRaised
-                            border.width: Clarity.hairline(Screen.devicePixelRatio)
-                            border.color: isSelected ? ClarityTokens.accent : ClarityTokens.separator
-
-                            ColumnLayout {
-                                id: stageRow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: ClarityTokens.space_s8
-                                spacing: ClarityTokens.space_s2
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: ClarityTokens.space_s8
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: modelData.name ? String(modelData.name) : ""
-                                        color: ClarityTokens.textPrimary
-                                        font.pixelSize: ClarityTokens.fontSize_secondary
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Rectangle {
-                                        visible: isCurrent
-                                        radius: ClarityTokens.radius_capsule
-                                        color: ClarityTokens.surfaceSelected
-                                        implicitHeight: 18
-                                        implicitWidth: curTxt.implicitWidth + ClarityTokens.space_s12
-
-                                        Text {
-                                            id: curTxt
-                                            anchors.centerIn: parent
-                                            textFormat: Text.PlainText
-                                            text: ClarityStrings.spacesCurrentStage
-                                            color: ClarityTokens.accent
-                                            font.pixelSize: 10
-                                            font.weight: Font.DemiBold
-                                        }
-                                    }
-                                }
-
-                                Text {
-                                    visible: modelData.description && String(modelData.description).length > 0
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: modelData.description ? String(modelData.description) : ""
-                                    color: ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                    wrapMode: Text.Wrap
-                                }
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController) {
-                                    root.appController.setSpaceStageId(isSelected ? "" : stageId)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Subspaces (clicking switches lens!)
+                // 2. Subspaces (clicking switches lens!)
                 ColumnLayout {
                     visible: root.subspaces.length > 0
                     Layout.fillWidth: true
@@ -414,7 +279,103 @@ Rectangle {
                     }
                 }
 
-                // Leads
+                // 3. Authored Stages (skipping `is_hidden`)
+                ColumnLayout {
+                    visible: root.visibleStages.length > 0
+                    Layout.fillWidth: true
+                    spacing: ClarityTokens.space_s8
+
+                    Text {
+                        textFormat: Text.PlainText
+                        text: ClarityStrings.spacesStages.toUpperCase()
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.6
+                    }
+
+                    Repeater {
+                        model: root.visibleStages
+
+                        Rectangle {
+                            required property var modelData
+                            readonly property string stageId: modelData.id ? String(modelData.id) : ""
+                            readonly property bool isCurrent: Boolean(modelData.is_current)
+                            readonly property bool isSelected: root.appController && root.appController.activeSpaceStageId === stageId
+
+                            Layout.fillWidth: true
+                            implicitHeight: stageRow.implicitHeight + ClarityTokens.space_s16
+                            radius: ClarityTokens.radius_r6
+                            color: isSelected ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: isSelected ? ClarityTokens.accent : ClarityTokens.separator
+
+                            ColumnLayout {
+                                id: stageRow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: ClarityTokens.space_s8
+                                spacing: ClarityTokens.space_s2
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s8
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: modelData.name ? String(modelData.name) : ""
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_secondary
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Rectangle {
+                                        visible: isCurrent
+                                        radius: ClarityTokens.radius_capsule
+                                        color: ClarityTokens.surfaceCanvas
+                                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                        border.color: ClarityTokens.accent
+                                        implicitHeight: 18
+                                        implicitWidth: curTxt.implicitWidth + ClarityTokens.space_s12
+
+                                        Text {
+                                            id: curTxt
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: ClarityStrings.spacesCurrentStage
+                                            color: ClarityTokens.accentText
+                                            font.pixelSize: 10
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    visible: modelData.description && String(modelData.description).length > 0
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: modelData.description ? String(modelData.description) : ""
+                                    color: isSelected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    wrapMode: Text.Wrap
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (root.appController) {
+                                    root.appController.setSpaceStageId(isSelected ? "" : stageId)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Leads
                 ColumnLayout {
                     visible: root.leads.length > 0
                     Layout.fillWidth: true
@@ -456,17 +417,17 @@ Rectangle {
                     }
                 }
 
-                // Members
+                // 5. Members (deduplicated against Leads per ui-qa #12!)
                 ColumnLayout {
-                    visible: root.members.length > 0
+                    visible: root.nonLeadMembers.length > 0
                     Layout.fillWidth: true
                     spacing: ClarityTokens.space_s8
 
                     Text {
                         textFormat: Text.PlainText
-                        text: (root.members.length === 1
+                        text: (root.nonLeadMembers.length === 1
                                ? ClarityStrings.spacesMembersOne
-                               : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: root.members.length })).toUpperCase()
+                               : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: root.nonLeadMembers.length })).toUpperCase()
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.DemiBold
@@ -474,7 +435,7 @@ Rectangle {
                     }
 
                     Repeater {
-                        model: root.members
+                        model: root.nonLeadMembers
 
                         RowLayout {
                             required property var modelData
@@ -514,8 +475,83 @@ Rectangle {
                         Layout.fillWidth: true
                         variant: "secondary"
                         implicitHeight: 32
-                        text: qsTr("Load more")
+                        text: ClarityStrings.feedLoadMore
                         onClicked: if (root.appController) root.appController.loadMoreSpaceMembers()
+                    }
+                }
+
+                // 6. Space Actions BELOW Space structure (`Unpin`/`Pin`, `Join video meeting ↗`, `Open in browser ↗`, DB links)
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                ColumnLayout {
+                    objectName: "spaceOutlineActionsSection"
+                    Layout.fillWidth: true
+                    spacing: ClarityTokens.space_s8
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityButton {
+                            objectName: "spaceOutlinePinBtn"
+                            variant: "secondary"
+                            active: root.isPinned
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.actionPin
+                            text: root.isPinned ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin
+                            onClicked: if (root.appController && root.spaceId.length > 0) {
+                                root.appController.pinSpace(root.spaceId, !root.isPinned)
+                            }
+                        }
+
+                        // External Jitsi meeting link — explicitly external, NEVER disguised as LiveKit!
+                        ClarityButton {
+                            objectName: "spaceOutlineVideoMeetingBtn"
+                            visible: root.videoCallUrl.length > 0
+                            variant: "secondary"
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.messageExternalLink
+                            text: ClarityStrings.spacesJoinVideoMeeting + " ↗"
+                            onClicked: if (root.appController) root.appController.openExternalUrl(root.videoCallUrl)
+                        }
+
+                        ClarityButton {
+                            objectName: "spaceOutlineBrowserBtn"
+                            visible: root.spaceUrl.length > 0
+                            variant: "secondary"
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.messageExternalLink
+                            text: ClarityStrings.spacesOpenInBrowser + " ↗"
+                            onClicked: if (root.appController) root.appController.openExternalUrl(root.spaceUrl)
+                        }
+                    }
+
+                    // Space DB Links (`Space.links` -> unified `openLink(url)` router!)
+                    ColumnLayout {
+                        visible: root.spaceLinks.length > 0
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s4
+
+                        Repeater {
+                            model: root.spaceLinks
+
+                            ClarityButton {
+                                required property var modelData
+                                readonly property string linkUri: modelData.uri ? String(modelData.uri) : (modelData.url ? String(modelData.url) : "")
+                                visible: linkUri.length > 0
+                                Layout.fillWidth: true
+                                variant: "secondary"
+                                alignLeft: true
+                                implicitHeight: 32
+                                iconSource: ClarityIcons.messageLink
+                                text: (modelData.title && String(modelData.title).length > 0) ? String(modelData.title) : linkUri
+                                onClicked: if (root.appController) root.appController.openLink(linkUri)
+                            }
+                        }
                     }
                 }
             }

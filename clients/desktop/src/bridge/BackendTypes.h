@@ -328,6 +328,7 @@ struct AlkemioNotificationItemDto {
     QString targetRoomId;
     QString targetMessageId;
     QString targetSpaceId;
+    QString targetSpaceName;
     QString targetPostId;
     QString targetRequestId;
     bool hasInvitationAction = false;
@@ -982,14 +983,28 @@ struct CallSessionDto {
     ScreenShareCapabilitiesDto capabilities;
 };
 
+struct ActivityBriefingSummaryDto {
+    int needsYouBadgeCount = 0;
+    int movedCount = 0;
+    int stillOpenCount = 0;
+    int earlierCount = 0;
+    int distinctSpaceCount = 0;
+    bool stillOpenExpandedByDefault = false;
+};
+
 struct ActivityBriefingGroupDto {
     QString groupId;
     QString section; // "needs_you" | "moved" | "still_open" | "earlier"
     QString primaryItemId;
     QStringList itemIds;
+    QString targetSpaceId;
+    QString targetSpaceName;
     QString targetPostId;
     QString targetTitle;
     QStringList actorNames;
+    QString reasonKind; // "mention" | "reply" | "comments_on_response" | "latest_update"
+    QString reasonActor;
+    QString reasonExcerpt;
     int totalCount = 0;
     int unreadCount = 0;
     std::int64_t latestCreatedAtMs = 0;

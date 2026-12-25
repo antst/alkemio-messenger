@@ -2230,17 +2230,666 @@ final class WPM7SpacesTests: XCTestCase {
     }
 
     @MainActor
-    func testDockingSpaceMemoClosesActiveSpaceDiscussion() async {
+    func testDockingSpaceMemoPreservesOpenSpaceDiscussion() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
         store.spaceDiscussion = SpaceDiscussionContext(
             roomId: "room-comments-1",
             roomKind: .comments,
-            title: "Comments"
+            title: "Comments",
+            draftText: "Keep my draft!"
         )
         store.dockSpaceMemo(documentId: "memo-split", title: "Notes")
         await Task.yield()
         XCTAssertEqual(store.dockedSpaceMemoId, "memo-split")
+        XCTAssertEqual(store.spaceDiscussion?.roomId, "room-comments-1")
+        XCTAssertEqual(store.spaceDiscussion?.draftText, "Keep my draft!")
+    }
+
+    // MARK: - WP-M7-1e UX Alignment Tests
+
+    func testSubjectFirstActivityGroupFormattingAndOpenInSpaceLabels() {
+        let mentionGroup = FfiActivityBriefingGroup(
+            groupId: "g-1",
+            section: .needsYou,
+            primaryItemId: "n-2",
+            itemIds: ["n-1", "n-2", "n-3"],
+            targetPostId: "post-1",
+            targetTitle: "Watershed Proposal",
+            actorNames: ["Elena Novak", "Liam Brooks", "Nora Chen"],
+            totalCount: 3,
+            unreadCount: 3,
+            latestCreatedAtMs: 1_760_000_000_000,
+            isGrouped: true,
+            targetSpaceId: "space-1",
+            targetSpaceName: "Climate Resilience Lab",
+            reasonKind: .mention,
+            reasonActor: "Liam Brooks",
+            reasonExcerpt: "Could we confirm the telemetry cap?"
+        )
+        XCTAssertEqual(ActivityBriefingGroupFormatter.workTitle(for: mentionGroup), "Watershed Proposal")
+        XCTAssertEqual(
+            ActivityBriefingGroupFormatter.reasonText(for: mentionGroup),
+            "Liam Brooks mentioned you: \"Could we confirm the telemetry cap?\""
+        )
+        XCTAssertEqual(ActivityBriefingGroupFormatter.sinceSubtitle(distinctSpaceCount: 1), "Since yesterday · 1 Space")
+        XCTAssertEqual(ActivityBriefingGroupFormatter.sinceSubtitle(distinctSpaceCount: 4), "Since yesterday · 4 Spaces")
+        XCTAssertEqual(
+            ActivityBriefingGroupFormatter.openInSpaceLabel(spaceName: "Climate Resilience Lab"),
+            "Open in Climate Resilience Lab"
+        )
+        XCTAssertEqual(
+            ActivityBriefingGroupFormatter.openInSpaceLabel(spaceName: nil),
+            ClarityStrings.spacesOpenInSpace
+        )
+    }
+
+    @MainActor
+    func testActivityNeedsYouBadgeCountAndStillOpenAutoExpand() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        // 3 grouped `Needs you` items -> badge counts each item once (3), and Still open collapses.
+        let n1 = makeNotification(
+            id: "n-1", category: "COMMENT", kind: "MENTION",
+            title: "Watershed Proposal", body: "Mentioned you", actorName: "Elena Novak",
+            isRead: false, spaceId: "space-1", postId: "post-1", briefingSection: .needsYou
+        )
+        let n2 = makeNotification(
+            id: "n-2", category: "COMMENT", kind: "REPLY",
+            title: "Watershed Proposal", body: "Replied to you", actorName: "Liam Brooks",
+            isRead: false, spaceId: "space-1", postId: "post-1", briefingSection: .needsYou
+        )
+        let stillOpen = makeNotification(
+            id: "n-so", category: "POLL", kind: "POLL_OPEN",
+            title: "Pilot Poll", body: "Still open", actorName: "Nora Chen",
+            isRead: true, spaceId: "space-2", postId: "post-2", briefingSection: .stillOpen
+        )
+        store.alkemioNotifications = [n1, n2, stillOpen]
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 2)
+
+        let briefingWithNeeds = ActivityBriefingSectioning(items: store.alkemioNotifications)
+        XCTAssertFalse(briefingWithNeeds.summary.stillOpenExpandedByDefault)
+
+        // When Needs you + Moved are empty, Still open auto-expands by default!
+        let briefingOnlyStillOpen = ActivityBriefingSectioning(items: [stillOpen])
+        XCTAssertTrue(briefingOnlyStillOpen.summary.stillOpenExpandedByDefault)
+    }
+
+    @MainActor
+    func testSpacesRailRetapTogglesSidebarOnlySwitcherKeepingWorkOpen() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.selectNavSection(.spaces)
+        store.activeSpaceLensId = "space-1"
+        store.selectedSpacePostId = "post-1"
+        XCTAssertFalse(store.showSpaceSwitcherSidebar)
+
+        // Clicking Spaces rail while a Space is active toggles sidebar-only Switcher, keeping post open!
+        store.handleSpacesRailTap()
+        XCTAssertTrue(store.showSpaceSwitcherSidebar)
+        XCTAssertEqual(store.activeSpaceLensId, "space-1")
+        XCTAssertEqual(store.selectedSpacePostId, "post-1")
+
+        // Clicking again restores the Working List.
+        store.handleSpacesRailTap()
+        XCTAssertFalse(store.showSpaceSwitcherSidebar)
+
+        // Switching to Chats and back to Spaces restores the active Space without opening Switcher.
+        store.selectNavSection(.chats)
+        store.handleSpacesRailTap()
+        XCTAssertTrue(store.isSpacesSectionActive)
+        XCTAssertFalse(store.showSpaceSwitcherSidebar)
+        XCTAssertEqual(store.activeSpaceLensId, "space-1")
+    }
+
+    @MainActor
+    func testReviewModeSidebarSwapSteppingAndParentStripPersistence() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        let r1 = makeSpacePost(id: "resp-1", title: "North Basin Playbook")
+        let r2 = makeSpacePost(id: "resp-2", title: "East Estuary Playbook")
+        store.reviewModePostId = "callout-1"
+        store.reviewResponses = [r1, r2]
+        store.selectedReviewResponseId = "resp-1"
+
+        XCTAssertTrue(store.stepReviewResponse(delta: 1))
+        XCTAssertEqual(store.selectedReviewResponseId, "resp-2")
+        XCTAssertFalse(store.stepReviewResponse(delta: 1))
+        XCTAssertTrue(store.stepReviewResponse(delta: -1))
+        XCTAssertEqual(store.selectedReviewResponseId, "resp-1")
+
+        XCTAssertFalse(store.isReviewParentExpanded(forCalloutId: "callout-1"))
+        store.setReviewParentExpanded(true, forCalloutId: "callout-1")
+        XCTAssertTrue(store.isReviewParentExpanded(forCalloutId: "callout-1"))
+        XCTAssertFalse(store.isReviewParentExpanded(forCalloutId: "callout-2"))
+    }
+
+    func testFourTierDockedMemoLayoutAndPollResultsVisibilityContracts() {
+        XCTAssertEqual(resolveDockedMemoLayout(windowWidthLogical: 1700), .fullWorkbench)
+        XCTAssertEqual(resolveDockedMemoLayout(windowWidthLogical: 1480), .autoHideSidebar)
+        XCTAssertEqual(resolveDockedMemoLayout(windowWidthLogical: 1280), .referenceStripSideDiscussion)
+        XCTAssertEqual(resolveDockedMemoLayout(windowWidthLogical: 900), .referenceStripOverlayDrawer)
+
+        XCTAssertTrue(shouldShowPollResults(hasVoted: false, resultsVisibility: .visible, hasOptionCounts: true))
+        XCTAssertFalse(shouldShowPollResults(hasVoted: false, resultsVisibility: .totalOnly, hasOptionCounts: true))
+        XCTAssertTrue(shouldShowPollTotal(hasVoted: false, resultsVisibility: .totalOnly, hasTotal: true))
+        XCTAssertFalse(shouldShowPollResults(hasVoted: false, resultsVisibility: .hidden, hasOptionCounts: true))
+        XCTAssertFalse(shouldShowPollTotal(hasVoted: false, resultsVisibility: .hidden, hasTotal: true))
+        XCTAssertTrue(shouldShowPollResults(hasVoted: true, resultsVisibility: .hidden, hasOptionCounts: true))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testCaptureWPM71eVisualQAScreenshots() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_WPM71E_QA"] == "1" else {
+            throw XCTSkip("Set ALKEMIO_CAPTURE_WPM71E_QA=1 to capture WP-M7-1e Visual QA PNGs.")
+        }
+        let outDir = URL(fileURLWithPath: "/tmp/alkemio-wpm71e-apple-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        func captureWindowPNG<V: View>(
+            _ view: V,
+            size: CGSize,
+            appearance: NSAppearance.Name,
+            filename: String
+        ) async throws {
+            let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+            hosting.frame = CGRect(origin: .zero, size: size)
+            let window = NSWindow(
+                contentRect: CGRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = hosting
+            window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+            window.orderFront(nil)
+            hosting.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            hosting.layoutSubtreeIfNeeded()
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                window.orderOut(nil)
+                XCTFail("Failed to allocate bitmap rep for \(filename)")
+                return
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                window.orderOut(nil)
+                XCTFail("Failed to encode PNG for \(filename)")
+                return
+            }
+            try png.write(to: outDir.appendingPathComponent(filename))
+            window.orderOut(nil)
+        }
+
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+        store.sessionState = .signedIn
+        store.syncStatus = .syncing
+        await store.loadSpaces(refreshRemote: true)
+
+        // 1. Calm Finite Activity Briefing (Collapsed & Expanded, Light & Dark) — canonical dashed UUIDs!
+        let uuidSpace1 = "11111111-1111-4111-8111-111111111111"
+        let uuidSpace2 = "22222222-2222-4222-8222-222222222222"
+        let uuidPost1 = "33333333-3333-4333-8333-333333333333"
+        let uuidPost2 = "44444444-4444-4444-8444-444444444444"
+        let uuidReq1 = "55555555-5555-4555-8555-555555555555"
+        let uuidG1 = "aaaa0001-0000-4000-8000-000000000001"
+        let uuidG2 = "aaaa0002-0000-4000-8000-000000000002"
+        let uuidG3 = "aaaa0003-0000-4000-8000-000000000003"
+        let uuidInv = "aaaa0004-0000-4000-8000-000000000004"
+        let uuidSo = "aaaa0005-0000-4000-8000-000000000005"
+        let uuidEr = "aaaa0006-0000-4000-8000-000000000006"
+
+        let g1 = FfiAlkemioNotificationItem(
+            id: uuidG1, category: "COMMENT", kind: "MENTION",
+            title: "Watershed Proposal",
+            body: "Could we confirm the North River telemetry cap before Friday?",
+            actorName: "Liam Brooks", actorAvatarMxc: nil, actorAvatarMonogram: "LB",
+            actorAvatarColorIndex: 3, isRead: false, createdAtMs: 1_760_000_300_000,
+            browserUrl: "https://alkem.io/hub/climate-lab/posts/post-poll",
+            documentTarget: nil, targetRoomId: "room-comments-1", targetMessageId: "evt-1",
+            targetSpaceId: uuidSpace1, targetSpaceName: "Climate Resilience Lab", targetPostId: uuidPost1, targetRequestId: nil,
+            invitationAction: nil, briefingSection: .needsYou
+        )
+        let g2 = FfiAlkemioNotificationItem(
+            id: uuidG2, category: "COMMENT", kind: "MENTION",
+            title: "Watershed Proposal",
+            body: "Updated the sensor budget table and Q4 telemetry timeline.",
+            actorName: "Elena Novak", actorAvatarMxc: nil, actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 2, isRead: false, createdAtMs: 1_760_000_200_000,
+            browserUrl: "https://alkem.io/hub/climate-lab/posts/post-poll",
+            documentTarget: nil, targetRoomId: "room-comments-1", targetMessageId: "evt-2",
+            targetSpaceId: uuidSpace1, targetSpaceName: "Climate Resilience Lab", targetPostId: uuidPost1, targetRequestId: nil,
+            invitationAction: nil, briefingSection: .needsYou
+        )
+        let g3 = FfiAlkemioNotificationItem(
+            id: uuidG3, category: "COMMENT", kind: "MENTION",
+            title: "Watershed Proposal",
+            body: "Added October calibration windows for Upper Basin stations.",
+            actorName: "Nora Chen", actorAvatarMxc: nil, actorAvatarMonogram: "NC",
+            actorAvatarColorIndex: 5, isRead: false, createdAtMs: 1_760_000_100_000,
+            browserUrl: "https://alkem.io/hub/climate-lab/posts/post-poll",
+            documentTarget: nil, targetRoomId: "room-comments-1", targetMessageId: "evt-3",
+            targetSpaceId: uuidSpace1, targetSpaceName: "Climate Resilience Lab", targetPostId: uuidPost1, targetRequestId: nil,
+            invitationAction: nil, briefingSection: .needsYou
+        )
+        let inv = FfiAlkemioNotificationItem(
+            id: uuidInv, category: "INVITATION", kind: "INVITATION_RECEIVED",
+            title: "Open Sensor Mesh",
+            body: "Sofia Lind invited you to join Open Sensor Mesh.",
+            actorName: "Sofia Lind", actorAvatarMxc: nil, actorAvatarMonogram: "SL",
+            actorAvatarColorIndex: 1, isRead: false, createdAtMs: 1_760_000_050_000,
+            browserUrl: "https://alkem.io/hub/sensor-mesh",
+            documentTarget: nil, targetRoomId: nil, targetMessageId: nil,
+            targetSpaceId: uuidSpace2, targetSpaceName: "Open Sensor Mesh", targetPostId: nil, targetRequestId: uuidReq1,
+            invitationAction: FfiInvitationAction(requestId: uuidReq1, spaceId: uuidSpace2, acceptEvent: "ACCEPT_INVITATION", rejectEvent: "REJECT_INVITATION"),
+            briefingSection: .needsYou
+        )
+        let stillOpenItem = FfiAlkemioNotificationItem(
+            id: uuidSo, category: "POST", kind: "POLL_OPEN",
+            title: "Autumn Field Kit Checklist",
+            body: "Vote before Thursday afternoon.",
+            actorName: "Elena Novak", actorAvatarMxc: nil, actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 2, isRead: true, createdAtMs: 1_759_900_000_000,
+            browserUrl: "https://alkem.io/hub/climate-lab",
+            documentTarget: nil, targetRoomId: nil, targetMessageId: nil,
+            targetSpaceId: uuidSpace1, targetSpaceName: "Climate Resilience Lab", targetPostId: uuidPost2, targetRequestId: nil,
+            invitationAction: nil, briefingSection: .stillOpen
+        )
+        let earlierItem = FfiAlkemioNotificationItem(
+            id: uuidEr, category: "POST", kind: "POST_CREATED",
+            title: "Summer Hydrology Retrospective",
+            body: "Published final station notes.",
+            actorName: "Liam Brooks", actorAvatarMxc: nil, actorAvatarMonogram: "LB",
+            actorAvatarColorIndex: 3, isRead: true, createdAtMs: 1_759_500_000_000,
+            browserUrl: "https://alkem.io/hub/climate-lab",
+            documentTarget: nil, targetRoomId: nil, targetMessageId: nil,
+            targetSpaceId: uuidSpace1, targetSpaceName: "Climate Resilience Lab", targetPostId: nil, targetRequestId: nil,
+            invitationAction: nil, briefingSection: .earlier
+        )
+        let qaItems = [g1, g2, g3, inv, stillOpenItem, earlierItem]
+        store.alkemioNotificationsLoaderOverride = { _, _ in
+            FfiAlkemioNotificationsPage(items: qaItems, unreadCount: 4, endCursor: nil, hasNextPage: false)
+        }
+        store.alkemioNotifications = qaItems
+        store.alkemioNotificationsUnreadCount = 4
+        store.selectNavSection(.activity)
+        store.selectNotification(uuidG1, startDwellTimer: false)
+
+        let briefing = ActivityBriefingSectioning(items: store.alkemioNotifications)
+        let groupedId = briefing.needsYouGroups.first(where: { $0.isGrouped })?.groupId
+        let desktopSize = CGSize(width: 1280, height: 760)
+
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .aqua,
+            filename: "01-activity-briefing-collapsed-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .darkAqua,
+            filename: "02-activity-briefing-collapsed-dark.png"
+        )
+
+        let expandedIds: Set<String> = groupedId.map { [$0] } ?? []
+        try await captureWindowPNG(
+            MessengerShellView(store: store, initialExpandedActivityGroupIds: expandedIds),
+            size: desktopSize, appearance: .aqua,
+            filename: "03-activity-briefing-expanded-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store, initialExpandedActivityGroupIds: expandedIds),
+            size: desktopSize, appearance: .darkAqua,
+            filename: "04-activity-briefing-expanded-dark.png"
+        )
+
+        // 2. Space Lens (`Needs you` band + `This stage`)
+        await store.selectSpaceLens("space-1", initialPostId: "post-poll")
+        store.showSpaceWelcomeSheet = false
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .aqua,
+            filename: "05-space-lens-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .darkAqua,
+            filename: "06-space-lens-dark.png"
+        )
+
+        // 3. Unified Sidebar-Swap Review Mode + Collapsed Parent Strip + Attached Discussion (4 responses!)
+        if let callout = store.activeSpacePosts.first(where: { $0.responseKind != nil }) {
+            await store.openReviewMode(for: callout)
+        }
+        let resp1 = store.reviewResponses.first ?? makeSpacePost(id: "resp-1", title: "North District Flood SOP Draft")
+        let resp2 = makeSpacePost(id: "resp-2", title: "East Estuary Gauge Calibration")
+        let resp3 = makeSpacePost(id: "resp-3", title: "Highland Reservoir Spillway Protocol")
+        let resp4 = makeSpacePost(id: "resp-4", title: "South Pier Emergency Dispatch")
+        store.reviewResponses = [resp1, resp2, resp3, resp4]
+        store.selectedReviewResponseId = resp1.id
+        store.spaceDiscussion = SpaceDiscussionContext(
+            roomId: "room-review-1",
+            roomKind: .comments,
+            title: resp1.title,
+            items: [
+                FfiTimelineItem(
+                    id: "evt-rev-1",
+                    matrixEventId: "$evt-rev-1",
+                    roomId: "room-review-1",
+                    senderId: "@elena:alkem.io",
+                    senderName: "Elena Novak",
+                    senderAvatarMxc: nil,
+                    senderAvatarMonogram: "EN",
+                    senderAvatarColorIndex: 2,
+                    timestampMs: 1_760_000_200_000,
+                    bodyPlain: "Strong flood-gate trigger thresholds — ready for municipal review.",
+                    bodyHtml: nil,
+                    richBlocks: [],
+                    mentionedUserIds: [],
+                    mentionsRoom: false,
+                    mediaMxcUri: nil,
+                    mediaMimeType: nil,
+                    mediaFilename: nil,
+                    isVoiceNote: false,
+                    isRedacted: false,
+                    isEdited: false,
+                    replyToId: nil,
+                    threadRootId: nil,
+                    threadReplyCount: 0,
+                    reactions: [],
+                    sendState: .sent,
+                    localEchoId: nil,
+                    serverTsObserved: true
+                )
+            ],
+            canSend: true,
+            isLoading: false
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .aqua,
+            filename: "07-review-mode-sidebar-swap-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .darkAqua,
+            filename: "08-review-mode-sidebar-swap-dark.png"
+        )
+
+        // 4. Docked Memo at 1280pt (`1000–1339` tier: 1-line reference strip + Memo + side-by-side Discussion)
+        store.exitReviewMode()
+        store.selectSpacePost("post-poll")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let heading = "Q3 Watershed Field Notes"
+        let body = "Side-by-side working draft docked inside the Climate Resilience Lab workbench."
+        let bullet1 = "• Confirm North River telemetry thresholds with municipal leads"
+        let bullet2 = "• Attach hydrology audit PDF before Friday review"
+        let flowText = "\(heading)\n\(body)\n\(bullet1)\n\(bullet2)"
+        let emptyAttrs = MemoAttributes(
+            level: nil, start: nil, checked: nil, language: nil, src: nil, alt: nil, title: nil,
+            width: nil, height: nil, colspan: nil, rowspan: nil, colwidth: []
+        )
+        let h1Attrs = MemoAttributes(
+            level: 1, start: nil, checked: nil, language: nil, src: nil, alt: nil, title: nil,
+            width: nil, height: nil, colspan: nil, rowspan: nil, colwidth: []
+        )
+        let p0End = UInt32(heading.utf16.count)
+        let p1Start = p0End + 1
+        let p1End = p1Start + UInt32(body.utf16.count)
+        let p2Start = p1End + 1
+        let p2End = p2Start + UInt32(bullet1.utf16.count)
+        let p3Start = p2End + 1
+        let p3End = p3Start + UInt32(bullet2.utf16.count)
+        let flow = MemoFlow(
+            text: flowText,
+            paragraphs: [
+                MemoParagraph(path: [0], kind: .heading, attributes: h1Attrs, start: 0, end: p0End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: heading, marks: [], attachment: nil, attributes: emptyAttrs)]),
+                MemoParagraph(path: [1], kind: .paragraph, attributes: emptyAttrs, start: p1Start, end: p1End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: body, marks: [], attachment: nil, attributes: emptyAttrs)]),
+                MemoParagraph(path: [2], kind: .paragraph, attributes: emptyAttrs, start: p2Start, end: p2End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: bullet1, marks: [], attachment: nil, attributes: emptyAttrs)]),
+                MemoParagraph(path: [3], kind: .paragraph, attributes: emptyAttrs, start: p3Start, end: p3End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: bullet2, marks: [], attachment: nil, attributes: emptyAttrs)]),
+            ]
+        )
+        let liveSnapshot = MemoSnapshot(
+            revision: 3,
+            segments: [.flow(flow: flow)],
+            collaborators: [
+                Collaborator(clientId: 1, name: "Elena Novak", color: "#E2673E", selection: nil),
+                Collaborator(clientId: 2, name: "Liam Brooks", color: "#6D28D9", selection: nil),
+            ],
+            canUndo: true,
+            canRedo: false
+        )
+        let liveStatus = CollabStatus(
+            phase: .live, save: .saved, banner: nil,
+            editable: true, viewOnly: false, hasUnsavedEdits: false, users: 2
+        )
+        let memoMock = DockedMemoSessionMock(documentId: "doc-memo-1e", status: liveStatus, snapshot: liveSnapshot)
+        let memoInfo = FfiDocumentInfo(
+            card: FfiDocumentCard(
+                id: "doc-memo-1e", kind: .memo, title: "Q3 Watershed Field Notes",
+                url: "https://alkem.io/memo/doc-memo-1e", previewUrl: nil, context: "Climate Resilience Lab"
+            ),
+            can: DocumentCan(read: true, edit: true, rename: true, delete: false, share: true, sign: false),
+            updatedAt: "2026-12-25T02:00:00Z", draftExpiresAt: nil
+        )
+        let dockedSession = MemoDocumentSession(
+            documentId: "doc-memo-1e", info: memoInfo, initialStatus: liveStatus,
+            initialSnapshot: liveSnapshot, ffiSession: memoMock,
+            openHandler: { _, _, _ in memoMock }, infoHandler: { _ in memoInfo },
+            renameHandler: { _, _ in }, deleteHandler: { _ in },
+            identityProvider: { CollabIdentity(name: "Elena Novak", color: "#E2673E") }
+        )
+        store.openMemoSessions["doc-memo-1e"] = dockedSession
+        store.dockedSpaceMemoId = "doc-memo-1e"
+        store.spaceDiscussion = SpaceDiscussionContext(
+            roomId: "room-comments-1",
+            roomKind: .comments,
+            title: "Q3 Priority Poll: Watershed Pilot Sites",
+            items: [
+                FfiTimelineItem(
+                    id: "evt-doc-1",
+                    matrixEventId: "$evt-doc-1",
+                    roomId: "room-comments-1",
+                    senderId: "@liam:alkem.io",
+                    senderName: "Liam Brooks",
+                    senderAvatarMxc: nil,
+                    senderAvatarMonogram: "LB",
+                    senderAvatarColorIndex: 3,
+                    timestampMs: 1_760_000_300_000,
+                    bodyPlain: "Cross-checked the telemetry table against the hydrology audit.",
+                    bodyHtml: nil,
+                    richBlocks: [],
+                    mentionedUserIds: [],
+                    mentionsRoom: false,
+                    mediaMxcUri: nil,
+                    mediaMimeType: nil,
+                    mediaFilename: nil,
+                    isVoiceNote: false,
+                    isRedacted: false,
+                    isEdited: false,
+                    replyToId: nil,
+                    threadRootId: nil,
+                    threadReplyCount: 0,
+                    reactions: [],
+                    sendState: .sent,
+                    localEchoId: nil,
+                    serverTsObserved: true
+                )
+            ],
+            canSend: true,
+            isLoading: false
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .aqua,
+            filename: "09-docked-memo-1280-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize, appearance: .darkAqua,
+            filename: "10-docked-memo-1280-dark.png"
+        )
+    }
+    #endif
+
+    // MARK: - WP-M7-1e Round 2 Regression Tests
+
+    @MainActor
+    func testPersonalMentionClearsAttentionWhileOrgMentionAndUnactedInviteDoNot() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.alkemioNotificationsMarkReadOverride = { _ in 1 }
+
+        let personalMention = makeNotification(
+            id: "11110001-0000-4000-8000-000000000001",
+            category: "COMMENT", kind: "MENTION",
+            title: "Watershed Proposal", body: "Mentioned you", isRead: false, briefingSection: .needsYou
+        )
+        let orgMention = makeNotification(
+            id: "11110002-0000-4000-8000-000000000002",
+            category: "COMMENT", kind: "ORGANIZATION_MENTION",
+            title: "Org Announcement", body: "Org mention", isRead: false, briefingSection: .needsYou
+        )
+        let invite = makeNotification(
+            id: "11110003-0000-4000-8000-000000000003",
+            category: "INVITATION", kind: "INVITATION_RECEIVED",
+            title: "Open Sensor Mesh", body: "Invited you", isRead: false,
+            requestId: "55550001-0000-4000-8000-000000000001",
+            invitationAction: FfiInvitationAction(
+                requestId: "55550001-0000-4000-8000-000000000001",
+                spaceId: "22220001-0000-4000-8000-000000000001",
+                acceptEvent: "ACCEPT_INVITATION",
+                rejectEvent: "REJECT_INVITATION"
+            ),
+            briefingSection: .needsYou
+        )
+        store.alkemioNotifications = [personalMention, orgMention, invite]
+        store.alkemioNotificationsUnreadCount = 3
+
+        XCTAssertTrue(MessengerStore.isPersonalMentionNotification(personalMention))
+        XCTAssertFalse(MessengerStore.isPersonalMentionNotification(orgMention))
+        XCTAssertFalse(MessengerStore.isPersonalMentionNotification(invite))
+
+        // Opening personal mention clears attention & anchors queue snapshot.
+        let queueIds = [personalMention.id, orgMention.id, invite.id]
+        store.openActivityItemFromBriefing(personalMention, needsYouQueueIds: queueIds)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(store.completedActivityQueueItemIds.contains(personalMention.id))
+        XCTAssertEqual(store.activityQueueSnapshotIds, queueIds)
+
+        // Opening an unacted invitation does NOT mark it completed (it moves to Still open when read).
+        store.openActivityItemFromBriefing(invite, needsYouQueueIds: queueIds)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(store.completedActivityQueueItemIds.contains(invite.id))
+
+        // Mark-read rollback removes id from completedActivityQueueItemIds.
+        let failingMention = makeNotification(
+            id: "11110004-0000-4000-8000-000000000004",
+            category: "COMMENT", kind: "MENTION",
+            title: "Failing Mention", body: "Should roll back", isRead: false, briefingSection: .needsYou
+        )
+        store.alkemioNotifications.append(failingMention)
+        store.alkemioNotificationsMarkReadOverride = { _ in throw FfiError.Unauthenticated(message: "offline") }
+        let ok = await store.markAlkemioNotificationRead(id: failingMention.id)
+        XCTAssertFalse(ok)
+        XCTAssertFalse(store.completedActivityQueueItemIds.contains(failingMention.id))
+    }
+
+    @MainActor
+    func testReviewModeDiscussionFollowsResponsesClosesOnNoCommentsAndRestoresCalloutOnExit() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        let calloutRoom = FfiPostRoomRef(id: "room-callout", kind: .comments, messageCount: 1, lastMessageAtMs: nil, canCreateMessage: true, canReact: true)
+        let resp1Room = FfiPostRoomRef(id: "room-resp-1", kind: .comments, messageCount: 1, lastMessageAtMs: nil, canCreateMessage: true, canReact: true)
+
+        let callout = makeSpacePost(id: "callout-1", title: "Municipal Flood Playbooks", room: calloutRoom, commentsEnabled: true)
+        let resp1 = makeSpacePost(id: "resp-1", title: "North District SOP", room: resp1Room, commentsEnabled: true)
+        let resp2NoComments = makeSpacePost(id: "resp-2", title: "Read-Only Annex", room: nil, commentsEnabled: false)
+
+        store.activeSpacePosts = [callout]
+        store.selectedSpacePostId = callout.id
+        store.spaceDiscussion = SpaceDiscussionContext(
+            roomId: calloutRoom.id, roomKind: .comments, title: callout.title
+        )
+
+        // Enter Review Mode -> Discussion retargets to resp1!
+        store.reviewModePostId = callout.id
+        store.reviewResponses = [resp1, resp2NoComments]
+        store.selectReviewResponse(resp1.id)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(store.spaceDiscussion?.roomId, resp1Room.id)
+        XCTAssertEqual(store.spaceDiscussion?.title, resp1.title)
+
+        // Step to response without comments -> Discussion closes (never targets stale resp1)!
+        store.selectReviewResponse(resp2NoComments.id)
+        try? await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertNil(store.spaceDiscussion)
+
+        // Step back to resp1, reopen Discussion, then exit Review Mode -> Discussion retargets to callout!
+        store.selectReviewResponse(resp1.id)
+        store.spaceDiscussion = SpaceDiscussionContext(roomId: resp1Room.id, roomKind: .comments, title: resp1.title)
+        store.exitReviewMode()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(store.spaceDiscussion?.roomId, calloutRoom.id)
+        XCTAssertEqual(store.spaceDiscussion?.title, callout.title)
+    }
+
+    @MainActor
+    func testLeavingActivityResetsEarlierListAndQueueSnapshot() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.selectNavSection(.activity)
+        store.showActivityEarlierList = true
+        store.activityQueueSnapshotIds = ["a", "b"]
+
+        store.selectNavSection(.chats)
+        XCTAssertFalse(store.showActivityEarlierList)
+        XCTAssertTrue(store.activityQueueSnapshotIds.isEmpty)
+    }
+
+    private func makeSpacePost(
+        id: String,
+        title: String,
+        room: FfiPostRoomRef? = nil,
+        commentsEnabled: Bool = true
+    ) -> FfiPostItem {
+        FfiPostItem(
+            id: id,
+            spaceId: "space-1",
+            spaceTitle: "Climate Resilience Lab",
+            parentPostId: "callout-1",
+            stageId: "stage-2",
+            stageName: "Proposals",
+            handle: id,
+            url: "https://alkem.io/hub/climate-lab/posts/\(id)",
+            title: title,
+            tagline: "Draft response for municipal review",
+            description: "Summary of pilot basin parameters and calibration milestones.",
+            tags: [],
+            sortOrder: 0,
+            status: .published,
+            contentKind: .text,
+            responseKind: nil,
+            responseCount: 0,
+            commentsEnabled: commentsEnabled,
+            author: nil,
+            createdAtMs: 1_760_000_000_000,
+            updatedAtMs: 1_760_000_000_000,
+            reactionTotal: 0,
+            myReactionEmoji: nil,
+            room: room,
+            can: FfiPostCan(read: true, update: false, delete: false, respond: false, readAllResponses: true, comment: commentsEnabled, react: true, vote: false),
+            document: nil,
+            poll: nil,
+            event: nil,
+            link: nil,
+            gallery: [],
+            curatedContributors: [],
+            curatedSpaces: []
+        )
     }
 
     func testDuplicateNotificationIdsDoNotCrashBriefingLookup() {

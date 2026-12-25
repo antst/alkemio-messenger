@@ -4,26 +4,37 @@ import QtQuick.Layouts
 import Alkemio.Clarity
 import Alkemio.App
 
-// Spaces Column 3 Active Work Canvas (`ADR-0018`):
-// - Zero Space homepage: when no lens is active, shows calm Continue Working & Pinned quick-launch.
+// Spaces Column 3 Active Work Canvas (`docs/SPACES-UX-CONCEPT.md` §2 & §3.2):
+// - Cold launch with no active Space: ONE quiet empty state (no duplicated Continue Working list).
 // - Updates scope: live on-demand Space Updates timeline + composer.
-// - Review Mode: structured Response Reader (`Previous / Next`, Quote in discussion, Comments).
-// - Post Reader: typed cards for Poll (explicit Submit button enforcing min/max!), Callout & Responses,
-//   Documents (Memo / Whiteboard / Collabora Office WOPI), Event, Link, Gallery, Curated lists.
-// - Explicit `textFormat: Text.PlainText` on ALL untrusted user/server text.
+// - Review Mode: collapsed 1-line parent callout strip (`Responding to: <title> ⌄`, expands inline
+//   up to 40% height, remembered per callout) + Response Reader (`J` next / `K` prev tooltips).
+// - Poll card: strictly gated by Rust `shouldShowPollResults` / `shouldShowPollTotal`.
+// - Memo attachment card: `Open beside` (default, `Ctrl+\`) / `Showing beside ✓` + `Open in window`
+//   (no duplicate top-bar "Dock memo" button).
+// - 4-Tier Docked Memo Layout (`resolveDockedMemoLayout`): full side-by-side (`>=1340`) OR
+//   1-line collapsible `From: <title> ⌄` reference strip + clean 1-row docked Memo header (`<1340`).
+//   Docking or resizing NEVER closes Discussion!
 Rectangle {
     id: root
     objectName: "spaceWorkCanvas"
 
     property var appController: null
+    property string dockedMemoLayoutMode: "full_workbench"
+    property bool dockedSidebarVisible: true
+
+    signal toggleDockedSidebarRequested()
 
     readonly property string activeLensId: (appController && appController.activeSpaceLensId) ? appController.activeSpaceLensId : ""
     readonly property bool hasActiveLens: activeLensId.length > 0
     readonly property string currentScope: (appController && appController.spaceScope) ? appController.spaceScope : "all"
     readonly property bool inReviewMode: Boolean(appController && appController.spaceReviewMode)
+    readonly property var parentCallout: (appController && appController.activePostDetail) ? appController.activePostDetail : ({})
+    readonly property string parentCalloutId: (parentCallout && parentCallout.id) ? String(parentCallout.id) : ""
+    readonly property string parentCalloutTitle: (parentCallout && parentCallout.title) ? String(parentCallout.title) : ""
     readonly property var post: inReviewMode
         ? ((appController && appController.activeResponseDetail) ? appController.activeResponseDetail : ({}))
-        : ((appController && appController.activePostDetail) ? appController.activePostDetail : ({}))
+        : parentCallout
     readonly property string postId: post && post.id ? String(post.id) : ""
     readonly property string contentKind: post && post.content_kind ? String(post.content_kind) : ""
     readonly property var poll: (post && post.poll) ? post.poll : null
@@ -42,19 +53,44 @@ Rectangle {
     readonly property bool hasDockedMemo: Boolean(appController && appController.hasDockedMemo)
     readonly property string dockedMemoId: (appController && appController.dockedMemoId) ? String(appController.dockedMemoId) : ""
     readonly property string dockedMemoTitle: (appController && appController.dockedMemoTitle) ? String(appController.dockedMemoTitle) : ClarityStrings.docKindMemo
+    readonly property string dockedMemoDiscRoomId: (appController && appController.dockedMemoDiscussionRoomId)
+                                                   ? String(appController.dockedMemoDiscussionRoomId) : ""
+    readonly property string dockedMemoOwnerTitle: (appController && appController.dockedMemoOwnerTitle && String(appController.dockedMemoOwnerTitle).length > 0)
+                                                   ? String(appController.dockedMemoOwnerTitle) : dockedMemoTitle
+    readonly property int dockedMemoDiscCount: (appController && appController.dockedMemoDiscussionCount !== undefined)
+                                               ? Number(appController.dockedMemoDiscussionCount) : 0
     readonly property var dockedMemoCtrl: (appController && appController.dockedMemoController) ? appController.dockedMemoController : null
     readonly property bool isCurrentMemoDocked: Boolean(isMemoDoc && doc && doc.id && dockedMemoId === String(doc.id))
+    readonly property bool useCompactReferenceStrip:
+        hasDockedMemo &&
+        (dockedMemoLayoutMode === "reference_strip_side_discussion" ||
+         dockedMemoLayoutMode === "reference_strip_overlay_drawer")
+
+    // Collapsed 1-line parent callout strip in Review Mode (remembered per callout!)
+    property bool reviewParentExpanded: false
+    // Collapsible 1-line `From: <title> ⌄` strip in `<1340` docked Memo tiers
+    property bool dockedReferenceExpanded: false
+
+    onParentCalloutIdChanged: {
+        reviewParentExpanded = Boolean(appController && typeof appController.isReviewParentExpanded === "function" &&
+                                       parentCalloutId.length > 0 && appController.isReviewParentExpanded(parentCalloutId))
+    }
+    onInReviewModeChanged: {
+        if (inReviewMode) {
+            reviewParentExpanded = Boolean(appController && typeof appController.isReviewParentExpanded === "function" &&
+                                           parentCalloutId.length > 0 && appController.isReviewParentExpanded(parentCalloutId))
+        }
+    }
+    onHasDockedMemoChanged: {
+        if (!hasDockedMemo) dockedReferenceExpanded = false
+    }
 
     // Inline Poll local selection (NEVER auto-votes on click — requires explicit Submit button!)
     property var selectedPollOptionIds: []
     property bool pollSubmitting: false
 
-    onPostIdChanged: {
-        syncPollSelectionFromPost()
-    }
-    onPostChanged: {
-        syncPollSelectionFromPost()
-    }
+    onPostIdChanged: syncPollSelectionFromPost()
+    onPostChanged: syncPollSelectionFromPost()
 
     function syncPollSelectionFromPost() {
         pollSubmitting = false
@@ -81,6 +117,30 @@ Rectangle {
         }
         return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" }
     }
+
+    readonly property bool pollHasVoted: Boolean(poll && poll.my_votes && poll.my_votes.length > 0)
+    readonly property string pollResultsVisibility: (poll && poll.results_visibility)
+                                                    ? String(poll.results_visibility) : "visible"
+    readonly property bool pollHasAnyOptionCounts: {
+        if (!poll || !poll.options) return false
+        for (let i = 0; i < poll.options.length; ++i) {
+            const o = poll.options[i]
+            if (o && ((o.votes !== undefined && o.votes !== null) ||
+                      (o.percentage !== undefined && o.percentage !== null))) {
+                return true
+            }
+        }
+        return false
+    }
+    readonly property bool pollShowResults:
+        Boolean(poll && root.appController && typeof root.appController.shouldShowPollResults === "function"
+                ? root.appController.shouldShowPollResults(pollHasVoted, pollResultsVisibility, pollHasAnyOptionCounts)
+                : (pollHasAnyOptionCounts && (pollHasVoted || pollResultsVisibility === "visible")))
+    readonly property bool pollHasTotal: Boolean(poll && poll.total_votes !== undefined && poll.total_votes !== null)
+    readonly property bool pollShowTotal:
+        Boolean(poll && root.appController && typeof root.appController.shouldShowPollTotal === "function"
+                ? root.appController.shouldShowPollTotal(pollHasVoted, pollResultsVisibility, pollHasTotal)
+                : (pollHasTotal && (pollHasVoted || pollResultsVisibility !== "hidden")))
 
     function togglePollOption(optId) {
         if (!poll || poll.status === "closed") return
@@ -119,6 +179,25 @@ Rectangle {
             })
         }
         return ClarityStrings.format(ClarityStrings.spacesPollChooseAtLeast, { min: pollEval.effectiveMin })
+    }
+
+    // Calm ADR-0014 docked Memo save status
+    readonly property string dockedMemoStatusLabel: {
+        if (!dockedMemoCtrl) return ""
+        if (dockedMemoCtrl.viewOnly) return ClarityStrings.docStatusViewOnly
+        if (dockedMemoCtrl.phase === "connecting") return ClarityStrings.docStatusConnecting
+        if (dockedMemoCtrl.phase === "loading") return ClarityStrings.docStatusLoading
+        if (dockedMemoCtrl.phase === "reconnecting") return ClarityStrings.docStatusReconnecting
+        if (dockedMemoCtrl.phase === "offline") return ClarityStrings.docStatusOffline
+        if (dockedMemoCtrl.saveState === "delayed") return ClarityStrings.docStatusSaveDelayed
+        return ClarityStrings.docStatusSaved
+    }
+    readonly property string dockedMemoStatusIcon: {
+        if (!dockedMemoCtrl) return ClarityIcons.docSaved
+        if (dockedMemoCtrl.viewOnly) return ClarityIcons.docViewOnly
+        if (dockedMemoCtrl.phase === "offline") return ClarityIcons.docOffline
+        if (dockedMemoCtrl.saveState === "delayed") return ClarityIcons.docSaveDelayed
+        return ClarityIcons.docSaved
     }
 
     function docIconForType(docType) {
@@ -233,128 +312,56 @@ Rectangle {
             }
         }
 
-        // ---- STATE 1: NO ACTIVE LENS (Calm Continue Working & Pinned Switcher Workbench) ----
-        Flickable {
+        // ---- STATE 1: COLD LAUNCH WITH NO ACTIVE SPACE (ONE quiet empty state — zero duplicated Switcher!) ----
+        Item {
             visible: !root.hasActiveLens
             objectName: "spacesSwitcherCanvas"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            contentWidth: width
-            contentHeight: switcherOverviewCol.implicitHeight + ClarityTokens.space_s32 * 2
-            boundsBehavior: Flickable.StopAtBounds
-
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
             ColumnLayout {
-                id: switcherOverviewCol
-                anchors.horizontalCenter: parent.horizontalCenter
-                y: ClarityTokens.space_s32
-                width: Math.min(680, Math.max(300, parent.width - ClarityTokens.space_s32 * 2))
-                spacing: ClarityTokens.space_s24
+                anchors.centerIn: parent
+                width: Math.min(380, parent.width - ClarityTokens.space_s32 * 2)
+                spacing: ClarityTokens.space_s12
 
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s4
+                Rectangle {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 52
+                    Layout.preferredHeight: 52
+                    radius: ClarityTokens.radius_r14
+                    color: ClarityTokens.surfaceRaised
+                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    border.color: ClarityTokens.separator
 
-                    Text {
-                        textFormat: Text.PlainText
-                        text: ClarityStrings.spacesContinueWorking
-                        color: ClarityTokens.textPrimary
-                        font.pixelSize: ClarityTokens.fontSize_title + 2
-                        font.weight: ClarityTokens.fontWeight_title
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: ClarityStrings.spacesAllMySpaces
-                        color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_bodySmall
+                    ClarityIcon {
+                        anchors.centerIn: parent
+                        iconUrl: ClarityIcons.navSpaces
+                        size: 24
+                        color: ClarityTokens.textTertiary
                     }
                 }
 
-                // Continue Working cards
-                ColumnLayout {
+                Text {
+                    objectName: "spacesEmptyStateTitle"
                     Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s8
+                    horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.spacesTitle
+                    color: ClarityTokens.textPrimary
+                    font.pixelSize: ClarityTokens.fontSize_title
+                    font.weight: ClarityTokens.fontWeight_title
+                }
 
-                    Repeater {
-                        model: (root.appController && root.appController.continueWorkingItems) ? root.appController.continueWorkingItems : []
-
-                        Rectangle {
-                            required property var modelData
-                            Layout.fillWidth: true
-                            implicitHeight: cwCardRow.implicitHeight + ClarityTokens.space_s20
-                            radius: ClarityTokens.radius_r10
-                            color: cwCardHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
-                            border.width: Clarity.hairline(Screen.devicePixelRatio)
-                            border.color: ClarityTokens.separator
-
-                            HoverHandler { id: cwCardHover }
-
-                            RowLayout {
-                                id: cwCardRow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: ClarityTokens.space_s12
-                                spacing: ClarityTokens.space_s12
-
-                                Rectangle {
-                                    Layout.preferredWidth: 36
-                                    Layout.preferredHeight: 36
-                                    radius: ClarityTokens.radius_r6
-                                    color: ClarityTokens.surfaceSelected
-
-                                    ClarityIcon {
-                                        anchors.centerIn: parent
-                                        iconUrl: modelData.kind === "whiteboard" ? ClarityIcons.docWhiteboard
-                                                 : (modelData.kind === "office_doc" ? ClarityIcons.docOfficeSheet : ClarityIcons.docMemo)
-                                        size: 18
-                                        color: ClarityTokens.accent
-                                    }
-                                }
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 2
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: modelData.title ? String(modelData.title) : ""
-                                        color: ClarityTokens.textPrimary
-                                        font.pixelSize: ClarityTokens.fontSize_rowTitle
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Text {
-                                        visible: modelData.space_title && String(modelData.space_title).length > 0
-                                        Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: modelData.space_title ? String(modelData.space_title) : ""
-                                        color: ClarityTokens.textSecondary
-                                        font.pixelSize: ClarityTokens.fontSize_caption
-                                        elide: Text.ElideRight
-                                    }
-                                }
-
-                                ClarityIcon {
-                                    iconUrl: ClarityIcons.actionChevronRight
-                                    size: 16
-                                    color: ClarityTokens.textTertiary
-                                }
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController) root.appController.openContinueWorkingItem(modelData)
-                            }
-                        }
-                    }
+                Text {
+                    objectName: "spacesEmptyStateBody"
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.spacesAllMySpaces
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_bodySmall
+                    wrapMode: Text.Wrap
+                    lineHeight: 1.4
                 }
             }
         }
@@ -474,7 +481,7 @@ Rectangle {
 
             // Updates Composer
             Rectangle {
-                visible: Boolean(root.appController && root.appController.spaceUpdatesRoomId.length > 0)
+                visible: Boolean(root.appController && root.appController.spaceUpdatesRoomId && String(root.appController.spaceUpdatesRoomId).length > 0)
                 Layout.fillWidth: true
                 Layout.preferredHeight: 60
                 color: ClarityTokens.surfaceCanvas
@@ -539,25 +546,39 @@ Rectangle {
             }
         }
 
-        // ---- STATE 3: POST / RESPONSE READER CANVAS ----
+        // ---- STATE 3: POST / RESPONSE READER + 4-TIER DOCKED MEMO WORKBENCH ----
         ColumnLayout {
             visible: root.hasActiveLens && root.currentScope !== "updates"
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
 
-            // Top Reader Bar (52 px)
+            // Top Reader Bar (hidden in `<1340` compact docked Memo mode where 1-line `From:` strip + 1-row Memo header take over)
             Item {
+                visible: !root.useCompactReferenceStrip
                 Layout.fillWidth: true
                 Layout.preferredHeight: ClarityTokens.layout_headerHeight
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: ClarityTokens.space_s24
+                    anchors.leftMargin: ClarityTokens.space_s16
                     anchors.rightMargin: ClarityTokens.space_s16
                     spacing: ClarityTokens.space_s8
 
-                    // Review Mode Previous / Next stepper
+                    // Sidebar toggle when auto-hidden in `auto_hide_sidebar` (`1340–1639`) docked Memo tier
+                    ClarityButton {
+                        objectName: "spaceDockedSidebarToggleBtn"
+                        visible: root.hasDockedMemo && root.dockedMemoLayoutMode === "auto_hide_sidebar"
+                        variant: "icon"
+                        active: root.dockedSidebarVisible
+                        implicitWidth: 30
+                        implicitHeight: 30
+                        iconSource: ClarityIcons.spacesOutline
+                        accessibleLabel: ClarityStrings.spacesTitle
+                        onClicked: root.toggleDockedSidebarRequested()
+                    }
+
+                    // Review Mode Previous (`K`) / Next (`J`) stepper
                     ClarityButton {
                         visible: root.inReviewMode
                         objectName: "spaceReviewPrevBtn"
@@ -565,6 +586,8 @@ Rectangle {
                         implicitHeight: 30
                         iconSource: ClarityIcons.actionChevronLeft
                         enabled: Boolean(root.appController && root.appController.activeResponseIndex > 0)
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.mediaPrevious + " (K)"
                         onClicked: if (root.appController) root.appController.stepSpaceResponse(-1)
                     }
                     ClarityButton {
@@ -576,6 +599,8 @@ Rectangle {
                         enabled: Boolean(root.appController && root.appController.activePostResponses &&
                                          root.appController.activeResponseIndex >= 0 &&
                                          root.appController.activeResponseIndex + 1 < root.appController.activePostResponses.length)
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.mediaNext + " (J)"
                         onClicked: if (root.appController) root.appController.stepSpaceResponse(1)
                     }
 
@@ -589,29 +614,7 @@ Rectangle {
                         elide: Text.ElideRight
                     }
 
-                    // Optional Docked Memo toggle in Top Reader Bar (`Ctrl+\`)
-                    ClarityButton {
-                        objectName: "spaceHeaderDockMemoBtn"
-                        visible: root.isMemoDoc
-                        variant: "secondary"
-                        active: root.isCurrentMemoDocked
-                        implicitHeight: 32
-                        iconSource: ClarityIcons.docMemo
-                        text: ClarityStrings.spacesMemoDock
-                        onClicked: if (root.appController && root.doc) {
-                            if (root.isCurrentMemoDocked) {
-                                root.appController.closeDockedMemo()
-                            } else {
-                                root.appController.dockMemoInSpace(
-                                    String(root.doc.id),
-                                    root.doc.title ? String(root.doc.title) : "",
-                                    root.doc.url ? String(root.doc.url) : "",
-                                    root.commentsRoomId)
-                            }
-                        }
-                    }
-
-                    // Quote in discussion
+                    // Quote in discussion (Note: duplicate top-bar "Dock memo" button removed per WP-M7-1e!)
                     ClarityButton {
                         objectName: "spaceQuoteInDiscussionBtn"
                         visible: root.postId.length > 0 && root.hasCommentsRoom
@@ -661,12 +664,245 @@ Rectangle {
                 }
             }
 
+            // Collapsed 1-line Parent Callout Reference Strip in Review Mode (`Responding to: <title> ⌄`)
+            // Expands inline up to 40% height and remembers state per callout!
+            Rectangle {
+                id: reviewParentStrip
+                objectName: "spaceReviewParentStrip"
+                visible: root.inReviewMode && root.parentCalloutTitle.length > 0 && !root.useCompactReferenceStrip
+                Layout.fillWidth: true
+                Layout.preferredHeight: root.reviewParentExpanded
+                    ? Math.min(Math.round(root.height * 0.40), reviewParentStripHeader.height + reviewParentExpandedBody.implicitHeight + ClarityTokens.space_s16)
+                    : 36
+                color: ClarityTokens.surfaceRaised
+                clip: true
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    spacing: 0
+
+                    Item {
+                        id: reviewParentStripHeader
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 36
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s8
+
+                            Text {
+                                objectName: "spaceReviewParentStripLabel"
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: ClarityStrings.format(ClarityStrings.spacesRespondingTo, {
+                                    title: root.parentCalloutTitle
+                                })
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.Medium
+                                elide: Text.ElideRight
+                            }
+
+                            ClarityIcon {
+                                iconUrl: root.reviewParentExpanded ? ClarityIcons.actionChevronUp : ClarityIcons.actionChevronDown
+                                size: 13
+                                color: ClarityTokens.textSecondary
+                            }
+                        }
+
+                        MouseArea {
+                            objectName: "spaceReviewParentStripToggle"
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                root.reviewParentExpanded = !root.reviewParentExpanded
+                                if (root.appController && typeof root.appController.setReviewParentExpanded === "function") {
+                                    root.appController.setReviewParentExpanded(root.parentCalloutId, root.reviewParentExpanded)
+                                }
+                            }
+                        }
+                    }
+
+                    Flickable {
+                        visible: root.reviewParentExpanded
+                        objectName: "spaceReviewParentExpandedBody"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        contentWidth: width
+                        contentHeight: reviewParentExpandedBody.implicitHeight + ClarityTokens.space_s12
+                        boundsBehavior: Flickable.StopAtBounds
+
+                        ColumnLayout {
+                            id: reviewParentExpandedBody
+                            x: ClarityTokens.space_s16
+                            width: Math.max(0, parent.width - ClarityTokens.space_s32)
+                            spacing: ClarityTokens.space_s4
+
+                            Text {
+                                visible: Boolean(root.parentCallout && root.parentCallout.tagline)
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: (root.parentCallout && root.parentCallout.tagline) ? String(root.parentCallout.tagline) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.Medium
+                                wrapMode: Text.Wrap
+                            }
+
+                            Text {
+                                visible: Boolean(root.parentCallout && root.parentCallout.description)
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: (root.parentCallout && root.parentCallout.description) ? String(root.parentCallout.description) : ""
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                wrapMode: Text.Wrap
+                                lineHeight: 1.4
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+            }
+
+            // 1-line Collapsible `From: <title> ⌄` Reference Strip for `<1340` Docked Memo tiers!
+            Rectangle {
+                id: dockedReferenceStrip
+                objectName: "spaceDockedReferenceStrip"
+                visible: root.useCompactReferenceStrip && root.postId.length > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: root.dockedReferenceExpanded
+                    ? Math.min(Math.round(root.height * 0.40), 36 + dockedRefBodyCol.implicitHeight + ClarityTokens.space_s16)
+                    : 36
+                color: ClarityTokens.surfaceRaised
+                clip: true
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    spacing: 0
+
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 36
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: ClarityTokens.space_s12
+                            anchors.rightMargin: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s8
+
+                            ClarityButton {
+                                objectName: "spaceCompactSidebarToggleBtn"
+                                variant: "icon"
+                                active: root.dockedSidebarVisible
+                                implicitWidth: 26
+                                implicitHeight: 26
+                                iconSource: ClarityIcons.spacesOutline
+                                accessibleLabel: ClarityStrings.spacesTitle
+                                onClicked: root.toggleDockedSidebarRequested()
+                            }
+
+                            Text {
+                                objectName: "spaceDockedReferenceStripLabel"
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: ClarityStrings.format(ClarityStrings.spacesMemoFromReference, {
+                                    title: (root.post && root.post.title) ? String(root.post.title) : ""
+                                })
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.Medium
+                                elide: Text.ElideRight
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.dockedReferenceExpanded = !root.dockedReferenceExpanded
+                                }
+                            }
+
+                            ClarityIcon {
+                                iconUrl: root.dockedReferenceExpanded ? ClarityIcons.actionChevronUp : ClarityIcons.actionChevronDown
+                                size: 13
+                                color: ClarityTokens.textSecondary
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.dockedReferenceExpanded = !root.dockedReferenceExpanded
+                                }
+                            }
+                        }
+                    }
+
+                    Flickable {
+                        visible: root.dockedReferenceExpanded
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        contentWidth: width
+                        contentHeight: dockedRefBodyCol.implicitHeight + ClarityTokens.space_s12
+                        boundsBehavior: Flickable.StopAtBounds
+
+                        ColumnLayout {
+                            id: dockedRefBodyCol
+                            x: ClarityTokens.space_s16
+                            width: Math.max(0, parent.width - ClarityTokens.space_s32)
+                            spacing: ClarityTokens.space_s4
+
+                            Text {
+                                visible: Boolean(root.post && root.post.tagline)
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: (root.post && root.post.tagline) ? String(root.post.tagline) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.Medium
+                                wrapMode: Text.Wrap
+                            }
+
+                            Text {
+                                visible: Boolean(root.post && root.post.description)
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: (root.post && root.post.description) ? String(root.post.description) : ""
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                wrapMode: Text.Wrap
+                                lineHeight: 1.4
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+            }
+
+            // Body Split: Full Reference Reader (hidden in `<1340` docked Memo tiers) | Docked Native Memo Pane
             RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 spacing: 0
 
                 Flickable {
+                    visible: !root.useCompactReferenceStrip
+                    objectName: "spaceFullReferencePane"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.minimumWidth: root.hasDockedMemo ? 280 : 0
@@ -676,354 +912,509 @@ Rectangle {
                     contentHeight: readerCol.implicitHeight + ClarityTokens.space_s32 * 2
                     boundsBehavior: Flickable.StopAtBounds
 
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                Text {
-                    visible: root.postId.length === 0
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: ClarityStrings.spacesEmptyList
-                    color: ClarityTokens.textSecondary
-                    font.pixelSize: ClarityTokens.fontSize_bodySmall
-                }
-
-                ColumnLayout {
-                    id: readerCol
-                    visible: root.postId.length > 0
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    y: ClarityTokens.space_s24
-                    width: Math.min(720, Math.max(300, parent.width - ClarityTokens.space_s32 * 2))
-                    spacing: ClarityTokens.space_s16
-
-                    // Author row
-                    RowLayout {
-                        visible: Boolean(root.post && root.post.author)
-                        Layout.fillWidth: true
-                        spacing: ClarityTokens.space_s8
-
-                        ClarityAvatar {
-                            size: 28
-                            mxcUri: (root.post && root.post.author && root.post.author.avatar_mxc)
-                                    ? String(root.post.author.avatar_mxc) : ""
-                            monogram: (root.post && root.post.author && root.post.author.avatar_monogram)
-                                      ? String(root.post.author.avatar_monogram) : "?"
-                            colorIndex: (root.post && root.post.author && root.post.author.avatar_color_index !== undefined)
-                                        ? root.post.author.avatar_color_index : 1
-                        }
-
-                        Text {
-                            objectName: "spacePostAuthorName"
-                            textFormat: Text.PlainText
-                            text: (root.post && root.post.author && root.post.author.display_name)
-                                  ? String(root.post.author.display_name) : ""
-                            color: ClarityTokens.textPrimary
-                            font.pixelSize: ClarityTokens.fontSize_secondary
-                            font.weight: Font.DemiBold
-                        }
-
-                        Item { Layout.fillWidth: true }
-                    }
-
-                    // Title + Tagline + Description (ALL PlainText!)
                     Text {
-                        objectName: "spacePostTitleText"
-                        Layout.fillWidth: true
+                        visible: root.postId.length === 0
+                        anchors.centerIn: parent
                         textFormat: Text.PlainText
-                        text: (root.post && root.post.title) ? String(root.post.title) : ""
-                        color: ClarityTokens.textPrimary
-                        font.pixelSize: 22
-                        font.weight: Font.Bold
-                        wrapMode: Text.Wrap
-                    }
-
-                    ClarityLinkText {
-                        visible: Boolean(root.post && root.post.tagline && String(root.post.tagline).length > 0)
-                        Layout.fillWidth: true
-                        plainText: (root.post && root.post.tagline) ? String(root.post.tagline) : ""
+                        text: ClarityStrings.spacesEmptyList
                         color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_body
-                        lineHeight: 1.4
-                        onLinkClicked: (url) => {
-                            if (root.appController && typeof root.appController.openLink === "function") {
-                                root.appController.openLink(url)
-                            }
-                        }
+                        font.pixelSize: ClarityTokens.fontSize_bodySmall
                     }
 
-                    ClarityLinkText {
-                        objectName: "spacePostDescriptionText"
-                        visible: Boolean(root.post && root.post.description && String(root.post.description).length > 0)
-                        Layout.fillWidth: true
-                        plainText: (root.post && root.post.description) ? String(root.post.description) : ""
-                        color: ClarityTokens.textPrimary
-                        font.pixelSize: ClarityTokens.fontSize_body
-                        lineHeight: 1.5
-                        onLinkClicked: (url) => {
-                            if (root.appController && typeof root.appController.openLink === "function") {
-                                root.appController.openLink(url)
+                    ColumnLayout {
+                        id: readerCol
+                        visible: root.postId.length > 0
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        y: ClarityTokens.space_s24
+                        width: Math.min(720, Math.max(260, parent.width - ClarityTokens.space_s32 * 2))
+                        spacing: ClarityTokens.space_s16
+
+                        // Author row
+                        RowLayout {
+                            visible: Boolean(root.post && root.post.author)
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            ClarityAvatar {
+                                size: 28
+                                mxcUri: (root.post && root.post.author && root.post.author.avatar_mxc)
+                                        ? String(root.post.author.avatar_mxc) : ""
+                                monogram: (root.post && root.post.author && root.post.author.avatar_monogram)
+                                          ? String(root.post.author.avatar_monogram) : "?"
+                                colorIndex: (root.post && root.post.author && root.post.author.avatar_color_index !== undefined)
+                                            ? root.post.author.avatar_color_index : 1
+                            }
+
+                            Text {
+                                objectName: "spacePostAuthorName"
+                                textFormat: Text.PlainText
+                                text: (root.post && root.post.author && root.post.author.display_name)
+                                      ? String(root.post.author.display_name) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.DemiBold
+                            }
+
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        // Title + Tagline + Description
+                        Text {
+                            objectName: "spacePostTitleText"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: (root.post && root.post.title) ? String(root.post.title) : ""
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: 22
+                            font.weight: Font.Bold
+                            wrapMode: Text.Wrap
+                        }
+
+                        ClarityLinkText {
+                            visible: Boolean(root.post && root.post.tagline && String(root.post.tagline).length > 0)
+                            Layout.fillWidth: true
+                            plainText: (root.post && root.post.tagline) ? String(root.post.tagline) : ""
+                            color: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_body
+                            lineHeight: 1.4
+                            onLinkClicked: (url) => {
+                                if (root.appController && typeof root.appController.openLink === "function") {
+                                    root.appController.openLink(url)
+                                }
                             }
                         }
-                    }
 
-                    // ---- TYPED CARD 1: POLL (enforces min_choices/max_choices/allows_multiple + explicit Submit!) ----
-                    Rectangle {
-                        visible: root.poll !== null
-                        objectName: "spacePollCard"
-                        Layout.fillWidth: true
-                        implicitHeight: pollCol.implicitHeight + ClarityTokens.space_s24
-                        radius: ClarityTokens.radius_r10
-                        color: ClarityTokens.surfaceRaised
-                        border.width: Clarity.hairline(Screen.devicePixelRatio)
-                        border.color: ClarityTokens.separator
-
-                        ColumnLayout {
-                            id: pollCol
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: ClarityTokens.space_s16
-                            spacing: ClarityTokens.space_s12
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: ClarityTokens.space_s8
-
-                                ClarityIcon {
-                                    iconUrl: ClarityIcons.spacesPoll
-                                    size: 16
-                                    color: ClarityTokens.accent
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: (root.poll && root.poll.question) ? String(root.poll.question) : ""
-                                    color: ClarityTokens.textPrimary
-                                    font.pixelSize: ClarityTokens.fontSize_rowTitle
-                                    font.weight: Font.DemiBold
-                                    wrapMode: Text.Wrap
+                        ClarityLinkText {
+                            objectName: "spacePostDescriptionText"
+                            visible: Boolean(root.post && root.post.description && String(root.post.description).length > 0)
+                            Layout.fillWidth: true
+                            plainText: (root.post && root.post.description) ? String(root.post.description) : ""
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_body
+                            lineHeight: 1.5
+                            onLinkClicked: (url) => {
+                                if (root.appController && typeof root.appController.openLink === "function") {
+                                    root.appController.openLink(url)
                                 }
                             }
+                        }
 
-                            Repeater {
-                                model: (root.poll && root.poll.options) ? root.poll.options : []
+                        // ---- TYPED CARD 1: POLL (strictly gated by Rust `shouldShowPollResults` / `shouldShowPollTotal`!) ----
+                        Rectangle {
+                            visible: root.poll !== null
+                            objectName: "spacePollCard"
+                            Layout.fillWidth: true
+                            implicitHeight: pollCol.implicitHeight + ClarityTokens.space_s24
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
 
-                                Rectangle {
-                                    required property var modelData
-                                    readonly property string optId: modelData.id ? String(modelData.id) : ""
-                                    readonly property bool isChosen: root.selectedPollOptionIds.indexOf(optId) >= 0
-                                    readonly property int pct: modelData.percentage !== undefined ? Number(modelData.percentage) : 0
+                            ColumnLayout {
+                                id: pollCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: ClarityTokens.space_s16
+                                spacing: ClarityTokens.space_s12
 
-                                    objectName: "spacePollOption_" + optId
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    implicitHeight: 44
-                                    radius: ClarityTokens.radius_r6
-                                    color: isChosen ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceCanvas
-                                    border.width: isChosen ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
-                                    border.color: isChosen ? ClarityTokens.accent : ClarityTokens.separator
-                                    clip: true
+                                    spacing: ClarityTokens.space_s8
 
-                                    // Subtle percentage fill bar
-                                    Rectangle {
-                                        visible: pct > 0
-                                        anchors.left: parent.left
-                                        anchors.top: parent.top
-                                        anchors.bottom: parent.bottom
-                                        width: parent.width * Math.min(100, Math.max(0, pct)) / 100.0
-                                        color: Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b, 0.12)
+                                    ClarityIcon {
+                                        iconUrl: ClarityIcons.spacesPoll
+                                        size: 16
+                                        color: ClarityTokens.accent
                                     }
 
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: ClarityTokens.space_s12
-                                        anchors.rightMargin: ClarityTokens.space_s12
-                                        spacing: ClarityTokens.space_s8
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: (root.poll && root.poll.question) ? String(root.poll.question) : ""
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                        font.weight: Font.DemiBold
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
 
+                                Repeater {
+                                    model: (root.poll && root.poll.options) ? root.poll.options : []
+
+                                    Rectangle {
+                                        required property var modelData
+                                        readonly property string optId: modelData.id ? String(modelData.id) : ""
+                                        readonly property bool isChosen: root.selectedPollOptionIds.indexOf(optId) >= 0
+                                        readonly property bool hasPct: modelData.percentage !== undefined && modelData.percentage !== null
+                                        readonly property bool hasVotes: modelData.votes !== undefined && modelData.votes !== null
+                                        readonly property int pct: hasPct ? Number(modelData.percentage) : 0
+                                        readonly property string resultLabel: {
+                                            if (hasPct && hasVotes) return String(pct) + "% (" + String(modelData.votes) + ")"
+                                            if (hasPct) return String(pct) + "%"
+                                            if (hasVotes) return "(" + String(modelData.votes) + ")"
+                                            return ""
+                                        }
+
+                                        objectName: "spacePollOption_" + optId
+                                        Accessible.role: Accessible.CheckBox
+                                        Accessible.name: modelData.value ? String(modelData.value) : ""
+                                        Accessible.checked: isChosen
+                                        Layout.fillWidth: true
+                                        implicitHeight: 44
+                                        radius: ClarityTokens.radius_r6
+                                        color: isChosen ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceCanvas
+                                        border.width: isChosen ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
+                                        border.color: isChosen ? ClarityTokens.accent : ClarityTokens.separator
+                                        clip: true
+
+                                        // Percentage bar strictly gated by Rust `shouldShowPollResults`!
                                         Rectangle {
-                                            width: 16
-                                            height: 16
-                                            radius: (root.poll && root.poll.allows_multiple) ? 4 : 8
-                                            color: isChosen ? ClarityTokens.accent : "transparent"
-                                            border.width: 1.5
-                                            border.color: isChosen ? ClarityTokens.accent : ClarityTokens.textTertiary
+                                            visible: root.pollShowResults && hasPct && pct > 0
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            width: parent.width * Math.min(100, Math.max(0, pct)) / 100.0
+                                            color: Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b, 0.12)
+                                        }
 
-                                            ClarityIcon {
-                                                visible: isChosen
-                                                anchors.centerIn: parent
-                                                iconUrl: ClarityIcons.actionCheck
-                                                size: 10
-                                                color: ClarityTokens.textOnAccent
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: ClarityTokens.space_s12
+                                            anchors.rightMargin: ClarityTokens.space_s12
+                                            spacing: ClarityTokens.space_s8
+
+                                            Rectangle {
+                                                width: 16
+                                                height: 16
+                                                radius: (root.poll && root.poll.allows_multiple) ? 4 : 8
+                                                color: isChosen ? ClarityTokens.accent : "transparent"
+                                                border.width: 1.5
+                                                border.color: isChosen ? ClarityTokens.accent : ClarityTokens.textTertiary
+
+                                                ClarityIcon {
+                                                    visible: isChosen
+                                                    anchors.centerIn: parent
+                                                    iconUrl: ClarityIcons.actionCheck
+                                                    size: 10
+                                                    color: ClarityTokens.textOnAccent
+                                                }
+                                            }
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                text: modelData.value ? String(modelData.value) : ""
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                                font.weight: isChosen ? Font.DemiBold : Font.Normal
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Text {
+                                                objectName: "spacePollOptionResult_" + optId
+                                                visible: root.pollShowResults && resultLabel.length > 0
+                                                textFormat: Text.PlainText
+                                                text: resultLabel
+                                                color: isChosen ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: isChosen ? Font.Medium : Font.Normal
                                             }
                                         }
 
-                                        Text {
-                                            Layout.fillWidth: true
-                                            textFormat: Text.PlainText
-                                            text: modelData.value ? String(modelData.value) : ""
-                                            color: ClarityTokens.textPrimary
-                                            font.pixelSize: ClarityTokens.fontSize_secondary
-                                            font.weight: isChosen ? Font.DemiBold : Font.Normal
-                                            elide: Text.ElideRight
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.togglePollOption(optId)
                                         }
-
-                                        Text {
-                                            visible: modelData.votes !== undefined
-                                            textFormat: Text.PlainText
-                                            text: String(pct) + "% (" + String(modelData.votes) + ")"
-                                            color: isChosen ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
-                                            font.pixelSize: ClarityTokens.fontSize_caption
-                                            font.weight: isChosen ? Font.Medium : Font.Normal
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: root.togglePollOption(optId)
                                     }
                                 }
-                            }
 
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: ClarityTokens.space_s12
-
-                                Text {
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: {
-                                        if (!root.poll) return ""
-                                        if (root.poll.status === "closed") return ClarityStrings.spacesPollClosed
-                                        const voteCount = root.poll.total_votes !== undefined ? Number(root.poll.total_votes) : 0
-                                        const votesTxt = voteCount === 1
-                                                         ? ClarityStrings.spacesPollVotesOne
-                                                         : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: voteCount })
-                                        const parts = []
-                                        if (root.pollChoicesHint.length > 0) parts.push(root.pollChoicesHint)
-                                        if (root.poll.my_votes && root.poll.my_votes.length > 0) {
-                                            parts.push(ClarityStrings.spacesPollVoted)
+                                    spacing: ClarityTokens.space_s12
+
+                                    Text {
+                                        objectName: "spacePollFooterMeta"
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: {
+                                            if (!root.poll) return ""
+                                            if (root.poll.status === "closed") return ClarityStrings.spacesPollClosed
+                                            const parts = []
+                                            if (root.pollChoicesHint.length > 0) parts.push(root.pollChoicesHint)
+                                            if (root.pollHasVoted) parts.push(ClarityStrings.spacesPollVoted)
+                                            if (!root.pollShowResults && !root.pollHasVoted) {
+                                                parts.push(ClarityStrings.spacesPollResultsHidden)
+                                            }
+                                            if (root.pollShowTotal && root.pollHasTotal) {
+                                                const voteCount = Number(root.poll.total_votes)
+                                                parts.push(voteCount === 1
+                                                           ? ClarityStrings.spacesPollVotesOne
+                                                           : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: voteCount }))
+                                            }
+                                            return parts.join(" · ")
                                         }
-                                        parts.push(votesTxt)
-                                        return parts.join(" · ")
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                        wrapMode: Text.Wrap
                                     }
-                                    color: ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                }
 
-                                ClarityButton {
-                                    objectName: "spacePollSubmitBtn"
-                                    visible: root.poll && root.poll.status !== "closed"
-                                    variant: "primary"
-                                    implicitHeight: 34
-                                    enabled: root.pollCanSubmit
-                                    text: ClarityStrings.spacesPollSubmit
-                                    onClicked: if (root.appController && root.pollCanSubmit) {
-                                        root.pollSubmitting = true
-                                        root.appController.submitPollVote(root.postId, root.selectedPollOptionIds)
+                                    ClarityButton {
+                                        objectName: "spacePollSubmitBtn"
+                                        visible: root.poll && root.poll.status !== "closed"
+                                        variant: "primary"
+                                        implicitHeight: 34
+                                        enabled: root.pollCanSubmit
+                                        text: ClarityStrings.spacesPollSubmit
+                                        onClicked: if (root.appController && root.pollCanSubmit) {
+                                            root.pollSubmitting = true
+                                            root.appController.submitPollVote(root.postId, root.selectedPollOptionIds)
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // ---- TYPED CARD 2: CALLOUT & RESPONSES -> REVIEW MODE ----
-                    Rectangle {
-                        visible: !root.inReviewMode && root.responseCount > 0
-                        objectName: "spaceCalloutResponsesCard"
-                        Layout.fillWidth: true
-                        implicitHeight: calloutRow.implicitHeight + ClarityTokens.space_s24
-                        radius: ClarityTokens.radius_r10
-                        color: ClarityTokens.surfaceRaised
-                        border.width: Clarity.hairline(Screen.devicePixelRatio)
-                        border.color: ClarityTokens.separator
-
-                        RowLayout {
-                            id: calloutRow
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: ClarityTokens.space_s16
-                            spacing: ClarityTokens.space_s12
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 2
-
-                                Text {
-                                    textFormat: Text.PlainText
-                                    text: ClarityStrings.spacesResponses
-                                    color: ClarityTokens.textPrimary
-                                    font.pixelSize: ClarityTokens.fontSize_rowTitle
-                                    font.weight: Font.DemiBold
-                                }
-
-                                Text {
-                                    textFormat: Text.PlainText
-                                    text: root.responseCount === 1
-                                          ? ClarityStrings.spacesResponsesOne
-                                          : ClarityStrings.format(ClarityStrings.spacesResponsesMany, { count: root.responseCount })
-                                    color: ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                }
-                            }
-
-                            ClarityButton {
-                                objectName: "spaceEnterReviewModeBtn"
-                                variant: "primary"
-                                implicitHeight: 34
-                                text: ClarityStrings.spacesReviewMode
-                                onClicked: if (root.appController) root.appController.enterReviewMode(root.postId)
-                            }
-                        }
-                    }
-
-                    // ---- TYPED CARD 3: DOCUMENT (Memo / Whiteboard / Collabora Office WOPI / PDF) ----
-                    Rectangle {
-                        visible: root.doc !== null
-                        objectName: "spaceDocumentCard"
-                        Layout.fillWidth: true
-                        implicitHeight: docCardCol.implicitHeight + ClarityTokens.space_s24
-                        radius: ClarityTokens.radius_r10
-                        color: ClarityTokens.surfaceRaised
-                        border.width: Clarity.hairline(Screen.devicePixelRatio)
-                        border.color: ClarityTokens.separator
-                        clip: true
-
-                        ColumnLayout {
-                            id: docCardCol
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: ClarityTokens.space_s16
-                            spacing: ClarityTokens.space_s12
+                        // ---- TYPED CARD 2: CALLOUT & RESPONSES -> REVIEW MODE ----
+                        Rectangle {
+                            visible: !root.inReviewMode && root.responseCount > 0
+                            objectName: "spaceCalloutResponsesCard"
+                            Layout.fillWidth: true
+                            implicitHeight: calloutRow.implicitHeight + ClarityTokens.space_s32
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
 
                             RowLayout {
-                                Layout.fillWidth: true
+                                id: calloutRow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: ClarityTokens.space_s16
+                                anchors.rightMargin: ClarityTokens.space_s16
                                 spacing: ClarityTokens.space_s12
-
-                                Rectangle {
-                                    Layout.preferredWidth: 40
-                                    Layout.preferredHeight: 40
-                                    radius: ClarityTokens.radius_r10
-                                    color: ClarityTokens.surfaceSelected
-
-                                    ClarityIcon {
-                                        anchors.centerIn: parent
-                                        iconUrl: root.doc ? root.docIconForType(String(root.doc.doc_type)) : ClarityIcons.docMemo
-                                        size: 20
-                                        color: ClarityTokens.accentText
-                                    }
-                                }
 
                                 ColumnLayout {
                                     Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
+                                    Layout.alignment: Qt.AlignVCenter
                                     spacing: 2
 
                                     Text {
                                         Layout.fillWidth: true
                                         textFormat: Text.PlainText
-                                        text: (root.doc && root.doc.title) ? String(root.doc.title) : ""
+                                        text: ClarityStrings.spacesResponses
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: root.responseCount === 1
+                                              ? ClarityStrings.spacesResponsesOne
+                                              : ClarityStrings.format(ClarityStrings.spacesResponsesMany, { count: root.responseCount })
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "spaceEnterReviewModeBtn"
+                                    Layout.alignment: Qt.AlignVCenter
+                                    variant: "primary"
+                                    implicitHeight: 34
+                                    text: ClarityStrings.spacesReviewMode
+                                    onClicked: if (root.appController) root.appController.enterReviewMode(root.postId)
+                                }
+                            }
+                        }
+
+                        // ---- TYPED CARD 3: DOCUMENT (Memo: `Open beside` default / `Showing beside ✓` + `Open in window`) ----
+                        Rectangle {
+                            visible: root.doc !== null
+                            objectName: "spaceDocumentCard"
+                            Layout.fillWidth: true
+                            implicitHeight: docCardCol.implicitHeight + ClarityTokens.space_s24
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+                            clip: true
+
+                            ColumnLayout {
+                                id: docCardCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: ClarityTokens.space_s16
+                                spacing: ClarityTokens.space_s12
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s12
+
+                                    Rectangle {
+                                        Layout.preferredWidth: 40
+                                        Layout.preferredHeight: 40
+                                        radius: ClarityTokens.radius_r10
+                                        color: ClarityTokens.surfaceSelected
+
+                                        ClarityIcon {
+                                            anchors.centerIn: parent
+                                            iconUrl: root.doc ? root.docIconForType(String(root.doc.doc_type)) : ClarityIcons.docMemo
+                                            size: 20
+                                            color: ClarityTokens.accentText
+                                        }
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 2
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: (root.doc && root.doc.title) ? String(root.doc.title) : ""
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            textFormat: Text.PlainText
+                                            text: root.doc ? root.docKindLabelForType(String(root.doc.doc_type)) : ""
+                                            color: ClarityTokens.textSecondary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                        }
+                                    }
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s8
+
+                                    // Default Memo action: `Open beside` / `Showing beside ✓`
+                                    ClarityButton {
+                                        objectName: "spaceDockMemoBtn"
+                                        visible: root.isMemoDoc
+                                        variant: root.isCurrentMemoDocked ? "secondary" : "primary"
+                                        active: root.isCurrentMemoDocked
+                                        implicitHeight: 34
+                                        iconSource: root.isCurrentMemoDocked ? ClarityIcons.actionCheck : ClarityIcons.docMemo
+                                        text: root.isCurrentMemoDocked
+                                              ? ClarityStrings.spacesMemoShowingBeside
+                                              : ClarityStrings.spacesMemoOpenBeside
+                                        onClicked: if (root.appController && root.doc) {
+                                            if (root.isCurrentMemoDocked) {
+                                                root.appController.closeDockedMemo()
+                                            } else {
+                                                root.appController.dockMemoInSpace(
+                                                    String(root.doc.id),
+                                                    root.doc.title ? String(root.doc.title) : "",
+                                                    root.doc.url ? String(root.doc.url) : "",
+                                                    root.commentsRoomId)
+                                            }
+                                        }
+                                    }
+
+                                    ClarityButton {
+                                        objectName: "spaceOpenDocumentBtn"
+                                        variant: root.isMemoDoc ? "secondary" : "primary"
+                                        implicitHeight: 34
+                                        iconSource: root.isMemoDoc ? ClarityIcons.messageExternalLink : ""
+                                        text: root.isMemoDoc
+                                              ? ClarityStrings.spacesMemoPopout
+                                              : (root.doc ? root.docActionLabelForType(String(root.doc.doc_type)) : ClarityStrings.officeOpenDocument)
+                                        onClicked: if (root.appController && root.doc) {
+                                            root.appController.openSpaceDocument(
+                                                String(root.doc.id),
+                                                String(root.doc.doc_type),
+                                                root.doc.title ? String(root.doc.title) : "",
+                                                root.doc.url ? String(root.doc.url) : "",
+                                                root.commentsRoomId)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- TYPED CARD 4: EVENT ----
+                        Rectangle {
+                            visible: root.eventInfo !== null
+                            objectName: "spaceEventCard"
+                            Layout.fillWidth: true
+                            implicitHeight: evCol.implicitHeight + ClarityTokens.space_s24
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+
+                            ColumnLayout {
+                                id: evCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: ClarityTokens.space_s16
+                                spacing: ClarityTokens.space_s4
+
+                                RowLayout {
+                                    spacing: ClarityTokens.space_s8
+                                    ClarityIcon { iconUrl: ClarityIcons.navCalendar; size: 16; color: ClarityTokens.accent }
+                                    Text {
+                                        textFormat: Text.PlainText
+                                        text: (root.eventInfo && root.eventInfo.starts_at)
+                                              ? String(root.eventInfo.starts_at)
+                                              : ((root.eventInfo && root.eventInfo.starts_on) ? String(root.eventInfo.starts_on) : "")
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_secondary
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+
+                                Text {
+                                    visible: Boolean(root.eventInfo && root.eventInfo.location)
+                                    textFormat: Text.PlainText
+                                    text: (root.eventInfo && root.eventInfo.location) ? String(root.eventInfo.location) : ""
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                }
+                            }
+                        }
+
+                        // ---- TYPED CARD 5: LINK / CTA ----
+                        Rectangle {
+                            visible: root.linkInfo !== null
+                            objectName: "spaceLinkCard"
+                            Layout.fillWidth: true
+                            implicitHeight: lnkRow.implicitHeight + ClarityTokens.space_s24
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+
+                            RowLayout {
+                                id: lnkRow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: ClarityTokens.space_s16
+                                spacing: ClarityTokens.space_s12
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: (root.linkInfo && root.linkInfo.title) ? String(root.linkInfo.title) : (root.linkInfo ? String(root.linkInfo.url) : "")
                                         color: ClarityTokens.textPrimary
                                         font.pixelSize: ClarityTokens.fontSize_rowTitle
                                         font.weight: Font.DemiBold
@@ -1031,355 +1422,344 @@ Rectangle {
                                     }
 
                                     Text {
+                                        visible: Boolean(root.linkInfo && root.linkInfo.description)
+                                        Layout.fillWidth: true
                                         textFormat: Text.PlainText
-                                        text: root.doc ? root.docKindLabelForType(String(root.doc.doc_type)) : ""
+                                        text: (root.linkInfo && root.linkInfo.description) ? String(root.linkInfo.description) : ""
                                         color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "spaceLinkOpenBtn"
+                                    variant: "secondary"
+                                    implicitHeight: 32
+                                    iconSource: ClarityIcons.messageExternalLink
+                                    text: ClarityStrings.spacesOpenInBrowser
+                                    onClicked: if (root.appController && root.linkInfo && root.linkInfo.url) {
+                                        root.appController.openLink(String(root.linkInfo.url))
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- TYPED CARD 6: GALLERY ----
+                        Flow {
+                            visible: root.galleryItems.length > 0
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            Repeater {
+                                model: root.galleryItems
+
+                                Rectangle {
+                                    required property var modelData
+                                    width: 160
+                                    height: 112
+                                    radius: ClarityTokens.radius_r6
+                                    color: ClarityTokens.surfaceRaised
+                                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                    border.color: ClarityTokens.separator
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        width: parent.width - ClarityTokens.space_s16
+                                        horizontalAlignment: Text.AlignHCenter
+                                        textFormat: Text.PlainText
+                                        text: (modelData.alt && String(modelData.alt).length > 0) ? String(modelData.alt) : ClarityStrings.inspectorSharedMedia
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- TYPED CARD 7: CURATED CONTRIBUTORS & CURATED SPACES ----
+                        ColumnLayout {
+                            visible: root.curatedContributors.length > 0 || root.curatedSpaces.length > 0
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            Flow {
+                                visible: root.curatedContributors.length > 0
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Repeater {
+                                    model: root.curatedContributors
+
+                                    Rectangle {
+                                        required property var modelData
+                                        implicitHeight: 30
+                                        implicitWidth: contribRow.implicitWidth + ClarityTokens.space_s16
+                                        radius: ClarityTokens.radius_capsule
+                                        color: ClarityTokens.surfaceRaised
+                                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                        border.color: ClarityTokens.separator
+
+                                        Row {
+                                            id: contribRow
+                                            anchors.centerIn: parent
+                                            spacing: ClarityTokens.space_s4
+
+                                            ClarityAvatar {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                size: 18
+                                                monogram: modelData.avatar_monogram ? String(modelData.avatar_monogram) : "?"
+                                                colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 0
+                                            }
+
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                textFormat: Text.PlainText
+                                                text: modelData.display_name ? String(modelData.display_name) : ""
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                            }
+                                        }
                                     }
                                 }
                             }
 
                             Flow {
+                                visible: root.curatedSpaces.length > 0
                                 Layout.fillWidth: true
                                 spacing: ClarityTokens.space_s8
 
-                                ClarityButton {
-                                    objectName: "spaceDockMemoBtn"
-                                    visible: root.isMemoDoc
-                                    variant: "secondary"
-                                    active: root.isCurrentMemoDocked
-                                    implicitHeight: 34
-                                    iconSource: ClarityIcons.docMemo
-                                    text: ClarityStrings.spacesMemoDock
-                                    onClicked: if (root.appController && root.doc) {
-                                        if (root.isCurrentMemoDocked) {
-                                            root.appController.closeDockedMemo()
-                                        } else {
-                                            root.appController.dockMemoInSpace(
-                                                String(root.doc.id),
-                                                root.doc.title ? String(root.doc.title) : "",
-                                                root.doc.url ? String(root.doc.url) : "",
-                                                root.commentsRoomId)
+                                Repeater {
+                                    model: root.curatedSpaces
+
+                                    ClarityButton {
+                                        required property var modelData
+                                        variant: "secondary"
+                                        implicitHeight: 30
+                                        iconSource: ClarityIcons.navSpaces
+                                        text: modelData.display_name ? String(modelData.display_name) : ""
+                                        onClicked: if (root.appController && modelData.id) {
+                                            root.appController.activateSpaceLens(String(modelData.id))
                                         }
                                     }
                                 }
-
-                                ClarityButton {
-                                    objectName: "spaceOpenDocumentBtn"
-                                    variant: "primary"
-                                    implicitHeight: 34
-                                    text: root.isMemoDoc
-                                          ? ClarityStrings.spacesMemoPopout
-                                          : (root.doc ? root.docActionLabelForType(String(root.doc.doc_type)) : ClarityStrings.officeOpenDocument)
-                                    onClicked: if (root.appController && root.doc) {
-                                        root.appController.openSpaceDocument(
-                                            String(root.doc.id),
-                                            String(root.doc.doc_type),
-                                            root.doc.title ? String(root.doc.title) : "",
-                                            root.doc.url ? String(root.doc.url) : "",
-                                            root.commentsRoomId)
-                                    }
-                                }
                             }
                         }
                     }
+                }
 
-                    // ---- TYPED CARD 4: EVENT ----
+                // Docked Native Yjs Memo Split View (Clean 1-row Header: title, ≤3 avatars, save status, Discussion (n), Open in window ↗, ⋯, ×)
+                Rectangle {
+                    id: dockedMemoPane
+                    objectName: "spaceDockedMemoPane"
+                    visible: root.hasDockedMemo && root.dockedMemoCtrl !== null
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumWidth: 360
+                    Layout.preferredWidth: root.useCompactReferenceStrip ? root.width : Math.round(root.width * 0.60)
+                    color: ClarityTokens.surfaceCanvas
+
                     Rectangle {
-                        visible: root.eventInfo !== null
-                        objectName: "spaceEventCard"
-                        Layout.fillWidth: true
-                        implicitHeight: evCol.implicitHeight + ClarityTokens.space_s24
-                        radius: ClarityTokens.radius_r10
-                        color: ClarityTokens.surfaceRaised
-                        border.width: Clarity.hairline(Screen.devicePixelRatio)
-                        border.color: ClarityTokens.separator
+                        visible: !root.useCompactReferenceStrip
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: Clarity.hairline(Screen.devicePixelRatio)
+                        color: ClarityTokens.separator
+                    }
 
-                        ColumnLayout {
-                            id: evCol
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: ClarityTokens.space_s16
-                            spacing: ClarityTokens.space_s4
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: root.useCompactReferenceStrip ? 0 : 1
+                        spacing: 0
+
+                        // Clean 1-row 44 px Docked Memo Header
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 44
+                            color: ClarityTokens.surfaceSidebar
 
                             RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: ClarityTokens.space_s12
+                                anchors.rightMargin: ClarityTokens.space_s8
                                 spacing: ClarityTokens.space_s8
-                                ClarityIcon { iconUrl: ClarityIcons.navCalendar; size: 16; color: ClarityTokens.accent }
-                                Text {
-                                    textFormat: Text.PlainText
-                                    text: (root.eventInfo && root.eventInfo.starts_at)
-                                          ? String(root.eventInfo.starts_at)
-                                          : ((root.eventInfo && root.eventInfo.starts_on) ? String(root.eventInfo.starts_on) : "")
-                                    color: ClarityTokens.textPrimary
-                                    font.pixelSize: ClarityTokens.fontSize_secondary
-                                    font.weight: Font.DemiBold
+
+                                ClarityIcon {
+                                    iconUrl: ClarityIcons.docMemo
+                                    size: 16
+                                    color: ClarityTokens.accent
                                 }
-                            }
 
-                            Text {
-                                visible: Boolean(root.eventInfo && root.eventInfo.location)
-                                textFormat: Text.PlainText
-                                text: (root.eventInfo && root.eventInfo.location) ? String(root.eventInfo.location) : ""
-                                color: ClarityTokens.textSecondary
-                                font.pixelSize: ClarityTokens.fontSize_caption
-                            }
-                        }
-                    }
-
-                    // ---- TYPED CARD 5: LINK / CTA ----
-                    Rectangle {
-                        visible: root.linkInfo !== null
-                        objectName: "spaceLinkCard"
-                        Layout.fillWidth: true
-                        implicitHeight: lnkRow.implicitHeight + ClarityTokens.space_s24
-                        radius: ClarityTokens.radius_r10
-                        color: ClarityTokens.surfaceRaised
-                        border.width: Clarity.hairline(Screen.devicePixelRatio)
-                        border.color: ClarityTokens.separator
-
-                        RowLayout {
-                            id: lnkRow
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: ClarityTokens.space_s16
-                            spacing: ClarityTokens.space_s12
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 2
-
+                                // Full title priority
                                 Text {
+                                    objectName: "spaceDockedMemoTitle"
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 80
                                     textFormat: Text.PlainText
-                                    text: (root.linkInfo && root.linkInfo.title) ? String(root.linkInfo.title) : (root.linkInfo ? String(root.linkInfo.url) : "")
+                                    text: root.dockedMemoTitle
                                     color: ClarityTokens.textPrimary
                                     font.pixelSize: ClarityTokens.fontSize_rowTitle
                                     font.weight: Font.DemiBold
                                     elide: Text.ElideRight
                                 }
 
-                                Text {
-                                    visible: Boolean(root.linkInfo && root.linkInfo.description)
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: (root.linkInfo && root.linkInfo.description) ? String(root.linkInfo.description) : ""
-                                    color: ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                    wrapMode: Text.Wrap
+                                // Up to 3 active collaborator avatars (`MemoDocumentController.collaborators`, Blocker #1!)
+                                Row {
+                                    objectName: "spaceDockedMemoCollaborators"
+                                    visible: Boolean(root.dockedMemoCtrl && root.dockedMemoCtrl.collaborators && root.dockedMemoCtrl.collaborators.length > 0)
+                                    spacing: 2
+
+                                    Repeater {
+                                        model: (root.dockedMemoCtrl && root.dockedMemoCtrl.collaborators)
+                                               ? root.dockedMemoCtrl.collaborators.slice(0, 3) : []
+
+                                        Rectangle {
+                                            required property var modelData
+                                            width: 22
+                                            height: 22
+                                            radius: 11
+                                            color: (modelData && modelData.color) ? String(modelData.color) : ClarityTokens.accent
+                                            border.width: 1.5
+                                            border.color: ClarityTokens.surfaceSidebar
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                textFormat: Text.PlainText
+                                                text: {
+                                                    const raw = (modelData && modelData.name) ? String(modelData.name).trim() : "?"
+                                                    const parts = raw.split(/\s+/)
+                                                    if (parts.length >= 2) {
+                                                        return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase()
+                                                    }
+                                                    return raw.slice(0, 2).toUpperCase()
+                                                }
+                                                color: "#FFFFFF"
+                                                font.pixelSize: 9
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Calm ADR-0014 Save Status
+                                Row {
+                                    visible: root.dockedMemoStatusLabel.length > 0
+                                    spacing: 4
+
+                                    ClarityIcon {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        iconUrl: root.dockedMemoStatusIcon
+                                        size: 13
+                                        color: ClarityTokens.textSecondary
+                                    }
+
+                                    Text {
+                                        objectName: "spaceDockedMemoSaveStatus"
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        textFormat: Text.PlainText
+                                        text: root.dockedMemoStatusLabel
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                    }
+                                }
+
+                                // Discussion (n) toggle ALWAYS bound to the docked Memo's own owner room (Blocker #1!)
+                                ClarityButton {
+                                    objectName: "spaceDockedMemoDiscussionBtn"
+                                    visible: root.dockedMemoDiscRoomId.length > 0
+                                    variant: "secondary"
+                                    active: Boolean(root.appController && root.appController.spaceDiscussionVisible &&
+                                                    String(root.appController.spaceDiscussionRoomId || "") === root.dockedMemoDiscRoomId)
+                                    implicitHeight: 28
+                                    iconSource: ClarityIcons.spacesDiscussion
+                                    text: root.dockedMemoDiscCount > 0
+                                          ? (ClarityStrings.spacesDiscussion + " (" + root.dockedMemoDiscCount + ")")
+                                          : ClarityStrings.spacesDiscussion
+                                    onClicked: if (root.appController && typeof root.appController.toggleDockedMemoDiscussion === "function") {
+                                        root.appController.toggleDockedMemoDiscussion()
+                                    }
+                                }
+
+                                // Open in window ↗
+                                ClarityButton {
+                                    objectName: "spaceDockedMemoPopoutBtn"
+                                    variant: "icon"
+                                    implicitWidth: 28
+                                    implicitHeight: 28
+                                    iconSource: ClarityIcons.messageExternalLink
+                                    accessibleLabel: ClarityStrings.spacesMemoPopout
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: ClarityStrings.spacesMemoPopout + " ↗"
+                                    onClicked: if (root.appController && typeof root.appController.popOutDockedMemo === "function") {
+                                        root.appController.popOutDockedMemo()
+                                    }
+                                }
+
+                                // `⋯` overflow menu for secondary controls (find, open in browser)
+                                ClarityButton {
+                                    id: dockedMemoMoreBtn
+                                    objectName: "spaceDockedMemoMoreBtn"
+                                    variant: "icon"
+                                    implicitWidth: 28
+                                    implicitHeight: 28
+                                    iconSource: ClarityIcons.actionMore
+                                    accessibleLabel: ClarityStrings.timelineMoreActions
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: ClarityStrings.timelineMoreActions
+                                    onClicked: dockedMemoOverflowMenu.popup(0, height + 2)
+
+                                    Menu {
+                                        id: dockedMemoOverflowMenu
+
+                                        MenuItem {
+                                            text: ClarityStrings.memoFind
+                                            onTriggered: dockedMemoEditor.openFind()
+                                        }
+
+                                        MenuItem {
+                                            visible: Boolean(root.dockedMemoCtrl && root.dockedMemoCtrl.browserUrl && String(root.dockedMemoCtrl.browserUrl).length > 0)
+                                            height: visible ? implicitHeight : 0
+                                            text: ClarityStrings.spacesOpenInBrowser + " ↗"
+                                            onTriggered: if (root.appController && root.dockedMemoCtrl) {
+                                                root.appController.openExternalUrl(String(root.dockedMemoCtrl.browserUrl))
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // `×` close docked Memo
+                                ClarityButton {
+                                    objectName: "spaceDockedMemoCloseBtn"
+                                    variant: "icon"
+                                    implicitWidth: 28
+                                    implicitHeight: 28
+                                    iconSource: ClarityIcons.actionClose
+                                    accessibleLabel: ClarityStrings.inspectorClose
+                                    onClicked: if (root.appController && typeof root.appController.closeDockedMemo === "function") {
+                                        root.appController.closeDockedMemo()
+                                    }
                                 }
                             }
-
-                            ClarityButton {
-                                objectName: "spaceLinkOpenBtn"
-                                variant: "secondary"
-                                implicitHeight: 32
-                                iconSource: ClarityIcons.messageExternalLink
-                                text: ClarityStrings.spacesOpenInBrowser
-                                onClicked: if (root.appController && root.linkInfo && root.linkInfo.url) {
-                                    root.appController.openLink(String(root.linkInfo.url))
-                                }
-                            }
-                        }
-                    }
-
-                    // ---- TYPED CARD 6: GALLERY ----
-                    Flow {
-                        visible: root.galleryItems.length > 0
-                        Layout.fillWidth: true
-                        spacing: ClarityTokens.space_s8
-
-                        Repeater {
-                            model: root.galleryItems
 
                             Rectangle {
-                                required property var modelData
-                                width: 160
-                                height: 112
-                                radius: ClarityTokens.radius_r6
-                                color: ClarityTokens.surfaceRaised
-                                border.width: Clarity.hairline(Screen.devicePixelRatio)
-                                border.color: ClarityTokens.separator
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    width: parent.width - ClarityTokens.space_s16
-                                    horizontalAlignment: Text.AlignHCenter
-                                    textFormat: Text.PlainText
-                                    text: (modelData.alt && String(modelData.alt).length > 0) ? String(modelData.alt) : ClarityStrings.inspectorSharedMedia
-                                    color: ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                    wrapMode: Text.Wrap
-                                }
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                height: Clarity.hairline(Screen.devicePixelRatio)
+                                color: ClarityTokens.separator
                             }
                         }
-                    }
 
-                    // ---- TYPED CARD 7: CURATED CONTRIBUTORS & CURATED SPACES ----
-                    ColumnLayout {
-                        visible: root.curatedContributors.length > 0 || root.curatedSpaces.length > 0
-                        Layout.fillWidth: true
-                        spacing: ClarityTokens.space_s8
-
-                        Flow {
-                            visible: root.curatedContributors.length > 0
+                        MemoEditorView {
+                            id: dockedMemoEditor
+                            objectName: "spaceDockedMemoEditor"
                             Layout.fillWidth: true
-                            spacing: ClarityTokens.space_s8
-
-                            Repeater {
-                                model: root.curatedContributors
-
-                                Rectangle {
-                                    required property var modelData
-                                    implicitHeight: 30
-                                    implicitWidth: contribRow.implicitWidth + ClarityTokens.space_s16
-                                    radius: ClarityTokens.radius_capsule
-                                    color: ClarityTokens.surfaceRaised
-                                    border.width: Clarity.hairline(Screen.devicePixelRatio)
-                                    border.color: ClarityTokens.separator
-
-                                    Row {
-                                        id: contribRow
-                                        anchors.centerIn: parent
-                                        spacing: ClarityTokens.space_s4
-
-                                        ClarityAvatar {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            size: 18
-                                            monogram: modelData.avatar_monogram ? String(modelData.avatar_monogram) : "?"
-                                            colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 0
-                                        }
-
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            textFormat: Text.PlainText
-                                            text: modelData.display_name ? String(modelData.display_name) : ""
-                                            color: ClarityTokens.textPrimary
-                                            font.pixelSize: ClarityTokens.fontSize_caption
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Flow {
-                            visible: root.curatedSpaces.length > 0
-                            Layout.fillWidth: true
-                            spacing: ClarityTokens.space_s8
-
-                            Repeater {
-                                model: root.curatedSpaces
-
-                                ClarityButton {
-                                    required property var modelData
-                                    variant: "secondary"
-                                    implicitHeight: 30
-                                    iconSource: ClarityIcons.navSpaces
-                                    text: modelData.display_name ? String(modelData.display_name) : ""
-                                    onClicked: if (root.appController && modelData.id) {
-                                        root.appController.activateSpaceLens(String(modelData.id))
-                                    }
-                                }
-                            }
+                            Layout.fillHeight: true
+                            docController: root.dockedMemoCtrl
                         }
                     }
                 }
-            }
-
-            // Optional Docked Native Yjs Memo Split View (`WP-M7-1d`, `Ctrl+\`)
-            Rectangle {
-                id: dockedMemoPane
-                objectName: "spaceDockedMemoPane"
-                visible: root.hasDockedMemo && root.dockedMemoCtrl !== null
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Layout.minimumWidth: 380
-                Layout.preferredWidth: Math.round(root.width * 0.60)
-                color: ClarityTokens.surfaceCanvas
-
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    width: Clarity.hairline(Screen.devicePixelRatio)
-                    color: ClarityTokens.separator
-                }
-
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 1
-                    spacing: 0
-
-                    // Compact 44 px Docked Memo Header
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 44
-                        color: ClarityTokens.surfaceSidebar
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: ClarityTokens.space_s12
-                            anchors.rightMargin: ClarityTokens.space_s8
-                            spacing: ClarityTokens.space_s8
-
-                            ClarityIcon {
-                                iconUrl: ClarityIcons.docMemo
-                                size: 16
-                                color: ClarityTokens.accent
-                            }
-
-                            Text {
-                                objectName: "spaceDockedMemoTitle"
-                                Layout.fillWidth: true
-                                textFormat: Text.PlainText
-                                text: root.dockedMemoTitle
-                                color: ClarityTokens.textPrimary
-                                font.pixelSize: ClarityTokens.fontSize_rowTitle
-                                font.weight: Font.DemiBold
-                                elide: Text.ElideRight
-                            }
-
-                            ClarityButton {
-                                objectName: "spaceDockedMemoPopoutBtn"
-                                variant: "secondary"
-                                implicitHeight: 28
-                                iconSource: ClarityIcons.messageExternalLink
-                                text: ClarityStrings.spacesMemoPopout
-                                onClicked: if (root.appController && typeof root.appController.popOutDockedMemo === "function") {
-                                    root.appController.popOutDockedMemo()
-                                }
-                            }
-
-                            ClarityButton {
-                                objectName: "spaceDockedMemoCloseBtn"
-                                variant: "icon"
-                                iconSource: ClarityIcons.actionClose
-                                accessibleLabel: ClarityStrings.inspectorClose
-                                onClicked: if (root.appController && typeof root.appController.closeDockedMemo === "function") {
-                                    root.appController.closeDockedMemo()
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.bottom: parent.bottom
-                            height: Clarity.hairline(Screen.devicePixelRatio)
-                            color: ClarityTokens.separator
-                        }
-                    }
-
-                    MemoEditorView {
-                        id: dockedMemoEditor
-                        objectName: "spaceDockedMemoEditor"
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        docController: root.dockedMemoCtrl
-                    }
-                }
-            }
             }
         }
     }

@@ -14,40 +14,58 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import io.alkem.messenger.core.ActivityBriefingGroupView
 import io.alkem.messenger.core.ActivityFeedFilter
 import io.alkem.messenger.core.AlkemioUiState
-import io.alkem.messenger.core.formatActivityGroupSummary
+import io.alkem.messenger.core.formatActivityGroupReason
+import io.alkem.messenger.core.formatActivitySinceLabel
+import io.alkem.messenger.core.formatActivitySinceSubtitle
 import io.alkem.messenger.design.ClarityAvatar
-import io.alkem.messenger.ui.spaces.PollCardModule
-import io.alkem.messenger.design.ClarityCountBadge
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
@@ -55,20 +73,22 @@ import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
-import uniffi.alkemio_ffi.DocumentKind
+import io.alkem.messenger.ui.spaces.PollCardModule
+import io.alkem.messenger.ui.trackTextInputFocus
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiPostItem
 
 /**
- * ADR-0016 Activity List Pane:
- * - Filter chips: `All`, `Unread`, `Mentions`, `Invitations` + `"Mark all read"` + Refresh.
- * - Trailing open-type glyph per row (pop-out Memo / Whiteboard / Chat / Browser) + selected row
- *   highlight on tablet.
- * - Tablet (`isCompact == false`): single tap selects into Column 3 (1s dwell mark-read);
- *   double-tap opens target immediately & marks read.
- * - Phone (`isCompact == true`): tapping a Chat or Memo/Whiteboard opens directly (marking read
- *   immediately); tapping other notification types pushes the full-screen [ActivityDetailCanvas].
+ * Calm Finite Activity Briefing (`docs/SPACES-UX-CONCEPT.md` §3.4, `WP-M7-1e`):
+ * - Header: `Activity`, quiet subtitle `Since yesterday · N Spaces`, Search & `⋯` menu (`Show`:
+ *   Everything / Mentions / Invitations / Unread only; `Mark all as read`). Zero visible filter chip
+ *   bar or manual refresh button; active filter renders as a single removable chip (`Mentions ×`).
+ * - Subject-first 2-line cards: Line 1 = `<Work title> · N new` + time; Line 2 = `<Real Space name> · <reason>`.
+ *   Zero inline buttons on collapsed group cards (only Invitations & Phone compact ballot have inline actions).
+ * - Finish line: `✓ That's everything`, followed by one quiet line `Still open (n) · Earlier ›`.
+ * - Phone thumb-zone `Next (n)` floating pill above tab bar; Tablet polls vote ONLY in detail pane.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ActivityFeedScreen(
     uiState: AlkemioUiState,
@@ -79,439 +99,640 @@ fun ActivityFeedScreen(
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onSelectFilter: (ActivityFeedFilter) -> Unit,
+    onSearchQueryChanged: (String) -> Unit = {},
+    onToggleStillOpenExpanded: () -> Unit = {},
+    onSetEarlierScreenVisible: (Boolean) -> Unit = {},
     onSelectNotification: (String) -> Unit,
     onOpenNotification: (FfiAlkemioNotificationItem) -> Unit,
     onMarkAllRead: () -> Unit,
+    onToggleRead: (String) -> Unit = {},
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit = { _, _, _ -> },
     onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
     onSubmitPollVote: (postId: String) -> Unit = {},
     onStartQueue: () -> Unit = {},
     onToggleGroupExpanded: (groupId: String) -> Unit = {},
     onMarkGroupRead: (itemIds: List<String>) -> Unit = {},
+    onReachedFinishLine: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val displayedItems = uiState.filteredAlkemioNotifications
     val briefing = uiState.activityBriefing
+    val summary = briefing.summary
 
-    Column(
+    var searchExpanded by remember { mutableStateOf(uiState.activitySearchQuery.isNotBlank()) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
+    // Dedicated Earlier screen (Phone pushes; Tablet replaces briefing list with Back, §3.4)
+    if (uiState.showActivityEarlierScreen) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(colors.surfaceSidebar),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .padding(horizontal = 4.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { onSetEarlierScreenVisible(false) }
+                        .semantics { contentDescription = ClarityStrings.spacesCmdJourneyBack },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionChevronLeft,
+                        size = 20.dp,
+                        tint = colors.accentText,
+                    )
+                }
+                Text(
+                    text = ClarityStrings.activityEarlier,
+                    style = type.title,
+                    color = colors.textPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            HorizontalDivider(color = colors.separator)
+            if (briefing.earlierGroups.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(ClaritySpace.s24.dp),
+                ) {
+                    Text(
+                        text = ClarityStrings.feedEmptyTitle,
+                        style = type.secondary,
+                        color = colors.textSecondary,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(ClaritySpace.s12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    items(items = briefing.earlierGroups, key = { "ea-screen-${it.groupId}" }) { groupView ->
+                        BriefingGroupOrRow(
+                            groupView = groupView,
+                            uiState = uiState,
+                            isCompact = isCompact,
+                            allowInlinePoll = false,
+                            resolveChatRoomId = resolveChatRoomId,
+                            onSelectNotification = onSelectNotification,
+                            onOpenNotification = onOpenNotification,
+                            onRespondInvitation = onRespondInvitation,
+                            onToggleGroupExpanded = onToggleGroupExpanded,
+                            onMarkGroupRead = onMarkGroupRead,
+                            onToggleRead = onToggleRead,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.surfaceSidebar),
     ) {
-        // Header: 56 dp height matching Chats header — Activity + Mark all read + Refresh
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .padding(start = ClaritySpace.s16.dp, end = 6.dp),
-        ) {
-            Text(
-                text = ClarityStrings.navActivity,
-                style = if (isCompact) type.display else type.title,
-                color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (uiState.alkemioNotificationsUnreadCount > 0u) {
-                TextButton(
-                    onClick = onMarkAllRead,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = ClarityStrings.feedMarkAllRead,
-                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.accentText,
-                        maxLines = 1,
-                    )
-                }
-            }
-            Box(
-                contentAlignment = Alignment.Center,
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Calm Header: Activity + `Since yesterday · N Spaces` + Search + `⋯` menu (§3.4)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .clip(CircleShape)
-                    .clickable(onClick = onRefresh),
+                    .fillMaxWidth()
+                    .padding(start = ClaritySpace.s16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             ) {
-                ClarityIconView(
-                    icon = ClarityIcon.StatusRefresh,
-                    size = 16.dp,
-                    tint = colors.textSecondary,
-                    contentDescription = "Refresh",
-                )
-            }
-            if (showCloseButton) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = ClarityStrings.navActivity,
+                        style = if (isCompact) type.display else type.title,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = formatActivitySinceSubtitle(
+                            distinctSpaceCount = summary.distinctSpaceCount,
+                            sinceLabel = formatActivitySinceLabel(uiState.lastBriefingCaughtUpMs),
+                        ),
+                        style = type.caption,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .minimumInteractiveComponentSize()
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .clickable(onClick = onClose),
-                ) {
-                    ClarityIconView(
-                        icon = ClarityIcon.ActionClose,
-                        size = 16.dp,
-                        tint = colors.textSecondary,
-                        contentDescription = ClarityStrings.inspectorClose,
-                    )
-                }
-            }
-        }
-
-        HorizontalDivider(color = colors.separator)
-
-        // Filter Chips Bar: uniform 32 dp equal-height chips vertically centered
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            item(key = "filter-all") {
-                ActivityFilterChip(
-                    label = ClarityStrings.feedTabAll,
-                    isSelected = uiState.activityFilter == ActivityFeedFilter.All,
-                    badgeCount = 0,
-                    onClick = { onSelectFilter(ActivityFeedFilter.All) },
-                )
-            }
-            item(key = "filter-unread") {
-                ActivityFilterChip(
-                    label = ClarityStrings.feedTabUnread,
-                    isSelected = uiState.activityFilter == ActivityFeedFilter.Unread,
-                    badgeCount = uiState.alkemioNotificationsUnreadCount.toInt(),
-                    onClick = { onSelectFilter(ActivityFeedFilter.Unread) },
-                )
-            }
-            item(key = "filter-mentions") {
-                ActivityFilterChip(
-                    label = ClarityStrings.feedTabMentions,
-                    isSelected = uiState.activityFilter == ActivityFeedFilter.Mentions,
-                    badgeCount = 0,
-                    onClick = { onSelectFilter(ActivityFeedFilter.Mentions) },
-                )
-            }
-            item(key = "filter-invitations") {
-                ActivityFilterChip(
-                    label = ClarityStrings.feedTabInvitations,
-                    isSelected = uiState.activityFilter == ActivityFeedFilter.Invitations,
-                    badgeCount = 0,
-                    onClick = { onSelectFilter(ActivityFeedFilter.Invitations) },
-                )
-            }
-        }
-
-        HorizontalDivider(color = colors.separator)
-
-        // Feed Body
-        when {
-            !uiState.alkemioNotificationsError.isNullOrBlank() && displayedItems.isEmpty() -> {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(ClaritySpace.s24.dp),
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ClarityIconView(
-                            icon = ClarityIcon.StatusAlert,
-                            size = 24.dp,
-                            tint = colors.warning,
-                        )
-                        Text(
-                            text = ClarityStrings.feedErrorLoading,
-                            style = type.rowTitle,
-                            color = colors.textPrimary,
-                        )
-                        Text(
-                            text = uiState.alkemioNotificationsError,
-                            style = type.caption,
-                            color = colors.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                        Button(
-                            onClick = onRefresh,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = colors.textOnAccent,
-                            ),
-                        ) {
-                            Text(ClarityStrings.actionTryAgain)
-                        }
-                    }
-                }
-            }
-            uiState.isLoadingAlkemioNotifications && displayedItems.isEmpty() -> {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.accent,
-                    )
-                }
-            }
-            displayedItems.isEmpty() -> {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(ClaritySpace.s24.dp),
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ClarityIconView(
-                            icon = ClarityIcon.NavActivity,
-                            size = 28.dp,
-                            tint = colors.textTertiary,
-                        )
-                        Text(
-                            text = ClarityStrings.feedEmptyTitle,
-                            style = type.rowTitle,
-                            color = colors.textPrimary,
-                        )
-                        Text(
-                            text = ClarityStrings.feedEmptyBody,
-                            style = type.secondary,
-                            color = colors.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-            }
-            else -> {
-                LazyColumn(
-                    contentPadding = PaddingValues(ClaritySpace.s12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("activity_feed_list"),
-                ) {
-                    if (briefing.needsYouGroups.isNotEmpty()) {
-                        item(key = "section-needs-you") {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = ClarityStrings.activityNeedsYou.uppercase(),
-                                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.accentText,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                        .clickable(onClick = onStartQueue),
-                                ) {
-                                    Text(
-                                        text = "${ClarityStrings.activityQueueNext} (${briefing.needsYou.size})",
-                                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.textOnAccent,
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(colors.accent)
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    )
-                                }
+                        .clickable {
+                            searchExpanded = !searchExpanded
+                            if (!searchExpanded && uiState.activitySearchQuery.isNotEmpty()) {
+                                onSearchQueryChanged("")
                             }
                         }
-                        items(items = briefing.needsYouGroups, key = { "ny-${it.groupId}" }) { groupView ->
-                            BriefingGroupOrRow(
-                                groupView = groupView,
-                                uiState = uiState,
-                                isCompact = isCompact,
-                                allowInlinePoll = true,
-                                resolveChatRoomId = resolveChatRoomId,
-                                onSelectNotification = onSelectNotification,
-                                onOpenNotification = onOpenNotification,
-                                onRespondInvitation = onRespondInvitation,
-                                onTogglePollOption = onTogglePollOption,
-                                onSubmitPollVote = onSubmitPollVote,
-                                onToggleGroupExpanded = onToggleGroupExpanded,
-                                onMarkGroupRead = onMarkGroupRead,
-                            )
-                        }
-                    }
+                        .semantics { contentDescription = ClarityStrings.inspectorSearch },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionSearch,
+                        size = 18.dp,
+                        tint = if (searchExpanded) colors.accentText else colors.textSecondary,
+                    )
+                }
 
-                    if (briefing.movedGroups.isNotEmpty()) {
-                        item(key = "section-moved") {
-                            BriefingSectionLabel(label = ClarityStrings.activityMoved)
-                        }
-                        items(items = briefing.movedGroups, key = { "mv-${it.groupId}" }) { groupView ->
-                            BriefingGroupOrRow(
-                                groupView = groupView,
-                                uiState = uiState,
-                                isCompact = isCompact,
-                                resolveChatRoomId = resolveChatRoomId,
-                                onSelectNotification = onSelectNotification,
-                                onOpenNotification = onOpenNotification,
-                                onRespondInvitation = onRespondInvitation,
-                                onToggleGroupExpanded = onToggleGroupExpanded,
-                                onMarkGroupRead = onMarkGroupRead,
-                            )
-                        }
+                Box {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable { showOverflowMenu = true }
+                            .semantics { contentDescription = ClarityStrings.timelineMoreActions },
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.ActionMore,
+                            size = 18.dp,
+                            tint = colors.textSecondary,
+                        )
                     }
-
-                    // Calm finite divider: `✓ That's everything`
-                    item(key = "divider-all-caught-up") {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
-                        ) {
-                            HorizontalDivider(
-                                color = colors.separator,
-                                modifier = Modifier.weight(1f),
+                    DropdownMenu(
+                        expanded = showOverflowMenu,
+                        onDismissRequest = { showOverflowMenu = false },
+                        containerColor = colors.surfaceOverlay,
+                    ) {
+                        Text(
+                            text = ClarityStrings.activityFilterShow.uppercase(),
+                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        )
+                        listOf(
+                            ActivityFeedFilter.All to ClarityStrings.activityFilterEverything,
+                            ActivityFeedFilter.Mentions to ClarityStrings.feedTabMentions,
+                            ActivityFeedFilter.Invitations to ClarityStrings.feedTabInvitations,
+                            ActivityFeedFilter.Unread to ClarityStrings.activityFilterUnreadOnly,
+                        ).forEach { (filter, label) ->
+                            val selected = uiState.activityFilter == filter
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = label,
+                                        style = type.bodySmall.copy(
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        ),
+                                        color = if (selected) colors.accentText else colors.textPrimary,
+                                    )
+                                },
+                                trailingIcon = if (selected) {
+                                    { ClarityIconView(icon = ClarityIcon.ActionCheck, size = 15.dp, tint = colors.accentText) }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onSelectFilter(filter)
+                                },
                             )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(colors.surfaceRaised)
-                                    .border(1.dp, colors.separator, CircleShape)
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                ClarityIconView(
-                                    icon = ClarityIcon.ActionCheck,
-                                    size = 12.dp,
-                                    tint = colors.success,
-                                )
+                        }
+                        HorizontalDivider(color = colors.separator)
+                        DropdownMenuItem(
+                            text = {
                                 Text(
-                                    text = ClarityStrings.activityAllCaughtUp,
-                                    style = type.badge.copy(fontWeight = FontWeight.Medium),
+                                    text = ClarityStrings.feedMarkAllRead,
+                                    style = type.bodySmall,
+                                    color = colors.textPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                ClarityIconView(icon = ClarityIcon.ActionCheckDouble, size = 15.dp, tint = colors.textSecondary)
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onMarkAllRead()
+                            },
+                        )
+                    }
+                }
+
+                if (showCloseButton) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onClose)
+                            .semantics { contentDescription = ClarityStrings.inspectorClose },
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.ActionClose,
+                            size = 16.dp,
+                            tint = colors.textSecondary,
+                        )
+                    }
+                }
+            }
+
+            if (searchExpanded) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ClaritySpace.s16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                        .background(colors.surfaceCanvas)
+                        .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.ActionSearch, size = 15.dp, tint = colors.textSecondary)
+                    BasicTextField(
+                        value = uiState.activitySearchQuery,
+                        onValueChange = onSearchQueryChanged,
+                        singleLine = true,
+                        textStyle = type.bodySmall.copy(color = colors.textPrimary),
+                        cursorBrush = SolidColor(colors.accent),
+                        modifier = Modifier
+                            .weight(1f)
+                            .trackTextInputFocus()
+                            .testTag("activity_search_input"),
+                        decorationBox = { inner ->
+                            if (uiState.activitySearchQuery.isEmpty()) {
+                                Text(
+                                    text = ClarityStrings.navActivity,
+                                    style = type.bodySmall,
                                     color = colors.textSecondary,
                                 )
                             }
-                            HorizontalDivider(
-                                color = colors.separator,
-                                modifier = Modifier.weight(1f),
+                            inner()
+                        },
+                    )
+                    if (uiState.activitySearchQuery.isNotEmpty()) {
+                        ClarityIconView(
+                            icon = ClarityIcon.ActionClose,
+                            size = 14.dp,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.clickable { onSearchQueryChanged("") },
+                        )
+                    }
+                }
+            }
+
+            // Active non-default filter shown as a single removable chip (`Mentions ×`, §3.4)
+            if (uiState.activityFilter != ActivityFeedFilter.All) {
+                val filterLabel = when (uiState.activityFilter) {
+                    ActivityFeedFilter.Unread -> ClarityStrings.activityFilterUnreadOnly
+                    ActivityFeedFilter.Mentions -> ClarityStrings.feedTabMentions
+                    ActivityFeedFilter.Invitations -> ClarityStrings.feedTabInvitations
+                    ActivityFeedFilter.All -> ClarityStrings.activityFilterEverything
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ClaritySpace.s16.dp, vertical = 2.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable { onSelectFilter(ActivityFeedFilter.All) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceSelected)
+                                .border(1.dp, colors.accent, CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = filterLabel,
+                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.accentText,
+                            )
+                            ClarityIconView(
+                                icon = ClarityIcon.ActionClose,
+                                size = 12.dp,
+                                tint = colors.accentText,
                             )
                         }
                     }
+                }
+            }
 
-                    if (briefing.stillOpenGroups.isNotEmpty()) {
-                        item(key = "section-still-open") {
-                            BriefingSectionLabel(label = ClarityStrings.activityStillOpen)
+            HorizontalDivider(color = colors.separator)
+
+            // Feed Body with Pull-to-Refresh (§3.4, B7)
+            PullToRefreshBox(
+                isRefreshing = uiState.isLoadingAlkemioNotifications && displayedItems.isNotEmpty(),
+                onRefresh = onRefresh,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+            when {
+                !uiState.alkemioNotificationsError.isNullOrBlank() && displayedItems.isEmpty() -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(ClaritySpace.s24.dp),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ClarityIconView(icon = ClarityIcon.StatusAlert, size = 24.dp, tint = colors.warning)
+                            Text(
+                                text = ClarityStrings.feedErrorLoading,
+                                style = type.rowTitle,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = uiState.alkemioNotificationsError,
+                                style = type.caption,
+                                color = colors.textSecondary,
+                                textAlign = TextAlign.Center,
+                            )
+                            Button(
+                                onClick = onRefresh,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.accent,
+                                    contentColor = colors.textOnAccent,
+                                ),
+                            ) {
+                                Text(ClarityStrings.actionTryAgain)
+                            }
                         }
-                        items(items = briefing.stillOpenGroups, key = { "so-${it.groupId}" }) { groupView ->
-                            BriefingGroupOrRow(
-                                groupView = groupView,
-                                uiState = uiState,
-                                isCompact = isCompact,
-                                resolveChatRoomId = resolveChatRoomId,
-                                onSelectNotification = onSelectNotification,
-                                onOpenNotification = onOpenNotification,
-                                onRespondInvitation = onRespondInvitation,
-                                onToggleGroupExpanded = onToggleGroupExpanded,
-                                onMarkGroupRead = onMarkGroupRead,
+                    }
+                }
+                uiState.isLoadingAlkemioNotifications && displayedItems.isEmpty() -> {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = colors.accent)
+                    }
+                }
+                displayedItems.isEmpty() -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(ClaritySpace.s24.dp),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ClarityIconView(icon = ClarityIcon.NavActivity, size = 28.dp, tint = colors.textSecondary)
+                            Text(text = ClarityStrings.feedEmptyTitle, style = type.rowTitle, color = colors.textPrimary)
+                            Text(
+                                text = ClarityStrings.feedEmptyBody,
+                                style = type.secondary,
+                                color = colors.textSecondary,
+                                textAlign = TextAlign.Center,
                             )
                         }
                     }
-
-                    if (briefing.earlierGroups.isNotEmpty()) {
-                        item(key = "section-earlier") {
-                            BriefingSectionLabel(label = ClarityStrings.activityEarlier)
+                }
+                else -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(
+                            start = ClaritySpace.s12.dp,
+                            end = ClaritySpace.s12.dp,
+                            top = ClaritySpace.s12.dp,
+                            bottom = if (isCompact && briefing.needsYou.isNotEmpty()) 76.dp else ClaritySpace.s16.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("activity_feed_list"),
+                    ) {
+                        if (briefing.needsYouGroups.isNotEmpty()) {
+                            item(key = "section-needs-you") {
+                                BriefingSectionLabel(label = ClarityStrings.activityNeedsYou)
+                            }
+                            items(items = briefing.needsYouGroups, key = { "ny-${it.groupId}" }) { groupView ->
+                                BriefingGroupOrRow(
+                                    groupView = groupView,
+                                    uiState = uiState,
+                                    isCompact = isCompact,
+                                    // Phone renders compact inline ballot; Tablet votes ONLY in detail pane (§3.4)!
+                                    allowInlinePoll = isCompact,
+                                    resolveChatRoomId = resolveChatRoomId,
+                                    onSelectNotification = onSelectNotification,
+                                    onOpenNotification = onOpenNotification,
+                                    onRespondInvitation = onRespondInvitation,
+                                    onTogglePollOption = onTogglePollOption,
+                                    onSubmitPollVote = onSubmitPollVote,
+                                    onToggleGroupExpanded = onToggleGroupExpanded,
+                                    onMarkGroupRead = onMarkGroupRead,
+                                    onToggleRead = onToggleRead,
+                                )
+                            }
                         }
-                        items(items = briefing.earlierGroups, key = { "ea-${it.groupId}" }) { groupView ->
-                            BriefingGroupOrRow(
-                                groupView = groupView,
-                                uiState = uiState,
-                                isCompact = isCompact,
-                                resolveChatRoomId = resolveChatRoomId,
-                                onSelectNotification = onSelectNotification,
-                                onOpenNotification = onOpenNotification,
-                                onRespondInvitation = onRespondInvitation,
-                                onToggleGroupExpanded = onToggleGroupExpanded,
-                                onMarkGroupRead = onMarkGroupRead,
-                            )
-                        }
-                    }
 
-                    if (uiState.alkemioNotificationsHasMore) {
-                        item(key = "load-more") {
-                            Box(
-                                contentAlignment = Alignment.Center,
+                        if (briefing.movedGroups.isNotEmpty()) {
+                            item(key = "section-moved") {
+                                BriefingSectionLabel(label = ClarityStrings.activityMoved)
+                            }
+                            items(items = briefing.movedGroups, key = { "mv-${it.groupId}" }) { groupView ->
+                                BriefingGroupOrRow(
+                                    groupView = groupView,
+                                    uiState = uiState,
+                                    isCompact = isCompact,
+                                    allowInlinePoll = false,
+                                    resolveChatRoomId = resolveChatRoomId,
+                                    onSelectNotification = onSelectNotification,
+                                    onOpenNotification = onOpenNotification,
+                                    onRespondInvitation = onRespondInvitation,
+                                    onToggleGroupExpanded = onToggleGroupExpanded,
+                                    onMarkGroupRead = onMarkGroupRead,
+                                    onToggleRead = onToggleRead,
+                                )
+                            }
+                        }
+
+                        // Calm finite finish line: `✓ That's everything` (§3.4)
+                        item(key = "divider-all-caught-up") {
+                            LaunchedEffect(Unit) {
+                                onReachedFinishLine()
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
+                                    .padding(vertical = 8.dp, horizontal = 4.dp),
                             ) {
-                                TextButton(
-                                    onClick = onLoadMore,
-                                    enabled = !uiState.isLoadingAlkemioNotifications,
+                                HorizontalDivider(color = colors.separator, modifier = Modifier.weight(1f))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.surfaceRaised)
+                                        .border(1.dp, colors.separator, CircleShape)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
+                                    ClarityIconView(icon = ClarityIcon.ActionCheck, size = 12.dp, tint = colors.success)
                                     Text(
-                                        text = ClarityStrings.feedLoadMore,
-                                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.accent,
+                                        text = ClarityStrings.activityAllCaughtUp,
+                                        style = type.badge.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.textSecondary,
                                     )
+                                }
+                                HorizontalDivider(color = colors.separator, modifier = Modifier.weight(1f))
+                            }
+                        }
+
+                        // One quiet row below finish line: `Still open (n) · Earlier ›` (§3.4)
+                        if (briefing.stillOpenGroups.isNotEmpty() || briefing.earlierGroups.isNotEmpty()) {
+                            item(key = "section-still-open-earlier-row") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp),
+                                ) {
+                                    if (briefing.stillOpenGroups.isNotEmpty()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                                                .clickable(onClick = onToggleStillOpenExpanded)
+                                                .padding(horizontal = 6.dp),
+                                        ) {
+                                            Text(
+                                                text = ClarityStrings.activityStillOpenCount
+                                                    .replace("{count}", briefing.stillOpen.size.toString()),
+                                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                                color = colors.textSecondary,
+                                            )
+                                            ClarityIconView(
+                                                icon = if (uiState.isActivityStillOpenExpanded) {
+                                                    ClarityIcon.ActionChevronUp
+                                                } else {
+                                                    ClarityIcon.ActionChevronDown
+                                                },
+                                                size = 13.dp,
+                                                tint = colors.textSecondary,
+                                            )
+                                        }
+                                    }
+                                    if (briefing.stillOpenGroups.isNotEmpty() && briefing.earlierGroups.isNotEmpty()) {
+                                        Text(text = "·", style = type.caption, color = colors.textSecondary)
+                                    }
+                                    if (briefing.earlierGroups.isNotEmpty()) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                                                .clickable { onSetEarlierScreenVisible(true) }
+                                                .padding(horizontal = 6.dp),
+                                        ) {
+                                            Text(
+                                                text = ClarityStrings.activityEarlierDisclosure,
+                                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                                color = colors.accentText,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (briefing.stillOpenGroups.isNotEmpty() && uiState.isActivityStillOpenExpanded) {
+                            item(key = "section-still-open") {
+                                BriefingSectionLabel(label = ClarityStrings.activityStillOpen)
+                            }
+                            items(items = briefing.stillOpenGroups, key = { "so-${it.groupId}" }) { groupView ->
+                                BriefingGroupOrRow(
+                                    groupView = groupView,
+                                    uiState = uiState,
+                                    isCompact = isCompact,
+                                    allowInlinePoll = false,
+                                    resolveChatRoomId = resolveChatRoomId,
+                                    onSelectNotification = onSelectNotification,
+                                    onOpenNotification = onOpenNotification,
+                                    onRespondInvitation = onRespondInvitation,
+                                    onToggleGroupExpanded = onToggleGroupExpanded,
+                                    onMarkGroupRead = onMarkGroupRead,
+                                    onToggleRead = onToggleRead,
+                                )
+                            }
+                        }
+
+                        if (uiState.alkemioNotificationsHasMore) {
+                            item(key = "load-more") {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 8.dp),
+                                ) {
+                                    TextButton(
+                                        onClick = onLoadMore,
+                                        enabled = !uiState.isLoadingAlkemioNotifications,
+                                    ) {
+                                        Text(
+                                            text = ClarityStrings.feedLoadMore,
+                                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.accentText,
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            }
         }
-    }
-}
 
-@Composable
-private fun ActivityFilterChip(
-    label: String,
-    isSelected: Boolean,
-    badgeCount: Int,
-    onClick: () -> Unit,
-) {
-    val colors = ClarityTheme.colors
-    val type = ClarityTheme.typography
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .semantics { selected = isSelected }
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            modifier = Modifier
-                .height(34.dp)
-                .clip(CircleShape)
-                .background(if (isSelected) colors.surfaceSelected else colors.surfaceRaised)
-                .border(
-                    width = 1.dp,
-                    color = if (isSelected) colors.accent.copy(alpha = 0.55f) else colors.separator,
-                    shape = CircleShape,
-                )
-                .padding(horizontal = 10.dp),
-        ) {
-            Text(
-                text = label,
-                style = type.caption.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
-                // High-contrast textPrimary on surfaceSelected (>= 7.9:1 Dark, >= 12.4:1 Light)
-                color = if (isSelected) colors.textPrimary else colors.textSecondary,
-                maxLines = 1,
-            )
-            if (badgeCount > 0) {
-                ClarityCountBadge(count = badgeCount, isMuted = false)
+        // Phone thumb-zone bottom-right `Next (n)` pill above tab bar (§3.1 #1)
+        if (isCompact && briefing.needsYou.isNotEmpty() && !uiState.showActivityEarlierScreen) {
+            Surface(
+                shape = CircleShape,
+                color = colors.accent,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = ClaritySpace.s16.dp, bottom = ClaritySpace.s12.dp)
+                    .heightIn(min = 48.dp)
+                    .clickable(onClick = onStartQueue),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text(
+                        text = "${ClarityStrings.activityQueueNext} (${summary.needsYouBadgeCount})",
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textOnAccent,
+                    )
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionChevronRight,
+                        size = 14.dp,
+                        tint = colors.textOnAccent,
+                    )
+                }
             }
         }
     }
@@ -525,10 +746,11 @@ private fun BriefingSectionLabel(label: String) {
         text = label.uppercase(),
         style = type.badge.copy(fontWeight = FontWeight.SemiBold),
         color = colors.textSecondary,
-        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        modifier = Modifier.padding(start = 4.dp, top = 6.dp, bottom = 2.dp),
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BriefingGroupOrRow(
     groupView: ActivityBriefingGroupView,
@@ -543,10 +765,11 @@ private fun BriefingGroupOrRow(
     onSubmitPollVote: (postId: String) -> Unit = {},
     onToggleGroupExpanded: (String) -> Unit,
     onMarkGroupRead: (List<String>) -> Unit,
+    onToggleRead: (String) -> Unit = {},
 ) {
     if (!groupView.isGrouped) {
         BriefingNotificationRow(
-            item = groupView.primaryItem,
+            groupView = groupView,
             uiState = uiState,
             isCompact = isCompact,
             allowInlinePoll = allowInlinePoll,
@@ -556,6 +779,7 @@ private fun BriefingGroupOrRow(
             onRespondInvitation = onRespondInvitation,
             onTogglePollOption = onTogglePollOption,
             onSubmitPollVote = onSubmitPollVote,
+            onToggleRead = onToggleRead,
         )
         return
     }
@@ -569,9 +793,13 @@ private fun BriefingGroupOrRow(
     val hasSelectedChild = !isCompact && groupView.items.any { it.id == uiState.selectedNotificationId }
     val cardBg = if (hasSelectedChild && !isExpanded) colors.surfaceSelected else colors.surfaceCanvas
     val cardBorder = if (hasSelectedChild && !isExpanded) colors.accent else colors.separator
+    val secondaryInk = if (hasSelectedChild && !isExpanded) colors.textPrimary else colors.textSecondary
+    val workTitle = group.targetTitle?.takeIf { it.isNotBlank() } ?: primary.title
+    val spaceName = group.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() && !it.equals("Spaces", ignoreCase = true) }
+    val reasonLine = formatActivityGroupReason(group, fallbackBody = primary.body)
+    var showContextMenu by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        // Main grouped stacked card
         Column(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
@@ -579,31 +807,62 @@ private fun BriefingGroupOrRow(
                 .clip(cardShape)
                 .background(cardBg)
                 .border(1.dp, cardBorder, cardShape)
-                .clickable { onToggleGroupExpanded(groupView.groupId) }
-                .padding(12.dp),
+                .combinedClickable(
+                    onClick = {
+                        // Tapping the card opens `group.primaryItemId` (mention-first per §3.4)!
+                        if (isCompact) {
+                            onOpenNotification(primary)
+                        } else {
+                            onSelectNotification(primary.id)
+                        }
+                    },
+                    onLongClick = { showContextMenu = true },
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            // Header row: overlapped actor avatar stack (with unread dot) + timestamp
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                // Up to 3 gently overlapped avatars (+ `+N` chip) with primary on top so monograms never clip
                 Box {
-                    Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
-                        val distinctItems = groupView.items.distinctBy { it.actorName ?: it.id }.take(3)
-                        distinctItems.forEach { member ->
+                    val distinctItems = groupView.items.distinctBy { it.actorName ?: it.id }
+                    val shown = distinctItems.take(3)
+                    val extra = (distinctItems.size - 3).coerceAtLeast(0)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy((-4).dp),
+                    ) {
+                        shown.forEachIndexed { idx, member ->
                             Box(
                                 modifier = Modifier
+                                    .zIndex((shown.size - idx).toFloat())
                                     .clip(CircleShape)
-                                    .border(1.5.dp, cardBg, CircleShape)
-                                    .padding(1.dp),
+                                    .border(1.5.dp, cardBg, CircleShape),
                             ) {
                                 ClarityAvatar(
                                     monogram = member.actorAvatarMonogram,
                                     colorIndex = member.actorAvatarColorIndex,
-                                    size = 30.dp,
+                                    size = 26.dp,
                                     localImagePath = member.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                                     presenceBorderColor = cardBg,
+                                )
+                            }
+                        }
+                        if (extra > 0) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceRaised)
+                                    .border(1.5.dp, cardBg, CircleShape),
+                            ) {
+                                Text(
+                                    text = "+$extra",
+                                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.textSecondary,
                                 )
                             }
                         }
@@ -612,6 +871,7 @@ private fun BriefingGroupOrRow(
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
+                                .zIndex(10f)
                                 .offset(x = (-1).dp, y = (-1).dp)
                                 .size(6.dp)
                                 .clip(CircleShape)
@@ -619,126 +879,221 @@ private fun BriefingGroupOrRow(
                         )
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = formatCompactTimestamp(group.latestCreatedAtMs),
-                    style = type.badge,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                )
-            }
 
-            // Full-width summary headline so target title & update count never truncate on Phone or Tablet
-            Text(
-                text = formatActivityGroupSummary(group),
-                style = type.rowTitle.copy(
-                    fontWeight = if (group.unreadCount > 0u) FontWeight.SemiBold else FontWeight.Medium,
-                ),
-                color = colors.textPrimary,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            if (primary.body.isNotBlank()) {
-                Text(
-                    text = primary.body,
-                    style = type.secondary,
-                    color = colors.textSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            // Expand / Collapse + Single Mark-All-Read controls (both >= 48 dp touch targets)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Box(
-                    contentAlignment = Alignment.CenterStart,
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable { onToggleGroupExpanded(groupView.groupId) },
+                // Subject-first 2-line content (§3.4)
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.weight(1f),
                 ) {
+                    // Line 1: `<Work title>` (truncates before count!) + `· N new` (strictly when unread > 0!) + time
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceRaised)
-                            .border(1.dp, colors.separator, CircleShape)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        ClarityIconView(
-                            icon = if (isExpanded) ClarityIcon.ActionChevronDown else ClarityIcon.ActionChevronRight,
-                            size = 13.dp,
-                            tint = colors.accentText,
-                        )
-                        Text(
-                            text = if (isExpanded) {
-                                ClarityStrings.activityGroupCollapse
-                            } else {
-                                ClarityStrings.activityGroupExpand.replace("{count}", group.totalCount.toString())
-                            },
-                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.accentText,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.weight(1f))
-
-                if (group.unreadCount > 0u) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .clickable { onMarkGroupRead(group.itemIds) },
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(colors.surfaceRaised)
-                                .border(1.dp, colors.separator, CircleShape)
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            ClarityIconView(
-                                icon = ClarityIcon.ActionCheck,
-                                size = 12.dp,
-                                tint = colors.accentText,
-                            )
                             Text(
-                                text = ClarityStrings.feedMarkRead,
-                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.accentText,
+                                text = workTitle,
+                                style = type.rowTitle.copy(
+                                    fontWeight = if (group.unreadCount > 0u) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
+                            if (group.unreadCount > 0u) {
+                                val countSuffix = ClarityStrings.activityGroupNewCount
+                                    .substringAfter("{title}", " · {count} new")
+                                    .replace("{count}", group.unreadCount.toString())
+                                Text(
+                                    text = countSuffix,
+                                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.accentText,
+                                    maxLines = 1,
+                                )
+                            }
                         }
+                        Text(
+                            text = formatCompactTimestamp(group.latestCreatedAtMs),
+                            style = type.badge,
+                            color = secondaryInk,
+                            maxLines = 1,
+                        )
                     }
+
+                    // Line 2: `<Real Space name>` · `<reason>` flowing cleanly across up to 2 lines so mentions never clip
+                    val clampedSpace = spaceName?.let { name ->
+                        if (name.length > 22) name.take(21).trimEnd() + "…" else name
+                    }
+                    Text(
+                        text = buildAnnotatedString {
+                            if (clampedSpace != null) {
+                                withStyle(
+                                    SpanStyle(
+                                        color = if (hasSelectedChild && !isExpanded) colors.textPrimary else colors.accentText,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                ) {
+                                    append(clampedSpace)
+                                }
+                                if (reasonLine.isNotBlank()) {
+                                    withStyle(SpanStyle(color = secondaryInk)) {
+                                        append(" · ")
+                                    }
+                                }
+                            }
+                            withStyle(SpanStyle(color = secondaryInk)) {
+                                append(reasonLine)
+                            }
+                        },
+                        style = type.secondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                // Trailing chevron expands/collapses group (48 dp target; NO inline buttons on collapsed card!)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { onToggleGroupExpanded(groupView.groupId) }
+                        .semantics {
+                            contentDescription = if (isExpanded) {
+                                ClarityStrings.activityGroupCollapse
+                            } else {
+                                ClarityStrings.activityGroupExpand.replace("{count}", group.totalCount.toString())
+                            }
+                        },
+                ) {
+                    ClarityIconView(
+                        icon = if (isExpanded) ClarityIcon.ActionChevronDown else ClarityIcon.ActionChevronRight,
+                        size = 16.dp,
+                        tint = colors.textSecondary,
+                    )
                 }
             }
 
+            // Context menu on long-press (Mark as read lives here, not as inline button on collapsed card)
+            DropdownMenu(
+                expanded = showContextMenu,
+                onDismissRequest = { showContextMenu = false },
+                containerColor = colors.surfaceOverlay,
+            ) {
+                if (group.unreadCount > 0u) {
+                    DropdownMenuItem(
+                        text = { Text(ClarityStrings.feedMarkRead, style = type.bodySmall, color = colors.textPrimary) },
+                        leadingIcon = { ClarityIconView(icon = ClarityIcon.ActionCheck, size = 15.dp, tint = colors.accentText) },
+                        onClick = {
+                            showContextMenu = false
+                            onMarkGroupRead(group.itemIds)
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (isExpanded) ClarityStrings.activityGroupCollapse else ClarityStrings.activityGroupExpand.replace("{count}", group.totalCount.toString()),
+                            style = type.bodySmall,
+                            color = colors.textPrimary,
+                        )
+                    },
+                    onClick = {
+                        showContextMenu = false
+                        onToggleGroupExpanded(groupView.groupId)
+                    },
+                )
+            }
+
+            // Expanded group: up to 5 compact 1–2 line child rows (`Author · time · excerpt`), never repeating Space or parent title!
             if (isExpanded) {
                 HorizontalDivider(color = colors.separator)
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(top = 4.dp),
-                ) {
-                    groupView.items.forEach { child ->
-                        BriefingNotificationRow(
-                            item = child,
-                            uiState = uiState,
-                            isCompact = isCompact,
-                            allowInlinePoll = false,
-                            resolveChatRoomId = resolveChatRoomId,
-                            onSelectNotification = onSelectNotification,
-                            onOpenNotification = onOpenNotification,
-                            onRespondInvitation = onRespondInvitation,
-                        )
+                val visibleChildren = groupView.items.take(5)
+                val overflowCount = (groupView.items.size - 5).coerceAtLeast(0)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    visibleChildren.forEach { child ->
+                        val childSelected = !isCompact && uiState.selectedNotificationId == child.id
+                        val author = child.actorName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson
+                        val excerpt = child.body.trim()
+                            .removePrefix("$author mentioned you:")
+                            .removePrefix("$author replied:")
+                            .removePrefix("$author commented:")
+                            .trim()
+                        val timeText = formatCompactTimestamp(child.createdAtMs)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                                .background(if (childSelected) colors.surfaceSelected else Color.Transparent)
+                                .clickable {
+                                    if (isCompact) onOpenNotification(child) else onSelectNotification(child.id)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            ClarityAvatar(
+                                monogram = child.actorAvatarMonogram,
+                                colorIndex = child.actorAvatarColorIndex,
+                                size = 24.dp,
+                                localImagePath = child.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
+                                presenceBorderColor = if (childSelected) colors.surfaceSelected else cardBg,
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = colors.textPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    ) {
+                                        append(author)
+                                    }
+                                    withStyle(SpanStyle(color = colors.textSecondary)) {
+                                        append(" · ")
+                                        append(timeText)
+                                    }
+                                    if (excerpt.isNotEmpty()) {
+                                        withStyle(
+                                            SpanStyle(
+                                                color = if (childSelected) colors.textPrimary else colors.textSecondary,
+                                            ),
+                                        ) {
+                                            append(" · ")
+                                            append(excerpt)
+                                        }
+                                    }
+                                },
+                                style = type.secondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    if (overflowCount > 0) {
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable { onOpenNotification(primary) }
+                                .padding(horizontal = 8.dp),
+                        ) {
+                            Text(
+                                text = ClarityStrings.activityGroupMoreInDiscussion
+                                    .replace("{count}", overflowCount.toString()),
+                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.accentText,
+                            )
+                        }
                     }
                 }
             }
@@ -765,7 +1120,7 @@ private fun BriefingGroupOrRow(
 
 @Composable
 private fun BriefingNotificationRow(
-    item: FfiAlkemioNotificationItem,
+    groupView: ActivityBriefingGroupView,
     uiState: AlkemioUiState,
     isCompact: Boolean,
     allowInlinePoll: Boolean = false,
@@ -775,7 +1130,10 @@ private fun BriefingNotificationRow(
     onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit,
     onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
     onSubmitPollVote: (postId: String) -> Unit = {},
+    onToggleRead: (String) -> Unit = {},
 ) {
+    val item = groupView.primaryItem
+    val reasonLine = formatActivityGroupReason(groupView.group, fallbackBody = item.body)
     val chatRoomId = resolveChatRoomId(item)
     val isSelectedRow = !isCompact && uiState.selectedNotificationId == item.id
     val inviteAction = uiState.activeInvitationActionFor(item)
@@ -789,8 +1147,8 @@ private fun BriefingNotificationRow(
 
     NotificationCard(
         item = item,
+        reasonLine = reasonLine,
         isSelected = isSelectedRow,
-        hasChatTarget = chatRoomId != null,
         avatarPath = item.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
         showInlineInviteActions = showInviteActions,
         isRespondingInvite = isResponding,
@@ -813,6 +1171,7 @@ private fun BriefingNotificationRow(
         onSubmitPollVote = {
             if (inlinePollPost != null) onSubmitPollVote(inlinePollPost.id)
         },
+        onToggleRead = { onToggleRead(item.id) },
         onClick = {
             if (isCompact) {
                 if (item.documentTarget != null ||
@@ -831,12 +1190,18 @@ private fun BriefingNotificationRow(
     )
 }
 
+/**
+ * Single Activity Item Card using the same subject-first 2-line layout as collapsed groups (§3.4):
+ * - Line 1: `<Work title>` + time
+ * - Line 2: `<Real Space name>` (<= 40% width, NEVER generic `"Spaces"`) · `<reason or excerpt>`
+ * - Only Invitations (`Accept` / `Decline`) and Phone compact ballot (`Submit`) have inline actions!
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NotificationCard(
     item: FfiAlkemioNotificationItem,
+    reasonLine: String,
     isSelected: Boolean,
-    hasChatTarget: Boolean,
     avatarPath: String?,
     showInlineInviteActions: Boolean = false,
     isRespondingInvite: Boolean = false,
@@ -847,6 +1212,7 @@ private fun NotificationCard(
     isSubmittingPoll: Boolean = false,
     onTogglePollOption: (String) -> Unit = {},
     onSubmitPollVote: () -> Unit = {},
+    onToggleRead: () -> Unit = {},
     onClick: () -> Unit,
     onDoubleClick: () -> Unit,
 ) {
@@ -855,32 +1221,12 @@ private fun NotificationCard(
     val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
     val cardBg = if (isSelected) colors.surfaceSelected else colors.surfaceCanvas
     val cardBorder = if (isSelected) colors.accent else colors.separator
-    // Keep WCAG-AA >= 4.5:1 across all text & icons on surfaceSelected
     val secondaryInk = if (isSelected) colors.textPrimary else colors.textSecondary
+    val subjectTitle = item.documentTarget?.title?.takeIf { it.isNotBlank() } ?: item.title
+    val spaceName = item.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() && !it.equals("Spaces", ignoreCase = true) }
+    var showContextMenu by remember { mutableStateOf(false) }
 
-    val docTarget = item.documentTarget
-    val hasCommentTarget = !item.targetRoomId.isNullOrBlank() && !item.targetMessageId.isNullOrBlank()
-    val hasSpaceTarget = !item.targetSpaceId.isNullOrBlank()
-    val trailingIcon = when {
-        docTarget?.kind == DocumentKind.MEMO -> ClarityIcon.DocPopOut
-        docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityIcon.DocWhiteboard
-        docTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityIcon.DocOfficeSheet
-        docTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityIcon.DocOfficeSlides
-        docTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityIcon.DocOfficeDrawing
-        docTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityIcon.DocOfficeText
-        docTarget?.kind == DocumentKind.PDF -> ClarityIcon.ComposerFile
-        hasCommentTarget -> ClarityIcon.SpacesDiscussion
-        hasChatTarget -> ClarityIcon.NavChats
-        hasSpaceTarget -> ClarityIcon.NavSpaces
-        !item.browserUrl.isNullOrBlank() -> ClarityIcon.MessageExternalLink
-        else -> null
-    }
-    val trailingTint = when {
-        isSelected -> colors.textPrimary
-        docTarget != null || hasChatTarget || hasCommentTarget || hasSpaceTarget -> colors.accent
-        else -> colors.textSecondary
-    }
-
+    Box(modifier = Modifier.fillMaxWidth()) {
     Row(
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -893,14 +1239,15 @@ private fun NotificationCard(
             .combinedClickable(
                 onClick = onClick,
                 onDoubleClick = onDoubleClick,
+                onLongClick = { showContextMenu = true },
             )
-            .padding(12.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Box {
             ClarityAvatar(
                 monogram = item.actorAvatarMonogram,
                 colorIndex = item.actorAvatarColorIndex,
-                size = 38.dp,
+                size = 34.dp,
                 localImagePath = avatarPath,
                 presenceBorderColor = cardBg,
             )
@@ -920,18 +1267,19 @@ private fun NotificationCard(
             verticalArrangement = Arrangement.spacedBy(3.dp),
             modifier = Modifier.weight(1f),
         ) {
+            // Line 1: `<Work title>` + timestamp
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = item.title,
+                    text = subjectTitle,
                     style = type.rowTitle.copy(
                         fontWeight = if (item.isRead) FontWeight.Medium else FontWeight.SemiBold,
                     ),
                     color = colors.textPrimary,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -943,54 +1291,37 @@ private fun NotificationCard(
                 )
             }
 
-            if (item.body.isNotBlank()) {
+            // Line 2: `<Real Space name>` · `<reason or excerpt>` flowing cleanly across up to 2 lines
+            val clampedSpace = spaceName?.let { name ->
+                if (name.length > 22) name.take(21).trimEnd() + "…" else name
+            }
+            if (clampedSpace != null || reasonLine.isNotBlank()) {
                 Text(
-                    text = item.body,
+                    text = buildAnnotatedString {
+                        if (clampedSpace != null) {
+                            withStyle(
+                                SpanStyle(
+                                    color = if (isSelected) colors.textPrimary else colors.accentText,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            ) {
+                                append(clampedSpace)
+                            }
+                            if (reasonLine.isNotBlank()) {
+                                withStyle(SpanStyle(color = secondaryInk)) {
+                                    append(" · ")
+                                }
+                            }
+                        }
+                        withStyle(SpanStyle(color = secondaryInk)) {
+                            append(reasonLine)
+                        }
+                    },
                     style = type.secondary,
-                    color = secondaryInk,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 3.dp),
-            ) {
-                val label = when {
-                    docTarget?.kind == DocumentKind.MEMO -> ClarityStrings.feedKindMemo
-                    docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
-                    docTarget?.kind == DocumentKind.OFFICE_SHEET -> ClarityStrings.officeTypeSheet
-                    docTarget?.kind == DocumentKind.OFFICE_SLIDES -> ClarityStrings.officeTypeSlides
-                    docTarget?.kind == DocumentKind.OFFICE_DRAWING -> ClarityStrings.officeTypeDrawing
-                    docTarget?.kind == DocumentKind.OFFICE_TEXT -> ClarityStrings.officeTypeText
-                    docTarget?.kind == DocumentKind.PDF -> ClarityStrings.pdfKindLabel
-                    hasCommentTarget -> ClarityStrings.spacesComments
-                    hasChatTarget -> ClarityStrings.feedOpenChat
-                    hasSpaceTarget -> ClarityStrings.spacesTitle
-                    else -> notificationKindLabel(item)
-                }
-                Text(
-                    text = label,
-                    style = type.badge.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
-                    color = when {
-                        isSelected -> colors.textPrimary
-                        docTarget != null || hasChatTarget || hasCommentTarget || hasSpaceTarget -> colors.accent
-                        else -> colors.textSecondary
-                    },
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f),
-                )
-                if (trailingIcon != null) {
-                    ClarityIconView(
-                        icon = trailingIcon,
-                        size = 14.dp,
-                        tint = trailingTint,
-                    )
-                }
             }
 
             if (showInlineInviteActions) {
@@ -1035,16 +1366,45 @@ private fun NotificationCard(
             }
 
             if (inlinePollPost?.poll != null) {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 PollCardModule(
                     poll = inlinePollPost.poll!!,
                     draftSelection = inlinePollDraft,
                     isSubmitting = isSubmittingPoll,
                     canVote = inlinePollPost.can.vote,
+                    compact = true,
                     onToggleOption = onTogglePollOption,
                     onSubmit = onSubmitPollVote,
                 )
             }
         }
+    }
+
+    DropdownMenu(
+        expanded = showContextMenu,
+        onDismissRequest = { showContextMenu = false },
+        containerColor = colors.surfaceOverlay,
+    ) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = if (item.isRead) ClarityStrings.feedMarkUnread else ClarityStrings.feedMarkRead,
+                    style = type.bodySmall,
+                    color = colors.textPrimary,
+                )
+            },
+            leadingIcon = {
+                ClarityIconView(
+                    icon = if (item.isRead) ClarityIcon.NavActivity else ClarityIcon.ActionCheck,
+                    size = 15.dp,
+                    tint = colors.accentText,
+                )
+            },
+            onClick = {
+                showContextMenu = false
+                onToggleRead()
+            },
+        )
+    }
     }
 }

@@ -4,10 +4,14 @@ import io.alkem.messenger.design.ClarityStrings
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiActivityBriefingGroup
 import uniffi.alkemio_ffi.FfiActivityBriefingSection
+import uniffi.alkemio_ffi.FfiActivityBriefingSummary
+import uniffi.alkemio_ffi.FfiActivityGroupReasonKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiCachedPdfDocument
+import uniffi.alkemio_ffi.FfiDockedMemoLayoutMode
 import uniffi.alkemio_ffi.FfiPollChoiceHintKind
 import uniffi.alkemio_ffi.FfiPollContentView
+import uniffi.alkemio_ffi.FfiPollResultsVisibility
 import uniffi.alkemio_ffi.FfiPollSelectionEvaluation
 import uniffi.alkemio_ffi.FfiPollStatus
 import uniffi.alkemio_ffi.FfiPostContentKind
@@ -62,6 +66,7 @@ data class ActiveDiscussionState(
     val contextStartToken: String? = null,
     val contextEndToken: String? = null,
     val composerText: String = "",
+    val quotedExcerpt: String? = null,
     val isSending: Boolean = false,
     val canSend: Boolean = true,
     val canReact: Boolean = true,
@@ -152,13 +157,129 @@ object RustSpacesContractHelpers {
         )
     }
 
+    fun summarizeActivityBriefing(
+        items: List<FfiAlkemioNotificationItem>,
+        answeredRequestIds: List<String>,
+        votedPollPostIds: List<String>,
+        completedQueueItemIds: List<String>,
+    ): FfiActivityBriefingSummary {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.summarizeActivityBriefing(
+                    items = items,
+                    answeredRequestIds = answeredRequestIds,
+                    votedPollPostIds = votedPollPostIds,
+                    completedQueueItemIds = completedQueueItemIds,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        var needsYouCount = 0u
+        var movedCount = 0u
+        var stillOpenCount = 0u
+        var earlierCount = 0u
+        val activeSpaces = mutableSetOf<String>()
+        for (item in items) {
+            when (
+                classifyActivityBriefingSection(
+                    item = item,
+                    answeredRequestIds = answeredRequestIds,
+                    votedPollPostIds = votedPollPostIds,
+                    completedQueueItemIds = completedQueueItemIds,
+                )
+            ) {
+                FfiActivityBriefingSection.NEEDS_YOU -> {
+                    needsYouCount += 1u
+                    item.targetSpaceId?.trim()?.takeIf { it.isNotEmpty() }?.let { activeSpaces.add(it) }
+                }
+                FfiActivityBriefingSection.MOVED -> {
+                    movedCount += 1u
+                    item.targetSpaceId?.trim()?.takeIf { it.isNotEmpty() }?.let { activeSpaces.add(it) }
+                }
+                FfiActivityBriefingSection.STILL_OPEN -> stillOpenCount += 1u
+                FfiActivityBriefingSection.EARLIER -> earlierCount += 1u
+            }
+        }
+        return FfiActivityBriefingSummary(
+            needsYouBadgeCount = needsYouCount,
+            movedCount = movedCount,
+            stillOpenCount = stillOpenCount,
+            earlierCount = earlierCount,
+            distinctSpaceCount = activeSpaces.size.toUInt(),
+            stillOpenExpandedByDefault = needsYouCount == 0u && movedCount == 0u && stillOpenCount > 0u,
+        )
+    }
+
+    fun shouldShowPollResults(
+        hasVoted: Boolean,
+        resultsVisibility: FfiPollResultsVisibility,
+        hasOptionCounts: Boolean,
+    ): Boolean {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.shouldShowPollResults(
+                    hasVoted = hasVoted,
+                    resultsVisibility = resultsVisibility,
+                    hasOptionCounts = hasOptionCounts,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        return hasOptionCounts && (resultsVisibility == FfiPollResultsVisibility.VISIBLE || hasVoted)
+    }
+
+    fun shouldShowPollTotal(
+        hasVoted: Boolean,
+        resultsVisibility: FfiPollResultsVisibility,
+        hasTotal: Boolean,
+    ): Boolean {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.shouldShowPollTotal(
+                    hasVoted = hasVoted,
+                    resultsVisibility = resultsVisibility,
+                    hasTotal = hasTotal,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        return hasTotal && (resultsVisibility != FfiPollResultsVisibility.HIDDEN || hasVoted)
+    }
+
+    fun resolveDockedMemoLayout(windowWidthLogical: UInt): FfiDockedMemoLayoutMode {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.resolveDockedMemoLayout(windowWidthLogical)
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        return when {
+            windowWidthLogical >= 1640u -> FfiDockedMemoLayoutMode.FULL_WORKBENCH
+            windowWidthLogical >= 1340u -> FfiDockedMemoLayoutMode.AUTO_HIDE_SIDEBAR
+            windowWidthLogical >= 1000u -> FfiDockedMemoLayoutMode.REFERENCE_STRIP_SIDE_DISCUSSION
+            else -> FfiDockedMemoLayoutMode.REFERENCE_STRIP_OVERLAY_DRAWER
+        }
+    }
+
     internal fun groupActivityBriefingItemsKotlinFallback(
         items: List<FfiAlkemioNotificationItem>,
         answeredRequestIds: List<String>,
         votedPollPostIds: List<String>,
         completedQueueItemIds: List<String>,
     ): List<FfiActivityBriefingGroup> {
-        val groups = mutableListOf<FfiActivityBriefingGroup>()
+        class GroupMeta(
+            var group: FfiActivityBriefingGroup,
+            var newestMentionTs: Long?,
+            var bestReasonPrio: Int,
+            var bestReasonTs: Long,
+            var hasResponseComment: Boolean,
+        )
+
+        val groups = mutableListOf<GroupMeta>()
         val indexByKey = mutableMapOf<Pair<FfiActivityBriefingSection, String>, Int>()
         for (item in items) {
             val section = classifyActivityBriefingSection(
@@ -167,69 +288,148 @@ object RustSpacesContractHelpers {
                 votedPollPostIds = votedPollPostIds,
                 completedQueueItemIds = completedQueueItemIds,
             )
+            val prio = itemReasonPriority(item)
+            val isMention = prio == 3
+            val kindLc = item.kind.trim().lowercase(java.util.Locale.ROOT)
+            val isResponseComment = kindLc.contains("contribution") || kindLc.contains("response")
+            val itemReasonKind = when (prio) {
+                3 -> FfiActivityGroupReasonKind.MENTION
+                2 -> FfiActivityGroupReasonKind.REPLY
+                else -> FfiActivityGroupReasonKind.LATEST_UPDATE
+            }
+            val spaceId = item.targetSpaceId?.trim()?.takeIf { it.isNotEmpty() }
+            val spaceName = item.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() }
+            val actor = item.actorName?.trim()?.takeIf { it.isNotEmpty() }
+            val excerpt = item.body.trim().takeIf { it.isNotEmpty() }
             val postId = item.targetPostId?.trim()?.takeIf { it.isNotEmpty() }
             if (isGroupableReplyNotification(item) && postId != null) {
                 val key = section to postId
                 val existingIdx = indexByKey[key]
                 if (existingIdx != null) {
-                    val g = groups[existingIdx]
+                    val meta = groups[existingIdx]
+                    val g = meta.group
                     val nextItemIds = g.itemIds + item.id
                     val nextActors = g.actorNames.toMutableList()
-                    val actor = item.actorName?.trim()?.takeIf { it.isNotEmpty() }
                     if (actor != null && nextActors.none { eqIgnoreAsciiCase(it, actor) }) {
                         nextActors.add(actor)
                     }
-                    val newerPrimary = item.createdAtMs > g.latestCreatedAtMs
-                    groups[existingIdx] = g.copy(
-                        primaryItemId = if (newerPrimary) item.id else g.primaryItemId,
+                    var nextPrimaryId = g.primaryItemId
+                    var nextLatestTs = g.latestCreatedAtMs
+                    if (item.createdAtMs > nextLatestTs) {
+                        nextLatestTs = item.createdAtMs
+                        if (meta.newestMentionTs == null) {
+                            nextPrimaryId = item.id
+                        }
+                    }
+                    if (isMention && (meta.newestMentionTs == null || item.createdAtMs > meta.newestMentionTs!!)) {
+                        meta.newestMentionTs = item.createdAtMs
+                        nextPrimaryId = item.id
+                    }
+                    meta.hasResponseComment = meta.hasResponseComment || isResponseComment
+                    var nextReasonKind = g.reasonKind
+                    var nextReasonActor = g.reasonActor
+                    var nextReasonExcerpt = g.reasonExcerpt
+                    if (prio > meta.bestReasonPrio || (prio == meta.bestReasonPrio && item.createdAtMs > meta.bestReasonTs)) {
+                        meta.bestReasonPrio = prio
+                        meta.bestReasonTs = item.createdAtMs
+                        nextReasonKind = itemReasonKind
+                        nextReasonActor = actor
+                        nextReasonExcerpt = excerpt
+                    }
+                    meta.group = g.copy(
+                        primaryItemId = nextPrimaryId,
                         itemIds = nextItemIds,
+                        targetSpaceId = g.targetSpaceId ?: spaceId,
+                        targetSpaceName = g.targetSpaceName ?: spaceName,
                         actorNames = nextActors,
+                        reasonKind = nextReasonKind,
+                        reasonActor = nextReasonActor,
+                        reasonExcerpt = nextReasonExcerpt,
                         totalCount = g.totalCount + 1u,
                         unreadCount = g.unreadCount + if (!item.isRead) 1u else 0u,
-                        latestCreatedAtMs = if (newerPrimary) item.createdAtMs else g.latestCreatedAtMs,
+                        latestCreatedAtMs = nextLatestTs,
                         isGrouped = nextItemIds.size > 1,
                     )
                     continue
                 }
-                val actors = listOfNotNull(item.actorName?.trim()?.takeIf { it.isNotEmpty() })
+                val actors = listOfNotNull(actor)
                 val targetTitle = item.documentTarget?.title?.takeIf { it.trim().isNotEmpty() }
                     ?: item.title.takeIf { it.trim().isNotEmpty() }
                 indexByKey[key] = groups.size
                 groups.add(
-                    FfiActivityBriefingGroup(
-                        groupId = "${rustSectionGroupPrefix(section)}:$postId",
+                    GroupMeta(
+                        group = FfiActivityBriefingGroup(
+                            groupId = "${rustSectionGroupPrefix(section)}:$postId",
+                            section = section,
+                            primaryItemId = item.id,
+                            itemIds = listOf(item.id),
+                            targetPostId = postId,
+                            targetTitle = targetTitle,
+                            actorNames = actors,
+                            totalCount = 1u,
+                            unreadCount = if (!item.isRead) 1u else 0u,
+                            latestCreatedAtMs = item.createdAtMs,
+                            isGrouped = false,
+                            targetSpaceId = spaceId,
+                            targetSpaceName = spaceName,
+                            reasonKind = itemReasonKind,
+                            reasonActor = actor,
+                            reasonExcerpt = excerpt,
+                        ),
+                        newestMentionTs = if (isMention) item.createdAtMs else null,
+                        bestReasonPrio = prio,
+                        bestReasonTs = item.createdAtMs,
+                        hasResponseComment = isResponseComment,
+                    ),
+                )
+                continue
+            }
+            val actors = listOfNotNull(actor)
+            groups.add(
+                GroupMeta(
+                    group = FfiActivityBriefingGroup(
+                        groupId = item.id,
                         section = section,
                         primaryItemId = item.id,
                         itemIds = listOf(item.id),
                         targetPostId = postId,
-                        targetTitle = targetTitle,
+                        targetTitle = item.title.takeIf { it.trim().isNotEmpty() },
                         actorNames = actors,
                         totalCount = 1u,
                         unreadCount = if (!item.isRead) 1u else 0u,
                         latestCreatedAtMs = item.createdAtMs,
                         isGrouped = false,
+                        targetSpaceId = spaceId,
+                        targetSpaceName = spaceName,
+                        reasonKind = itemReasonKind,
+                        reasonActor = actor,
+                        reasonExcerpt = excerpt,
                     ),
-                )
-                continue
-            }
-            val actors = listOfNotNull(item.actorName?.trim()?.takeIf { it.isNotEmpty() })
-            groups.add(
-                FfiActivityBriefingGroup(
-                    groupId = item.id,
-                    section = section,
-                    primaryItemId = item.id,
-                    itemIds = listOf(item.id),
-                    targetPostId = postId,
-                    targetTitle = item.title.takeIf { it.trim().isNotEmpty() },
-                    actorNames = actors,
-                    totalCount = 1u,
-                    unreadCount = if (!item.isRead) 1u else 0u,
-                    latestCreatedAtMs = item.createdAtMs,
-                    isGrouped = false,
+                    newestMentionTs = if (isMention) item.createdAtMs else null,
+                    bestReasonPrio = prio,
+                    bestReasonTs = item.createdAtMs,
+                    hasResponseComment = isResponseComment,
                 ),
             )
         }
-        return groups
+        return groups.map { meta ->
+            if (meta.bestReasonPrio < 2 && meta.group.totalCount > 1u && meta.hasResponseComment) {
+                meta.group.copy(reasonKind = FfiActivityGroupReasonKind.COMMENTS_ON_RESPONSE)
+            } else {
+                meta.group
+            }
+        }
+    }
+
+    private fun itemReasonPriority(item: FfiAlkemioNotificationItem): Int {
+        val kindLc = item.kind.trim().lowercase(java.util.Locale.ROOT)
+        return when {
+            kindLc.contains("mention") &&
+                !kindLc.contains("organization") &&
+                !kindLc.contains("adminmentioned") -> 3
+            kindLc.contains("reply") -> 2
+            else -> 1
+        }
     }
 
     private fun rustSectionGroupPrefix(section: FfiActivityBriefingSection): String = when (section) {
@@ -494,6 +694,14 @@ data class ActivityBriefingSections(
     val movedGroups: List<ActivityBriefingGroupView> = emptyList(),
     val stillOpenGroups: List<ActivityBriefingGroupView> = emptyList(),
     val earlierGroups: List<ActivityBriefingGroupView> = emptyList(),
+    val summary: FfiActivityBriefingSummary = FfiActivityBriefingSummary(
+        needsYouBadgeCount = needsYou.size.toUInt(),
+        movedCount = moved.size.toUInt(),
+        stillOpenCount = stillOpen.size.toUInt(),
+        earlierCount = earlier.size.toUInt(),
+        distinctSpaceCount = 0u,
+        stillOpenExpandedByDefault = needsYou.isEmpty() && moved.isEmpty() && stillOpen.isNotEmpty(),
+    ),
 ) {
     val hasFreshItems: Boolean
         get() = needsYou.isNotEmpty() || moved.isNotEmpty()
@@ -503,6 +711,115 @@ data class ActivityBriefingSections(
 
     val needsYouQueue: List<FfiAlkemioNotificationItem>
         get() = needsYou
+}
+
+/**
+ * Computes the relative `"Since …"` label from the last time the user reached `✓ That's everything`
+ * (`this morning`, `yesterday`, or short weekday `Mon`–`Sun`, `docs/SPACES-UX-CONCEPT.md` §3.4).
+ */
+fun formatActivitySinceLabel(
+    lastCaughtUpMs: Long?,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    if (lastCaughtUpMs == null || lastCaughtUpMs <= 0L) return ClarityStrings.activitySinceYesterday
+    val zone = java.time.ZoneId.systemDefault()
+    val today = java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    val thenDate = java.time.Instant.ofEpochMilli(lastCaughtUpMs).atZone(zone).toLocalDate()
+    val days = java.time.temporal.ChronoUnit.DAYS.between(thenDate, today)
+    return when {
+        days <= 0L -> ClarityStrings.activitySinceThisMorning
+        days == 1L -> ClarityStrings.activitySinceYesterday
+        else -> thenDate.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.ENGLISH)
+    }
+}
+
+/**
+ * Formats the quiet Activity header subtitle (`Since yesterday · N Spaces`, §3.4).
+ */
+fun formatActivitySinceSubtitle(
+    distinctSpaceCount: UInt,
+    sinceLabel: String = ClarityStrings.activitySinceYesterday,
+): String = when (distinctSpaceCount) {
+    0u -> ClarityStrings.activitySinceSpacesMany
+        .replace("{since}", sinceLabel)
+        .replace("{count}", "0")
+    1u -> ClarityStrings.activitySinceSpacesOne
+        .replace("{since}", sinceLabel)
+    else -> ClarityStrings.activitySinceSpacesMany
+        .replace("{since}", sinceLabel)
+        .replace("{count}", distinctSpaceCount.toString())
+}
+
+/**
+ * Formats the priority-ordered Line 2 reason for a subject-first Activity card (§3.4):
+ * Mention -> Reply -> Comments on your response -> Latest excerpt.
+ * Strips redundant Space name suffix so Line 2 never repeats `<Space name> · … in <Space name>`.
+ */
+fun formatActivityGroupReason(
+    group: FfiActivityBriefingGroup,
+    fallbackBody: String = "",
+): String {
+    val actor = group.reasonActor?.trim()?.takeIf { it.isNotEmpty() }
+        ?: group.actorNames.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        ?: ClarityStrings.headerUnknownPerson
+    val spaceName = group.targetSpaceName?.trim()?.takeIf { it.isNotEmpty() }
+    var rawExcerpt = (group.reasonExcerpt?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackBody.trim())
+        .removePrefix("$actor mentioned you:")
+        .removePrefix("$actor replied:")
+        .removePrefix("$actor commented:")
+        .trim()
+        .trim('"')
+    if (spaceName != null) {
+        val redundantSuffix = " in $spaceName"
+        if (rawExcerpt.endsWith("$redundantSuffix.", ignoreCase = true)) {
+            rawExcerpt = rawExcerpt.dropLast(redundantSuffix.length + 1).trimEnd() + "."
+        } else if (rawExcerpt.endsWith(redundantSuffix, ignoreCase = true)) {
+            rawExcerpt = rawExcerpt.dropLast(redundantSuffix.length).trimEnd()
+        }
+    }
+    return when (group.reasonKind) {
+        FfiActivityGroupReasonKind.MENTION -> if (rawExcerpt.isNotEmpty()) {
+            ClarityStrings.activityGroupReasonMentioned
+                .replace("{actor}", actor)
+                .replace("{excerpt}", rawExcerpt)
+        } else {
+            fallbackBody
+        }
+        FfiActivityGroupReasonKind.REPLY -> if (rawExcerpt.isNotEmpty()) {
+            ClarityStrings.activityGroupReasonReplied
+                .replace("{actor}", actor)
+                .replace("{excerpt}", rawExcerpt)
+        } else {
+            fallbackBody
+        }
+        FfiActivityGroupReasonKind.COMMENTS_ON_RESPONSE ->
+            ClarityStrings.activityGroupReasonCommentsOnResponse
+                .replace("{count}", group.totalCount.toString())
+        FfiActivityGroupReasonKind.LATEST_UPDATE,
+        null,
+        -> if (rawExcerpt.startsWith("$actor ", ignoreCase = true)) {
+            rawExcerpt
+        } else if (rawExcerpt.isNotEmpty() && group.reasonActor != null) {
+            ClarityStrings.activityGroupReasonLatest
+                .replace("{actor}", actor)
+                .replace("{excerpt}", rawExcerpt)
+        } else {
+            rawExcerpt.ifEmpty { fallbackBody }
+        }
+    }
+}
+
+/**
+ * Formats the primary Space navigation CTA (`Open in <Space>` when named, `Open in Space` fallback,
+ * NEVER generic `"Spaces"`).
+ */
+fun formatOpenInSpaceLabel(spaceName: String?): String {
+    val clean = spaceName?.trim()?.takeIf { it.isNotEmpty() && !it.equals("Spaces", ignoreCase = true) }
+    return if (clean != null) {
+        ClarityStrings.activityOpenInNamedSpace.replace("{space}", clean)
+    } else {
+        ClarityStrings.spacesOpenInSpace
+    }
 }
 
 /**
@@ -597,6 +914,13 @@ fun classifyActivityBriefing(
         }
     }
 
+    val summary = RustSpacesContractHelpers.summarizeActivityBriefing(
+        items = items,
+        answeredRequestIds = answeredList,
+        votedPollPostIds = votedList,
+        completedQueueItemIds = completedList,
+    )
+
     return ActivityBriefingSections(
         needsYou = needsYou,
         moved = moved,
@@ -606,6 +930,7 @@ fun classifyActivityBriefing(
         movedGroups = movedGroups,
         stillOpenGroups = stillOpenGroups,
         earlierGroups = earlierGroups,
+        summary = summary,
     )
 }
 

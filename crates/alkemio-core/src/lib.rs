@@ -11604,6 +11604,11 @@ fn assemble_alkemio_notification_item(
 
     let target_message_id = refs.messages.first().copied();
     let target_space_id = refs.spaces.first().copied();
+    let target_space_name = target_space_id
+        .and_then(|id| resolved.get(&id))
+        .and_then(|r| r.display_name.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let target_post_id = refs.posts.first().copied();
     let target_request_id = refs.requests.first().copied();
     let invitation_action = target_request_id
@@ -11632,6 +11637,7 @@ fn assemble_alkemio_notification_item(
         referenced_room_ids: refs.rooms,
         target_message_id,
         target_space_id,
+        target_space_name,
         target_post_id,
         target_request_id,
         invitation_action,

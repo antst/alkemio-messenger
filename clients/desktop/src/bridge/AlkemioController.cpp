@@ -210,8 +210,20 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
             markNotificationRead(id);
         }
     });
-    connect(&m_notifications, &NotificationFeedModel::briefingChanged,
-            this, &AlkemioController::selectedNotificationChanged);
+    connect(&m_spaceDiscussionTimeline, &TimelineModel::countChanged, this, [this]() {
+        if (!m_dockedMemoDiscussionRoomId.isEmpty() &&
+            m_spaceDiscussionRoomId == m_dockedMemoDiscussionRoomId) {
+            emit dockedMemoChanged();
+        }
+    });
+    connect(&m_notifications, &NotificationFeedModel::briefingChanged, this, [this]() {
+        emit selectedNotificationChanged();
+        emit activityBadgeChanged();
+        if (!m_activeSpaceLensId.isEmpty()) {
+            rebuildSpaceNeedsYouAndWorkingList();
+            emit spacePostsChanged();
+        }
+    });
 
     connect(&m_rooms, &RoomListModel::badgeSummaryChanged, this, &AlkemioController::updateAppBadge);
 
@@ -444,6 +456,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_dwellNotificationId.clear();
                         const bool notifSelectionCleared = !m_selectedNotificationId.isEmpty();
                         m_selectedNotificationId.clear();
+                        m_activityQueueSnapshotIds.clear();
                         m_notifications.clear();
                         const QStringList defaultEmojis = {
                             QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"),
@@ -592,10 +605,14 @@ void AlkemioController::setActiveNavSection(const QString &section) {
     const bool leavingSpaces = (m_activeNavSection == QLatin1String("spaces"));
     m_activeNavSection = normalized;
     if (leavingActivity) {
-        // ADR-0016: Cancel pending dwell timer when leaving Activity, while preserving
-        // `m_selectedNotificationId` so returning restores the exact Activity selection.
+        // ADR-0016: Cancel pending dwell timer & clear queue snapshot when leaving Activity,
+        // while preserving `m_selectedNotificationId` so returning restores the exact Activity selection.
         m_activityDwellTimer.stop();
         m_dwellNotificationId.clear();
+        if (!m_activityQueueSnapshotIds.isEmpty()) {
+            m_activityQueueSnapshotIds.clear();
+            emit selectedNotificationChanged();
+        }
     }
     if (leavingSpaces) {
         // ADR-0018 zero-bloat RoomInterest contract & docked Memo cleanup: release Space
@@ -884,6 +901,7 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         {QStringLiteral("targetRoomId"), item->targetRoomId},
         {QStringLiteral("targetMessageId"), item->targetMessageId},
         {QStringLiteral("targetSpaceId"), item->targetSpaceId},
+        {QStringLiteral("targetSpaceName"), m_notifications.resolveSpaceName(*item)},
         {QStringLiteral("targetPostId"), item->targetPostId},
         {QStringLiteral("targetRequestId"), item->targetRequestId},
         {QStringLiteral("hasInvitationAction"), isActionableSpaceInvitation},
@@ -903,6 +921,21 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         {QStringLiteral("isMention"), isMention},
         {QStringLiteral("isSpaceUpdate"), isSpaceUpdate},
     };
+}
+
+QVariantMap AlkemioController::selectedActivityPoll() const {
+    if (!m_selectedNotificationId.startsWith(QLatin1String("poll:"))) {
+        return {};
+    }
+    const QString postId = m_selectedNotificationId.mid(5).trimmed();
+    if (postId.isEmpty()) {
+        return {};
+    }
+    const QVariantMap live = m_notifications.openPollById(postId);
+    if (!live.isEmpty()) {
+        return live;
+    }
+    return m_activityPollCacheById.value(postId);
 }
 
 QString AlkemioController::sendKeyBehavior() const {
@@ -1883,11 +1916,13 @@ void AlkemioController::refreshNotificationsFeed(bool loadMore) {
             return;
         }
         self->m_notifications.setPage(*res.value, loadMore);
-        if (!self->m_selectedNotificationId.isEmpty()) {
+        if (!self->m_selectedNotificationId.isEmpty() &&
+            !self->m_selectedNotificationId.startsWith(QLatin1String("poll:"))) {
             if (!self->m_notifications.notificationById(self->m_selectedNotificationId).has_value()) {
                 self->m_activityDwellTimer.stop();
                 self->m_dwellNotificationId.clear();
                 self->m_selectedNotificationId.clear();
+                self->m_activityQueueSnapshotIds.clear();
             }
             emit self->selectedNotificationChanged();
         }
@@ -1906,11 +1941,27 @@ void AlkemioController::selectNotification(const QString &notificationId) {
 
     const bool changed = (m_selectedNotificationId != trimmed);
     m_selectedNotificationId = trimmed;
-    if (changed) {
+
+    // Blocker #4: Snapshot the `Needs you` queue when opening a `Needs you` item so the 1 s dwell
+    // mark-read timer NEVER collapses the queue reader mid-read; clear snapshot when selecting a
+    // non-queue item (`Moved`, `Still open`, `Earlier`).
+    const QStringList liveQueue = m_notifications.needsYouIds();
+    const bool inExistingSnapshot = m_activityQueueSnapshotIds.contains(trimmed);
+    const bool inLiveQueue = liveQueue.contains(trimmed);
+    bool snapshotChanged = false;
+    if (inLiveQueue && !inExistingSnapshot) {
+        m_activityQueueSnapshotIds = liveQueue;
+        snapshotChanged = true;
+    } else if (!inLiveQueue && !inExistingSnapshot && !m_activityQueueSnapshotIds.isEmpty()) {
+        m_activityQueueSnapshotIds.clear();
+        snapshotChanged = true;
+    }
+    if (changed || snapshotChanged) {
         emit selectedNotificationChanged();
     }
 
     if (m_activeNavSection == QLatin1String("notifications") &&
+        !m_selectedNotificationId.startsWith(QLatin1String("poll:")) &&
         !(m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage)) {
         const auto item = m_notifications.notificationById(m_selectedNotificationId);
         if (item && !item->isRead) {
@@ -1923,10 +1974,13 @@ void AlkemioController::selectNotification(const QString &notificationId) {
 void AlkemioController::clearNotificationSelection() {
     m_activityDwellTimer.stop();
     m_dwellNotificationId.clear();
-    if (m_selectedNotificationId.isEmpty()) {
+    const bool hadSelection = !m_selectedNotificationId.isEmpty();
+    const bool hadSnapshot = !m_activityQueueSnapshotIds.isEmpty();
+    if (!hadSelection && !hadSnapshot) {
         return;
     }
     m_selectedNotificationId.clear();
+    m_activityQueueSnapshotIds.clear();
     emit selectedNotificationChanged();
 }
 
@@ -1999,20 +2053,39 @@ void AlkemioController::markNotificationRead(const QString &notificationId) {
     if (item && item->isRead) {
         return;
     }
+    // Blocker #7 (`§3.4`): Reading a personal mention (excluding org/admin mentions & invitations)
+    // clears its attention so it moves to `Earlier` instead of lingering in `Still open`.
+    auto isPersonalMention = [](const AlkemioNotificationItemDto &n) -> bool {
+        if (n.hasInvitationAction) return false;
+        const QString kindLc = n.kind.trimmed().toLower();
+        const QString catLc = n.category.trimmed().toLower();
+        const bool mentionLike = kindLc.contains(QLatin1String("mention")) ||
+                                 catLc.contains(QLatin1String("mention"));
+        return mentionLike &&
+               !kindLc.contains(QLatin1String("organization")) &&
+               !kindLc.contains(QLatin1String("adminmentioned"));
+    };
+    const bool clearPersonalMentionAttention = item.has_value() && isPersonalMention(*item);
     const int previousUnreadCount = m_notifications.unreadCount();
     m_notifications.markIdsReadLocally({id});
+    if (clearPersonalMentionAttention) {
+        m_notifications.markQueueItemCompletedLocally(id);
+    }
     if (m_selectedNotificationId == id) {
         emit selectedNotificationChanged();
     }
     if (m_backend) {
         const std::uint64_t gen = m_sessionGen;
         QPointer<AlkemioController> self(this);
-        m_backend->markAlkemioNotificationsRead({id}, [self, gen, id, previousUnreadCount](BackendResult<int> res) {
+        m_backend->markAlkemioNotificationsRead({id}, [self, gen, id, previousUnreadCount, clearPersonalMentionAttention](BackendResult<int> res) {
             if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
                 return;
             }
             if (!res.isOk()) {
                 self->m_notifications.markIdsUnreadLocally({id});
+                if (clearPersonalMentionAttention) {
+                    self->m_notifications.clearQueueItemCompletedLocally(id);
+                }
                 self->m_notifications.setUnreadCount(previousUnreadCount);
                 if (self->m_selectedNotificationId == id) {
                     emit self->selectedNotificationChanged();
@@ -2389,6 +2462,22 @@ QVariantMap AlkemioController::evaluatePollSelection(int minChoices,
         {QStringLiteral("effectiveMax"), static_cast<int>(eval.effectiveMax)},
         {QStringLiteral("hintKind"), eval.hintKind},
     };
+}
+
+bool AlkemioController::shouldShowPollResults(bool hasVoted,
+                                              const QString &resultsVisibility,
+                                              bool hasOptionCounts) const {
+    return RustCoreHelpers::shouldShowPollResults(hasVoted, resultsVisibility, hasOptionCounts);
+}
+
+bool AlkemioController::shouldShowPollTotal(bool hasVoted,
+                                            const QString &resultsVisibility,
+                                            bool hasTotal) const {
+    return RustCoreHelpers::shouldShowPollTotal(hasVoted, resultsVisibility, hasTotal);
+}
+
+QString AlkemioController::resolveDockedMemoLayout(int windowWidthLogical) const {
+    return RustCoreHelpers::resolveDockedMemoLayout(windowWidthLogical);
 }
 
 QObject *AlkemioController::documentController(const QString &documentId) const {
@@ -5292,13 +5381,170 @@ void AlkemioController::loadCachedSpaces() {
 
 void AlkemioController::rebuildPinnedSpaces() {
     QVariantList pinned;
+    QVariantList other;
     for (const auto &sv : std::as_const(m_mySpaces)) {
         const QVariantMap sm = sv.toMap();
         if (sm.value(QStringLiteral("is_pinned_local")).toBool()) {
             pinned.append(sm);
+        } else {
+            other.append(sm);
         }
     }
     m_pinnedSpaces = std::move(pinned);
+    m_otherSpaces = std::move(other);
+    syncSpaceNameLookupToNotifications();
+}
+
+void AlkemioController::syncSpaceNameLookupToNotifications() {
+    QHash<QString, QString> names;
+    for (const auto &sv : std::as_const(m_mySpaces)) {
+        const QVariantMap sm = sv.toMap();
+        const QString sid = sm.value(QStringLiteral("id")).toString().trimmed();
+        const QString title = sm.value(QStringLiteral("display_name")).toString().trimmed();
+        if (!sid.isEmpty() && !title.isEmpty()) {
+            names.insert(sid, title);
+        }
+    }
+    if (!m_activeSpaceDetail.isEmpty()) {
+        const QVariantMap summary = m_activeSpaceDetail.value(QStringLiteral("summary")).toMap();
+        const QString sid = summary.value(QStringLiteral("id")).toString().trimmed();
+        const QString title = summary.value(QStringLiteral("display_name")).toString().trimmed();
+        if (!sid.isEmpty() && !title.isEmpty()) {
+            names.insert(sid, title);
+        }
+        const QVariantList subs = m_activeSpaceDetail.value(QStringLiteral("subspaces")).toList();
+        for (const auto &subV : subs) {
+            const QVariantMap sub = subV.toMap();
+            const QString subId = sub.value(QStringLiteral("id")).toString().trimmed();
+            const QString subName = sub.value(QStringLiteral("display_name")).toString().trimmed();
+            if (!subId.isEmpty() && !subName.isEmpty()) {
+                names.insert(subId, subName);
+            }
+        }
+    }
+    m_notifications.setSpaceNameLookup(names);
+}
+
+void AlkemioController::rebuildSpaceNeedsYouAndWorkingList() {
+    QVariantList needsYou;
+    QVariantList working;
+    QSet<QString> needsYouPostIds;
+
+    if (m_activeSpaceLensId.isEmpty() || m_spaceScope == QLatin1String("updates")) {
+        m_spaceNeedsYouItems.clear();
+        m_spaceWorkingListPosts = m_spacePosts;
+        return;
+    }
+
+    QHash<QString, int> unreadCountByPostId;
+    QHash<QString, QString> latestBodyByPostId;
+    for (const auto &it : m_notifications.allItems()) {
+        const QString sid = !it.invitationSpaceId.isEmpty() ? it.invitationSpaceId : it.targetSpaceId;
+        if (sid != m_activeSpaceLensId) {
+            continue;
+        }
+        const QString sec = m_notifications.classifyBucketForItem(it);
+        if (sec != QLatin1String("needs_you")) {
+            continue;
+        }
+        if (!it.targetPostId.isEmpty()) {
+            unreadCountByPostId[it.targetPostId] += 1;
+            if (!latestBodyByPostId.contains(it.targetPostId)) {
+                latestBodyByPostId.insert(it.targetPostId, it.body);
+            }
+        }
+    }
+
+    for (const auto &pv : std::as_const(m_spacePosts)) {
+        const QVariantMap pm = pv.toMap();
+        const QString pid = pm.value(QStringLiteral("id")).toString().trimmed();
+        if (pid.isEmpty()) {
+            continue;
+        }
+        const QString ck = pm.value(QStringLiteral("content_kind")).toString();
+        const QVariantMap poll = pm.value(QStringLiteral("poll")).toMap();
+        const bool openUnvotedPoll =
+            (ck == QLatin1String("poll")) &&
+            (poll.value(QStringLiteral("status")).toString() == QLatin1String("open")) &&
+            poll.value(QStringLiteral("my_votes")).toList().isEmpty();
+        const int notifCount = unreadCountByPostId.value(pid, 0);
+        if (openUnvotedPoll || notifCount > 0) {
+            if (!needsYouPostIds.contains(pid)) {
+                needsYouPostIds.insert(pid);
+                QVariantMap row = pm;
+                row.insert(QStringLiteral("needs_you_new_count"), notifCount);
+                row.insert(QStringLiteral("needs_you_is_open_poll"), openUnvotedPoll);
+                if (latestBodyByPostId.contains(pid)) {
+                    row.insert(QStringLiteral("needs_you_excerpt"), latestBodyByPostId.value(pid));
+                }
+                needsYou.append(row);
+            }
+        }
+    }
+
+    for (const auto &pv : std::as_const(m_spacePosts)) {
+        const QVariantMap pm = pv.toMap();
+        const QString pid = pm.value(QStringLiteral("id")).toString().trimmed();
+        if (pid.isEmpty() || needsYouPostIds.contains(pid)) {
+            continue;
+        }
+        working.append(pm);
+    }
+
+    m_spaceNeedsYouItems = std::move(needsYou);
+    m_spaceWorkingListPosts = std::move(working);
+}
+
+void AlkemioController::setSpacesSwitcherOpen(bool open) {
+    const bool effective = m_activeSpaceLensId.isEmpty() ? true : open;
+    if (m_spacesSwitcherOpen == effective) {
+        return;
+    }
+    m_spacesSwitcherOpen = effective;
+    emit spacesSwitcherChanged();
+}
+
+void AlkemioController::onSpacesRailClicked() {
+    if (m_activeNavSection != QLatin1String("spaces")) {
+        setActiveNavSection(QStringLiteral("spaces"));
+        setSpacesSwitcherOpen(m_activeSpaceLensId.isEmpty());
+        return;
+    }
+    if (m_activeSpaceLensId.isEmpty()) {
+        setSpacesSwitcherOpen(true);
+        return;
+    }
+    setSpacesSwitcherOpen(!m_spacesSwitcherOpen);
+}
+
+void AlkemioController::openSpacesSidebarSwitcher() {
+    if (m_activeNavSection != QLatin1String("spaces")) {
+        setActiveNavSection(QStringLiteral("spaces"));
+    }
+    setSpacesSwitcherOpen(true);
+}
+
+void AlkemioController::closeSpacesSidebarSwitcher() {
+    if (!m_activeSpaceLensId.isEmpty()) {
+        setSpacesSwitcherOpen(false);
+    }
+}
+
+bool AlkemioController::isReviewParentExpanded(const QString &calloutId) const {
+    const QString cid = calloutId.trimmed();
+    return !cid.isEmpty() && m_expandedReviewCalloutIds.contains(cid);
+}
+
+void AlkemioController::setReviewParentExpanded(const QString &calloutId, bool expanded) {
+    const QString cid = calloutId.trimmed();
+    if (cid.isEmpty()) {
+        return;
+    }
+    if (expanded) {
+        m_expandedReviewCalloutIds.insert(cid);
+    } else {
+        m_expandedReviewCalloutIds.remove(cid);
+    }
 }
 
 void AlkemioController::refreshSpaces() {
@@ -5371,6 +5617,10 @@ void AlkemioController::activateSpaceLens(const QString &spaceId) {
     if (m_activeNavSection != QLatin1String("spaces")) {
         setActiveNavSection(QStringLiteral("spaces"));
     }
+    if (m_spacesSwitcherOpen) {
+        m_spacesSwitcherOpen = false;
+        emit spacesSwitcherChanged();
+    }
     const bool switchingSpace = (m_activeSpaceLensId != sid);
     if (switchingSpace) {
         // Release any active Discussion / Updates leases & docked Memo from the previous Space cleanly!
@@ -5391,6 +5641,8 @@ void AlkemioController::activateSpaceLens(const QString &spaceId) {
         m_activeSpaceStageId.clear();
         m_spaceScope = QStringLiteral("all");
         m_spacePosts.clear();
+        m_spaceNeedsYouItems.clear();
+        m_spaceWorkingListPosts.clear();
         m_spacePostsEndCursor.clear();
         m_spacePostsHasNextPage = false;
         m_spaceMembers.clear();
@@ -5437,6 +5689,7 @@ void AlkemioController::clearSpaceLens() {
     emit spaceUpdatesChanged();
 
     m_activeSpaceLensId.clear();
+    m_spacesSwitcherOpen = true;
     m_activeSpaceDetail.clear();
     m_activeSpaceLensState.clear();
     m_lensStateLoaded = false;
@@ -5446,6 +5699,8 @@ void AlkemioController::clearSpaceLens() {
     m_activeSpaceStageId.clear();
     m_spaceScope = QStringLiteral("all");
     m_spacePosts.clear();
+    m_spaceNeedsYouItems.clear();
+    m_spaceWorkingListPosts.clear();
     m_spacePostsEndCursor.clear();
     m_spacePostsHasNextPage = false;
     m_spaceMembers.clear();
@@ -5466,6 +5721,7 @@ void AlkemioController::clearSpaceLens() {
     m_activeResponseDetail.clear();
 
     emit activeSpaceChanged();
+    emit spacesSwitcherChanged();
     emit spaceScopeChanged();
     emit spacePostsChanged();
     emit spaceMembersChanged();
@@ -5827,18 +6083,26 @@ void AlkemioController::submitPollVote(const QString &postId, const QStringList 
             for (int i = 0; i < self->m_spacePosts.size(); ++i) {
                 if (self->m_spacePosts.at(i).toMap().value(QStringLiteral("id")).toString() == pid) {
                     self->m_spacePosts[i] = updated;
+                    self->rebuildSpaceNeedsYouAndWorkingList();
                     emit self->spacePostsChanged();
                     break;
                 }
             }
+            self->m_activityPollCacheById.insert(pid, updated);
             for (int i = 0; i < self->m_activityOpenPolls.size(); ++i) {
                 if (self->m_activityOpenPolls.at(i).toMap().value(QStringLiteral("id")).toString() == pid) {
                     self->m_activityOpenPolls[i] = updated;
+                    self->m_notifications.setOpenPolls(self->m_activityOpenPolls);
                     emit self->activityOpenPollsChanged();
+                    emit self->selectedNotificationChanged();
                     break;
                 }
             }
             self->m_notifications.markPollVotedLocally(pid);
+            const QString pollQueueId = QStringLiteral("poll:") + pid;
+            if (self->m_activityQueueSnapshotIds.removeAll(pollQueueId) > 0) {
+                emit self->selectedNotificationChanged();
+            }
         }
         emit self->pollVoteFinished(pid, true);
     });
@@ -5891,7 +6155,9 @@ void AlkemioController::respondToSpaceInvitation(const QString &requestId,
                 self->markNotificationRead(targetNotifId);
             }
             self->m_notifications.markRequestRespondedLocally(rid);
-            if (!targetNotifId.isEmpty() && self->m_selectedNotificationId == targetNotifId) {
+            const bool removedFromSnapshot =
+                !targetNotifId.isEmpty() && self->m_activityQueueSnapshotIds.removeAll(targetNotifId) > 0;
+            if (removedFromSnapshot || (!targetNotifId.isEmpty() && self->m_selectedNotificationId == targetNotifId)) {
                 emit self->selectedNotificationChanged();
             }
             self->refreshNotificationsFeed(false);
@@ -6237,8 +6503,9 @@ void AlkemioController::openSpaceFromNotification(const QString &spaceId,
     if (sid.isEmpty()) {
         return;
     }
-    if (!notificationId.trimmed().isEmpty()) {
-        markNotificationRead(notificationId.trimmed());
+    const QString trimmedNotif = notificationId.trimmed();
+    if (!trimmedNotif.isEmpty() && !trimmedNotif.startsWith(QLatin1String("poll:"))) {
+        markNotificationRead(trimmedNotif);
     }
     if (m_activeNavSection == QLatin1String("notifications")) {
         m_returnTarget = {
@@ -6254,56 +6521,54 @@ void AlkemioController::openSpaceFromNotification(const QString &spaceId,
     }
 }
 
+bool AlkemioController::activityQueueActive() const {
+    return !m_selectedNotificationId.isEmpty() &&
+           !m_activityQueueSnapshotIds.isEmpty() &&
+           m_activityQueueSnapshotIds.contains(m_selectedNotificationId);
+}
+
 int AlkemioController::activityQueueIndex() const {
-    const QStringList queue = m_notifications.needsYouIds();
-    if (queue.isEmpty() || m_selectedNotificationId.isEmpty()) {
+    if (m_selectedNotificationId.isEmpty()) {
         return -1;
     }
-    return queue.indexOf(m_selectedNotificationId);
+    if (!m_activityQueueSnapshotIds.isEmpty()) {
+        return m_activityQueueSnapshotIds.indexOf(m_selectedNotificationId);
+    }
+    const QStringList queue = m_notifications.needsYouIds();
+    return queue.isEmpty() ? -1 : queue.indexOf(m_selectedNotificationId);
 }
 
 int AlkemioController::activityQueueTotal() const {
+    if (activityQueueActive()) {
+        return static_cast<int>(m_activityQueueSnapshotIds.size());
+    }
     return m_notifications.needsYouCount();
 }
 
 void AlkemioController::activityQueueNext() {
-    const QStringList queue = m_notifications.needsYouIds();
-    if (queue.isEmpty()) {
-        clearNotificationSelection();
+    if (m_activityQueueSnapshotIds.isEmpty() || !m_activityQueueSnapshotIds.contains(m_selectedNotificationId)) {
+        const QStringList live = m_notifications.needsYouIds();
+        if (live.isEmpty()) {
+            clearNotificationSelection();
+            return;
+        }
+        m_activityQueueSnapshotIds = live;
+        selectNotification(m_activityQueueSnapshotIds.first());
         return;
     }
-    const int idx = queue.indexOf(m_selectedNotificationId);
-    if (idx < 0) {
-        selectNotification(queue.first());
-        return;
-    }
-    if (idx + 1 < queue.size()) {
-        selectNotification(queue.at(idx + 1));
+    const int idx = m_activityQueueSnapshotIds.indexOf(m_selectedNotificationId);
+    if (idx >= 0 && idx + 1 < m_activityQueueSnapshotIds.size()) {
+        selectNotification(m_activityQueueSnapshotIds.at(idx + 1));
     } else {
-        selectNotification(queue.first());
+        // Reached end of queue — close cleanly without discarding unvoted polls/invitations.
+        activityQueueDone();
     }
 }
 
 void AlkemioController::activityQueueDone() {
-    const QString currentId = m_selectedNotificationId;
-    if (currentId.isEmpty()) {
-        return;
-    }
-    const QStringList queueBefore = m_notifications.needsYouIds();
-    const int idx = queueBefore.indexOf(currentId);
-    QString nextId;
-    if (idx >= 0 && idx + 1 < queueBefore.size()) {
-        nextId = queueBefore.at(idx + 1);
-    } else if (queueBefore.size() > 1 && idx > 0) {
-        nextId = queueBefore.first();
-    }
-    m_notifications.markQueueItemCompletedLocally(currentId);
-    markNotificationRead(currentId);
-    if (!nextId.isEmpty() && nextId != currentId) {
-        selectNotification(nextId);
-    } else {
-        clearNotificationSelection();
-    }
+    // Blocker #2: `Done` ONLY closes the queue reader — NEVER marks unacted polls or invitations
+    // completed/erased! Unvoted polls & unanswered invitations stay visible until genuinely acted on.
+    clearNotificationSelection();
 }
 
 void AlkemioController::returnToPreviousContext() {
@@ -6410,10 +6675,15 @@ void AlkemioController::refreshActivityOpenPolls() {
                 const QVariantMap pm = pv.toMap();
                 const QVariantMap poll = pm.value(QStringLiteral("poll")).toMap();
                 if (poll.value(QStringLiteral("status")).toString() == QLatin1String("open")) {
+                    const QString pid = pm.value(QStringLiteral("id")).toString().trimmed();
+                    if (!pid.isEmpty()) {
+                        self->m_activityPollCacheById.insert(pid, pm);
+                    }
                     openPolls.append(pm);
                 }
             }
             self->m_activityOpenPolls = std::move(openPolls);
+            self->m_notifications.setOpenPolls(self->m_activityOpenPolls);
             emit self->activityOpenPollsChanged();
         });
 }
@@ -6449,6 +6719,7 @@ void AlkemioController::fetchActiveSpaceDetail(const QString &spaceId) {
         }
         self->m_spaceVisibleStages = std::move(visibleStages);
         self->m_spaceUpdatesRoomId = self->m_activeSpaceDetail.value(QStringLiteral("updates_room_id")).toString();
+        self->syncSpaceNameLookupToNotifications();
         emit self->activeSpaceChanged();
         emit self->spaceUpdatesChanged();
         self->syncSpaceUpdatesInterest();
@@ -6525,6 +6796,7 @@ void AlkemioController::fetchActiveSpacePosts(bool loadMore) {
                     }
                 }
             }
+            self->rebuildSpaceNeedsYouAndWorkingList();
             emit self->spacePostsChanged();
             // System auto-select (`userInitiated = false`) NEVER closes an open Discussion drawer!
             if (!loadMore && self->m_activePostId.isEmpty() &&
@@ -6797,7 +7069,9 @@ void AlkemioController::resetSpacesState() {
     m_knownSpaceIds.clear();
     m_mySpaces.clear();
     m_pinnedSpaces.clear();
+    m_otherSpaces.clear();
     m_continueWorkingItems.clear();
+    m_spacesSwitcherOpen = true;
     m_activeSpaceLensId.clear();
     m_activeSpaceDetail.clear();
     m_activeSpaceLensState.clear();
@@ -6808,6 +7082,10 @@ void AlkemioController::resetSpacesState() {
     m_activeSpaceStageId.clear();
     m_spaceVisibleStages.clear();
     m_spacePosts.clear();
+    m_spaceNeedsYouItems.clear();
+    m_spaceWorkingListPosts.clear();
+    m_expandedReviewCalloutIds.clear();
+    m_activityPollCacheById.clear();
     m_spacePostsEndCursor.clear();
     m_spacePostsHasNextPage = false;
     m_spaceMembers.clear();
@@ -6842,8 +7120,10 @@ void AlkemioController::resetSpacesState() {
     m_returnTarget.clear();
 
     emit spacesChanged();
+    emit spacesSwitcherChanged();
     emit continueWorkingChanged();
     emit activeSpaceChanged();
+    emit spacesSwitcherChanged();
     emit spaceScopeChanged();
     emit spacePostsChanged();
     emit spaceMembersChanged();
@@ -6908,7 +7188,12 @@ void AlkemioController::toggleSpaceDiscussionForActivePost() {
         closeSpaceDiscussion();
         return;
     }
-    const QString roomId = m_activePostDetail.value(QStringLiteral("room"))
+    // Blocker #6: In Review Mode, target the active response (not always the parent callout!).
+    const QVariantMap &target =
+        (m_spaceReviewMode && !m_activeResponseDetail.isEmpty())
+            ? m_activeResponseDetail
+            : m_activePostDetail;
+    const QString roomId = target.value(QStringLiteral("room"))
                                .toMap()
                                .value(QStringLiteral("id"))
                                .toString()
@@ -6916,7 +7201,7 @@ void AlkemioController::toggleSpaceDiscussionForActivePost() {
     if (roomId.isEmpty()) {
         return;
     }
-    const QString title = m_activePostDetail.value(QStringLiteral("title")).toString().trimmed();
+    const QString title = target.value(QStringLiteral("title")).toString().trimmed();
     openSpaceDiscussion(roomId, title.isEmpty() ? QStringLiteral("Comments") : title,
                         QStringLiteral("comments"));
 }
@@ -7012,10 +7297,22 @@ void AlkemioController::dockMemoInSpace(const QString &documentId,
         }
     });
 
+    const QVariantMap &ownerObj =
+        (m_spaceReviewMode && !m_activeResponseDetail.isEmpty())
+            ? m_activeResponseDetail
+            : m_activePostDetail;
+    const QVariantMap ownerRoom = ownerObj.value(QStringLiteral("room")).toMap();
+    const QString ownerRoomId = ownerRoom.value(QStringLiteral("id")).toString().trimmed();
+    const QString effRoomId = !discussionRoomId.trimmed().isEmpty() ? discussionRoomId.trimmed() : ownerRoomId;
+    const QString ownerTitle = ownerObj.value(QStringLiteral("title")).toString().trimmed();
+    const int ownerMsgCount = (ownerRoomId == effRoomId) ? ownerRoom.value(QStringLiteral("message_count")).toInt() : 0;
+
     m_dockedMemoId = docId;
     m_dockedMemoTitle = effTitle;
     m_dockedMemoWebUrl = webUrl.trimmed();
-    m_dockedMemoDiscussionRoomId = discussionRoomId.trimmed();
+    m_dockedMemoDiscussionRoomId = effRoomId;
+    m_dockedMemoOwnerTitle = !ownerTitle.isEmpty() ? ownerTitle : effTitle;
+    m_dockedMemoDiscussionCount = qMax(0, ownerMsgCount);
     m_dockedMemoController = ctrl;
     emit dockedMemoChanged();
 
@@ -7069,11 +7366,38 @@ void AlkemioController::closeDockedMemo() {
     m_dockedMemoTitle.clear();
     m_dockedMemoWebUrl.clear();
     m_dockedMemoDiscussionRoomId.clear();
+    m_dockedMemoOwnerTitle.clear();
+    m_dockedMemoDiscussionCount = 0;
     emit dockedMemoChanged();
     if (ctrl) {
         ctrl->drainAndClose();
         ctrl->deleteLater();
     }
+}
+
+int AlkemioController::dockedMemoDiscussionCount() const {
+    if (!m_dockedMemoDiscussionRoomId.isEmpty() &&
+        m_spaceDiscussionRoomId == m_dockedMemoDiscussionRoomId) {
+        const int liveCount = m_spaceDiscussionTimeline.rowCount();
+        if (liveCount > 0) {
+            return qMax(m_dockedMemoDiscussionCount, liveCount);
+        }
+    }
+    return m_dockedMemoDiscussionCount;
+}
+
+void AlkemioController::toggleDockedMemoDiscussion() {
+    if (m_dockedMemoDiscussionRoomId.isEmpty()) {
+        return;
+    }
+    if (m_spaceDiscussionVisible && m_spaceDiscussionRoomId == m_dockedMemoDiscussionRoomId) {
+        closeSpaceDiscussion();
+        return;
+    }
+    openSpaceDiscussion(
+        m_dockedMemoDiscussionRoomId,
+        !m_dockedMemoOwnerTitle.isEmpty() ? m_dockedMemoOwnerTitle : m_dockedMemoTitle,
+        QStringLiteral("comments"));
 }
 
 void AlkemioController::popOutDockedMemo() {
@@ -7093,10 +7417,15 @@ void AlkemioController::toggleDockedMemoForActivePost() {
         closeDockedMemo();
         return;
     }
-    if (m_activeSpaceLensId.isEmpty() || m_activePostDetail.isEmpty()) {
+    // Blocker #6: In Review Mode, target the active response (not always the parent callout!).
+    const QVariantMap &target =
+        (m_spaceReviewMode && !m_activeResponseDetail.isEmpty())
+            ? m_activeResponseDetail
+            : m_activePostDetail;
+    if (m_activeSpaceLensId.isEmpty() || target.isEmpty()) {
         return;
     }
-    const QVariantMap doc = m_activePostDetail.value(QStringLiteral("document")).toMap();
+    const QVariantMap doc = target.value(QStringLiteral("document")).toMap();
     if (doc.isEmpty()) {
         return;
     }
@@ -7110,7 +7439,7 @@ void AlkemioController::toggleDockedMemoForActivePost() {
     }
     const QString title = doc.value(QStringLiteral("title")).toString().trimmed();
     const QString url = doc.value(QStringLiteral("url")).toString().trimmed();
-    const QString roomId = m_activePostDetail.value(QStringLiteral("room"))
+    const QString roomId = target.value(QStringLiteral("room"))
                                .toMap()
                                .value(QStringLiteral("id"))
                                .toString()

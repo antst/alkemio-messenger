@@ -43,74 +43,6 @@ public struct SpaceOutlineSheet: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
-                        // Action buttons
-                        HStack(spacing: 8) {
-                            if let videoRaw = detail.videoCallUrl, let videoUrl = URL(string: videoRaw) {
-                                Button {
-                                    MessengerStore.openExternalURLInOS(videoUrl)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        ClarityIconView(.callVideo, size: 13.5, lineWidth: 1.75)
-                                        Text(ClarityStrings.spacesJoinVideoMeeting)
-                                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                                        ClarityIconView(.messageExternalLink, size: 11.5, lineWidth: 1.75)
-                                    }
-                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        ClarityTokens.Colors.surfaceRaised,
-                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            if let webRaw = detail.summary.url, let webUrl = URL(string: webRaw) {
-                                Button {
-                                    MessengerStore.openExternalURLInOS(webUrl)
-                                } label: {
-                                    Text(ClarityStrings.feedOpenInBrowser)
-                                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(
-                                            ClarityTokens.Colors.surfaceRaised,
-                                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            Button {
-                                store.togglePinSpace(detail.summary.id)
-                            } label: {
-                                Text(detail.summary.isPinnedLocal ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin)
-                                    .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        ClarityTokens.Colors.surfaceRaised,
-                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-
                         // Membership / Join Space
                         if detail.membership.status != .member && detail.can.join {
                             VStack(alignment: .leading, spacing: 8) {
@@ -249,6 +181,78 @@ public struct SpaceOutlineSheet: View {
                                     .buttonStyle(.plain)
                                     .disabled(store.isLoadingMoreSpaceMembers)
                                 }
+                            }
+                        }
+
+                        // Space actions placed BELOW structure per SPACES-UX-CONCEPT.md §3.5
+                        Rectangle()
+                            .fill(ClarityTokens.Colors.separator)
+                            .frame(height: 1)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                store.togglePinSpace(detail.summary.id)
+                            } label: {
+                                Text(detail.summary.isPinnedLocal ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin)
+                                    .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        ClarityTokens.Colors.surfaceRaised,
+                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            if let videoRaw = detail.videoCallUrl, let videoUrl = URL(string: videoRaw) {
+                                Button {
+                                    MessengerStore.openExternalURLInOS(videoUrl)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        ClarityIconView(.callVideo, size: 13.5, lineWidth: 1.75)
+                                        Text(ClarityStrings.spacesJoinVideoMeeting)
+                                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                        ClarityIconView(.messageExternalLink, size: 11.5, lineWidth: 1.75)
+                                    }
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        ClarityTokens.Colors.surfaceRaised,
+                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            if let webRaw = detail.summary.url, let webUrl = URL(string: webRaw) {
+                                Button {
+                                    MessengerStore.openExternalURLInOS(webUrl)
+                                } label: {
+                                    Text(ClarityStrings.feedOpenInBrowser)
+                                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            ClarityTokens.Colors.surfaceRaised,
+                                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }

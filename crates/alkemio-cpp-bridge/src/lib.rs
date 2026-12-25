@@ -12,13 +12,14 @@ use collab::{CppDocumentEvents, CppMemoSession};
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
-    AccountPrivacySettings, ActivityBriefingSection, ActorId, ActorKind, ActorLink, ActorProfile,
-    AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
-    AppearancePreference, BadgeSummary, CallConnectionState, CallLayoutMode, CallSurfaceMode,
-    ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary, ContinueWorkingItem,
-    DocumentId, DomainError, DomainResult, Draft, InvitationAction, MediaKind, MediaVariant,
-    MessageBody, MessageContent, MessageId, MessageReader, NotificationDecision,
-    NotificationPolicyInput, NotificationScope, NotificationSound, PollChoiceHintKind, PostOrder,
+    AccountPrivacySettings, ActivityBriefingSection, ActivityGroupReasonKind, ActorId, ActorKind,
+    ActorLink, ActorProfile, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode,
+    AppPreferences, AppearancePreference, BadgeSummary, CallConnectionState, CallLayoutMode,
+    CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary,
+    ContinueWorkingItem, DockedMemoLayoutMode, DocumentId, DocumentKind, DomainError, DomainResult,
+    Draft, InvitationAction, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId,
+    MessageReader, NotificationDecision, NotificationDocumentTarget, NotificationPolicyInput,
+    NotificationScope, NotificationSound, PollChoiceHintKind, PollResultsVisibility, PostOrder,
     PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind,
     ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
     ScreenShareOptimization, SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem,
@@ -43,8 +44,11 @@ use alkemio_domain::{
     rank_mention_candidates as domain_rank_mention_candidates,
     reconcile_call_layout_for_screen_share as domain_reconcile_call_layout_for_screen_share,
     resolve_call_surface as domain_resolve_call_surface,
+    resolve_docked_memo_layout as domain_resolve_docked_memo_layout,
     safe_wopi_browser_url as domain_safe_wopi_browser_url, search_emojis as domain_search_emojis,
-    strip_leading_reply_quote_plain,
+    should_show_poll_results as domain_should_show_poll_results,
+    should_show_poll_total as domain_should_show_poll_total, strip_leading_reply_quote_plain,
+    summarize_activity_briefing as domain_summarize_activity_briefing,
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
     trailing_mention_query as domain_trailing_mention_query,
 };
@@ -504,6 +508,7 @@ pub mod ffi {
         pub target_room_id: String,
         pub target_message_id: String,
         pub target_space_id: String,
+        pub target_space_name: String,
         pub target_post_id: String,
         pub target_request_id: String,
         pub has_invitation_action: bool,
@@ -514,15 +519,53 @@ pub mod ffi {
         pub briefing_section: CppActivityBriefingSection,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppActivityGroupReasonKind {
+        Mention,
+        Reply,
+        CommentsOnResponse,
+        LatestUpdate,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppActivityBriefingSummary {
+        pub needs_you_badge_count: u32,
+        pub moved_count: u32,
+        pub still_open_count: u32,
+        pub earlier_count: u32,
+        pub distinct_space_count: u32,
+        pub still_open_expanded_by_default: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppPollResultsVisibility {
+        Visible,
+        TotalOnly,
+        Hidden,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppDockedMemoLayoutMode {
+        FullWorkbench,
+        AutoHideSidebar,
+        ReferenceStripSideDiscussion,
+        ReferenceStripOverlayDrawer,
+    }
+
     #[derive(Debug, Clone)]
     pub struct CppActivityBriefingGroup {
         pub group_id: String,
         pub section: CppActivityBriefingSection,
         pub primary_item_id: String,
         pub item_ids: Vec<String>,
+        pub target_space_id: String,
+        pub target_space_name: String,
         pub target_post_id: String,
         pub target_title: String,
         pub actor_names: Vec<String>,
+        pub reason_kind: CppActivityGroupReasonKind,
+        pub reason_actor: String,
+        pub reason_excerpt: String,
         pub total_count: u32,
         pub unread_count: u32,
         pub latest_created_at_ms: i64,
@@ -2576,6 +2619,23 @@ pub mod ffi {
             voted_poll_post_ids: &[String],
             completed_queue_item_ids: &[String],
         ) -> Vec<CppActivityBriefingGroup>;
+        fn summarize_activity_briefing(
+            items: &[CppAlkemioNotificationItem],
+            answered_request_ids: &[String],
+            voted_poll_post_ids: &[String],
+            completed_queue_item_ids: &[String],
+        ) -> CppActivityBriefingSummary;
+        fn should_show_poll_results(
+            has_voted: bool,
+            results_visibility: CppPollResultsVisibility,
+            has_option_counts: bool,
+        ) -> bool;
+        fn should_show_poll_total(
+            has_voted: bool,
+            results_visibility: CppPollResultsVisibility,
+            has_total: bool,
+        ) -> bool;
+        fn resolve_docked_memo_layout(window_width_logical: u32) -> CppDockedMemoLayoutMode;
         fn evaluate_poll_selection(
             min_choices: u32,
             max_choices: u32,
@@ -3612,6 +3672,7 @@ fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioN
             .target_space_id
             .map(|id| id.to_string())
             .unwrap_or_default(),
+        target_space_name: n.target_space_name.unwrap_or_default(),
         target_post_id: n
             .target_post_id
             .map(|id| id.to_string())
@@ -4155,6 +4216,28 @@ fn cpp_notification_to_domain(item: &ffi::CppAlkemioNotificationItem) -> Alkemio
     } else {
         None
     };
+    let document_target = item
+        .has_document_target
+        .then(|| NotificationDocumentTarget {
+            id: DocumentId(
+                Uuid::parse_str(item.document_id.trim()).unwrap_or_else(|_| Uuid::nil()),
+            ),
+            kind: match item.document_kind {
+                ffi::CppDocumentKind::Memo => DocumentKind::Memo,
+                ffi::CppDocumentKind::Whiteboard => DocumentKind::Whiteboard,
+                ffi::CppDocumentKind::OfficeText => DocumentKind::OfficeText,
+                ffi::CppDocumentKind::OfficeSheet => DocumentKind::OfficeSheet,
+                ffi::CppDocumentKind::OfficeSlides => DocumentKind::OfficeSlides,
+                ffi::CppDocumentKind::OfficeDrawing => DocumentKind::OfficeDrawing,
+                ffi::CppDocumentKind::Pdf => DocumentKind::Pdf,
+                _ => DocumentKind::Other,
+            },
+            title: item.document_title.clone(),
+            url: (!item.document_url.is_empty()).then(|| item.document_url.clone()),
+            discussion_room_id: Uuid::parse_str(item.document_discussion_room_id.trim())
+                .ok()
+                .map(RoomId),
+        });
     AlkemioNotificationItem {
         id: Uuid::parse_str(item.id.trim()).unwrap_or_else(|_| Uuid::nil()),
         category: item.category.clone(),
@@ -4169,14 +4252,27 @@ fn cpp_notification_to_domain(item: &ffi::CppAlkemioNotificationItem) -> Alkemio
         is_read: item.is_read,
         created_at_ms: item.created_at_ms,
         browser_url: (!item.browser_url.is_empty()).then(|| item.browser_url.clone()),
-        document_target: None,
+        document_target,
         referenced_room_ids: Vec::new(),
         target_message_id: None,
         target_space_id: Uuid::parse_str(item.target_space_id.trim()).ok(),
+        target_space_name: (!item.target_space_name.trim().is_empty())
+            .then(|| item.target_space_name.clone()),
         target_post_id: Uuid::parse_str(item.target_post_id.trim()).ok(),
         target_request_id: Uuid::parse_str(item.target_request_id.trim()).ok(),
         invitation_action,
         briefing_section: ActivityBriefingSection::Earlier,
+    }
+}
+
+fn map_reason_kind(k: ActivityGroupReasonKind) -> ffi::CppActivityGroupReasonKind {
+    match k {
+        ActivityGroupReasonKind::Mention => ffi::CppActivityGroupReasonKind::Mention,
+        ActivityGroupReasonKind::Reply => ffi::CppActivityGroupReasonKind::Reply,
+        ActivityGroupReasonKind::CommentsOnResponse => {
+            ffi::CppActivityGroupReasonKind::CommentsOnResponse
+        }
+        ActivityGroupReasonKind::LatestUpdate => ffi::CppActivityGroupReasonKind::LatestUpdate,
     }
 }
 
@@ -4226,18 +4322,98 @@ pub fn group_activity_briefing_items(
             section: map_briefing_section(g.section),
             primary_item_id: g.primary_item_id.to_string(),
             item_ids: g.item_ids.into_iter().map(|id| id.to_string()).collect(),
+            target_space_id: g
+                .target_space_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            target_space_name: g.target_space_name.unwrap_or_default(),
             target_post_id: g
                 .target_post_id
                 .map(|id| id.to_string())
                 .unwrap_or_default(),
             target_title: g.target_title.unwrap_or_default(),
             actor_names: g.actor_names,
+            reason_kind: map_reason_kind(g.reason_kind),
+            reason_actor: g.reason_actor.unwrap_or_default(),
+            reason_excerpt: g.reason_excerpt.unwrap_or_default(),
             total_count: g.total_count,
             unread_count: g.unread_count,
             latest_created_at_ms: g.latest_created_at_ms,
             is_grouped: g.is_grouped,
         })
         .collect()
+}
+
+pub fn summarize_activity_briefing(
+    items: &[ffi::CppAlkemioNotificationItem],
+    answered_request_ids: &[String],
+    voted_poll_post_ids: &[String],
+    completed_queue_item_ids: &[String],
+) -> ffi::CppActivityBriefingSummary {
+    let parse_set = |ids: &[String]| -> std::collections::HashSet<Uuid> {
+        ids.iter()
+            .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+            .collect()
+    };
+    let answered = parse_set(answered_request_ids);
+    let voted = parse_set(voted_poll_post_ids);
+    let completed = parse_set(completed_queue_item_ids);
+    let domain_items: Vec<AlkemioNotificationItem> =
+        items.iter().map(cpp_notification_to_domain).collect();
+    let s = domain_summarize_activity_briefing(&domain_items, &answered, &voted, &completed);
+    ffi::CppActivityBriefingSummary {
+        needs_you_badge_count: s.needs_you_badge_count,
+        moved_count: s.moved_count,
+        still_open_count: s.still_open_count,
+        earlier_count: s.earlier_count,
+        distinct_space_count: s.distinct_space_count,
+        still_open_expanded_by_default: s.still_open_expanded_by_default,
+    }
+}
+
+fn map_poll_results_visibility(v: ffi::CppPollResultsVisibility) -> PollResultsVisibility {
+    match v {
+        ffi::CppPollResultsVisibility::TotalOnly => PollResultsVisibility::TotalOnly,
+        ffi::CppPollResultsVisibility::Hidden => PollResultsVisibility::Hidden,
+        _ => PollResultsVisibility::Visible,
+    }
+}
+
+pub fn should_show_poll_results(
+    has_voted: bool,
+    results_visibility: ffi::CppPollResultsVisibility,
+    has_option_counts: bool,
+) -> bool {
+    domain_should_show_poll_results(
+        has_voted,
+        map_poll_results_visibility(results_visibility),
+        has_option_counts,
+    )
+}
+
+pub fn should_show_poll_total(
+    has_voted: bool,
+    results_visibility: ffi::CppPollResultsVisibility,
+    has_total: bool,
+) -> bool {
+    domain_should_show_poll_total(
+        has_voted,
+        map_poll_results_visibility(results_visibility),
+        has_total,
+    )
+}
+
+pub fn resolve_docked_memo_layout(window_width_logical: u32) -> ffi::CppDockedMemoLayoutMode {
+    match domain_resolve_docked_memo_layout(window_width_logical) {
+        DockedMemoLayoutMode::FullWorkbench => ffi::CppDockedMemoLayoutMode::FullWorkbench,
+        DockedMemoLayoutMode::AutoHideSidebar => ffi::CppDockedMemoLayoutMode::AutoHideSidebar,
+        DockedMemoLayoutMode::ReferenceStripSideDiscussion => {
+            ffi::CppDockedMemoLayoutMode::ReferenceStripSideDiscussion
+        }
+        DockedMemoLayoutMode::ReferenceStripOverlayDrawer => {
+            ffi::CppDockedMemoLayoutMode::ReferenceStripOverlayDrawer
+        }
+    }
 }
 
 pub fn evaluate_poll_selection(

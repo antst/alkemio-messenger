@@ -57,7 +57,7 @@ public:
     static QString mediaKindForMime(const QString &mime);
     static QString formatFileSizeLabel(std::uint64_t bytes);
 
-    // WP-M7-1c/1d DRY domain helpers (delegated directly to Rust `alkemio-domain` via C++20 bridge)
+    // WP-M7-1c/1d/1e DRY domain helpers (delegated directly to Rust `alkemio-domain` via C++20 bridge)
     static QString classifyActivityBriefingSection(const AlkemioNotificationItemDto &item,
                                                    const QStringList &answeredRequestIds = {},
                                                    const QStringList &votedPollPostIds = {},
@@ -67,6 +67,18 @@ public:
         const QStringList &answeredRequestIds = {},
         const QStringList &votedPollPostIds = {},
         const QStringList &completedQueueItemIds = {});
+    static ActivityBriefingSummaryDto summarizeActivityBriefing(
+        const QVector<AlkemioNotificationItemDto> &items,
+        const QStringList &answeredRequestIds = {},
+        const QStringList &votedPollPostIds = {},
+        const QStringList &completedQueueItemIds = {});
+    static bool shouldShowPollResults(bool hasVoted,
+                                      const QString &resultsVisibility,
+                                      bool hasOptionCounts);
+    static bool shouldShowPollTotal(bool hasVoted,
+                                    const QString &resultsVisibility,
+                                    bool hasTotal);
+    static QString resolveDockedMemoLayout(int windowWidthLogical);
     static PollSelectionEvaluationDto evaluatePollSelection(std::uint32_t minChoices,
                                                             std::uint32_t maxChoices,
                                                             bool allowsMultiple,

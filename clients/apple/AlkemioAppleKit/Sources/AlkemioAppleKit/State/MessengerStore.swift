@@ -547,11 +547,34 @@ public final class MessengerStore {
     public var presentedIOSPdfDocId: String?
     /// Optional docked Memo split-view document ID inside the Space Workbench (`WP-M7-1d`, `⌘\`).
     public var dockedSpaceMemoId: String?
+    /// Desktop/iPad sidebar-only Switcher toggle (`WP-M7-1e`, §3.2): when `true` while a Space
+    /// lens is active, Column 2 shows `SpacesSwitcherView` while Column 3 keeps the active work open.
+    public var showSpaceSwitcherSidebar: Bool = false
+    /// Remembers expanded/collapsed state of the Review Mode 1-line parent reference strip per callout.
+    public var reviewParentExpandedByCalloutId: [String: Bool] = [:]
+    /// When `true` on Desktop/iPad, Activity Column 2 shows the separate `Earlier` list with Back (`§3.4`).
+    public var showActivityEarlierList: Bool = false
+    /// Notification IDs whose attention requirement has been explicitly cleared (acted on, dismissed,
+    /// or opened mention) so `summarizeActivityBriefing` drops them from `Needs you` (`§3.4`).
+    public var completedActivityQueueItemIds: Set<String> = []
+    /// Anchored `Needs you` queue snapshot captured when opening an item from the Activity briefing
+    /// so the 1-second dwell mark-read never hides the `Next` / `Done` queue controls (`§3.4`).
+    public var activityQueueSnapshotIds: [String] = []
     /// Active pop-out / full-screen Memo document IDs so docked and pop-out surfaces stay mutually
     /// exclusive and closing one surface never tears down an active session owned by the other.
     public var openPopoutMemoIds: Set<String> = []
     /// Queued replacement iOS `.fullScreenCover` target flushed deterministically from `onDismiss`.
     public var pendingMobileCover: PendingMobileDocumentCover?
+
+    /// Calm Activity rail/tab badge counting each `Needs you` item once (even inside collapsed groups, `§3.4`).
+    public var activityNeedsYouBadgeCount: UInt32 {
+        summarizeActivityBriefing(
+            items: alkemioNotifications,
+            answeredRequestIds: Array(respondedRequestIds),
+            votedPollPostIds: Array(votedPollPostIds),
+            completedQueueItemIds: Array(completedActivityQueueItemIds)
+        ).needsYouBadgeCount
+    }
     @ObservationIgnored public var onOpenPdfWindow: ((String) -> Void)?
     @ObservationIgnored public var onClosePdfWindow: ((String) -> Void)?
     /// Brings the main Alkemio macOS window forward when an in-app link is clicked inside a pop-out window.
@@ -7682,13 +7705,14 @@ public final class MessengerStore {
         }
     }
 
-    public func markAlkemioNotificationRead(id: String, fromDwellTimer: Bool = false) async {
+    @discardableResult
+    public func markAlkemioNotificationRead(id: String, fromDwellTimer: Bool = false) async -> Bool {
         if !fromDwellTimer && selectedNotificationId == id {
             cancelNotificationDwellTimer()
         }
         guard let idx = alkemioNotifications.firstIndex(where: { $0.id == id }),
               !alkemioNotifications[idx].isRead
-        else { return }
+        else { return true }
         let previousUnread = alkemioNotificationsUnreadCount
         alkemioNotifications[idx].isRead = true
         if alkemioNotificationsUnreadCount > 0 {
@@ -7716,6 +7740,7 @@ public final class MessengerStore {
             {
                 alkemioNotificationsUnreadCount = serverUnread
             }
+            return true
         } catch {
             if sessionEpoch == capturedSession {
                 if notificationMutationEpochById[id] == nextEpoch {
@@ -7723,9 +7748,11 @@ public final class MessengerStore {
                         alkemioNotifications[rollbackIdx].isRead = false
                     }
                     alkemioNotificationsUnreadCount = previousUnread
+                    completedActivityQueueItemIds.remove(id)
                 }
                 errorBanner = describeError(error)
             }
+            return false
         }
     }
 
@@ -7788,6 +7815,8 @@ public final class MessengerStore {
     public func selectNavSection(_ section: NavSection) {
         if section != .activity {
             cancelNotificationDwellTimer()
+            showActivityEarlierList = false
+            activityQueueSnapshotIds = []
         }
         if section != .spaces {
             closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)

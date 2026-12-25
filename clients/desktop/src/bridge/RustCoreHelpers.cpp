@@ -428,6 +428,40 @@ QString mapBriefingSection(cb::CppActivityBriefingSection s) {
     return QStringLiteral("earlier");
 }
 
+cb::CppDocumentKind mapDocumentKindToCpp(const QString &kind) {
+    const QString k = kind.trimmed().toLower();
+    if (k == QLatin1String("memo")) return cb::CppDocumentKind::Memo;
+    if (k == QLatin1String("whiteboard")) return cb::CppDocumentKind::Whiteboard;
+    if (k == QLatin1String("office_text")) return cb::CppDocumentKind::OfficeText;
+    if (k == QLatin1String("office_sheet")) return cb::CppDocumentKind::OfficeSheet;
+    if (k == QLatin1String("office_slides")) return cb::CppDocumentKind::OfficeSlides;
+    if (k == QLatin1String("office_drawing")) return cb::CppDocumentKind::OfficeDrawing;
+    if (k == QLatin1String("pdf")) return cb::CppDocumentKind::Pdf;
+    return cb::CppDocumentKind::Other;
+}
+
+QString mapReasonKind(cb::CppActivityGroupReasonKind r) {
+    switch (r) {
+    case cb::CppActivityGroupReasonKind::Mention: return QStringLiteral("mention");
+    case cb::CppActivityGroupReasonKind::Reply: return QStringLiteral("reply");
+    case cb::CppActivityGroupReasonKind::CommentsOnResponse: return QStringLiteral("comments_on_response");
+    case cb::CppActivityGroupReasonKind::LatestUpdate: return QStringLiteral("latest_update");
+    }
+    return QStringLiteral("latest_update");
+}
+
+cb::CppPollResultsVisibility mapPollResultsVisibilityToCpp(const QString &raw) {
+    const QString v = raw.trimmed().toLower();
+    if (v == QLatin1String("hidden") || v == QLatin1String("none")) {
+        return cb::CppPollResultsVisibility::Hidden;
+    }
+    if (v == QLatin1String("total_only") || v == QLatin1String("total-only") ||
+        v == QLatin1String("totalonly")) {
+        return cb::CppPollResultsVisibility::TotalOnly;
+    }
+    return cb::CppPollResultsVisibility::Visible;
+}
+
 cb::CppAlkemioNotificationItem toCppNotificationItem(const AlkemioNotificationItemDto &item) {
     cb::CppAlkemioNotificationItem cppItem{};
     cppItem.id = normalizeUuidForRust(item.id);
@@ -444,13 +478,14 @@ cb::CppAlkemioNotificationItem toCppNotificationItem(const AlkemioNotificationIt
     cppItem.browser_url = item.browserUrl.toStdString();
     cppItem.has_document_target = item.hasDocumentTarget;
     cppItem.document_id = item.documentId.toStdString();
-    cppItem.document_kind = cb::CppDocumentKind::Other;
+    cppItem.document_kind = mapDocumentKindToCpp(item.documentKind);
     cppItem.document_title = item.documentTitle.toStdString();
     cppItem.document_url = item.documentUrl.toStdString();
     cppItem.document_discussion_room_id = item.documentDiscussionRoomId.toStdString();
     cppItem.target_room_id = item.targetRoomId.toStdString();
     cppItem.target_message_id = item.targetMessageId.toStdString();
     cppItem.target_space_id = normalizeUuidForRust(item.targetSpaceId);
+    cppItem.target_space_name = item.targetSpaceName.toStdString();
     cppItem.target_post_id = normalizeUuidForRust(item.targetPostId);
     cppItem.target_request_id = normalizeUuidForRust(item.targetRequestId);
     cppItem.has_invitation_action = item.hasInvitationAction;
@@ -513,11 +548,15 @@ QVector<ActivityBriefingGroupDto> RustCoreHelpers::groupActivityBriefingItems(
     cppItems.reserve(static_cast<std::size_t>(items.size()));
     QHash<QString, QString> itemUuidToOrig;
     QHash<QString, QString> postUuidToOrig;
+    QHash<QString, QString> spaceUuidToOrig;
     for (const auto &it : items) {
         cb::CppAlkemioNotificationItem cppIt = toCppNotificationItem(it);
         itemUuidToOrig.insert(QString::fromStdString(std::string(cppIt.id)), it.id);
         if (!it.targetPostId.isEmpty()) {
             postUuidToOrig.insert(QString::fromStdString(std::string(cppIt.target_post_id)), it.targetPostId);
+        }
+        if (!it.targetSpaceId.isEmpty()) {
+            spaceUuidToOrig.insert(QString::fromStdString(std::string(cppIt.target_space_id)), it.targetSpaceId);
         }
         cppItems.push_back(std::move(cppIt));
     }
@@ -542,12 +581,18 @@ QVector<ActivityBriefingGroupDto> RustCoreHelpers::groupActivityBriefingItems(
             const QString u = toQStr(rawId);
             dto.itemIds.append(itemUuidToOrig.value(u, u));
         }
+        const QString spaceUuid = toQStr(g.target_space_id);
+        dto.targetSpaceId = spaceUuid.isEmpty() ? QString() : spaceUuidToOrig.value(spaceUuid, spaceUuid);
+        dto.targetSpaceName = toQStr(g.target_space_name);
         const QString postUuid = toQStr(g.target_post_id);
         dto.targetPostId = postUuid.isEmpty() ? QString() : postUuidToOrig.value(postUuid, postUuid);
         dto.targetTitle = toQStr(g.target_title);
         for (const auto &name : g.actor_names) {
             dto.actorNames.append(toQStr(name));
         }
+        dto.reasonKind = mapReasonKind(g.reason_kind);
+        dto.reasonActor = toQStr(g.reason_actor);
+        dto.reasonExcerpt = toQStr(g.reason_excerpt);
         dto.totalCount = static_cast<int>(g.total_count);
         dto.unreadCount = static_cast<int>(g.unread_count);
         dto.latestCreatedAtMs = g.latest_created_at_ms;
@@ -565,11 +610,16 @@ QVector<ActivityBriefingGroupDto> RustCoreHelpers::groupActivityBriefingItems(
             it, answeredRequestIds, votedPollPostIds, completedQueueItemIds);
         dto.primaryItemId = it.id;
         dto.itemIds = {it.id};
+        dto.targetSpaceId = it.targetSpaceId;
+        dto.targetSpaceName = it.targetSpaceName;
         dto.targetPostId = it.targetPostId;
         dto.targetTitle = it.title;
         if (!it.actorName.trimmed().isEmpty()) {
             dto.actorNames = {it.actorName.trimmed()};
+            dto.reasonActor = it.actorName.trimmed();
         }
+        dto.reasonKind = QStringLiteral("latest_update");
+        dto.reasonExcerpt = it.body.trimmed();
         dto.totalCount = 1;
         dto.unreadCount = it.isRead ? 0 : 1;
         dto.latestCreatedAtMs = it.createdAtMs;
@@ -577,6 +627,100 @@ QVector<ActivityBriefingGroupDto> RustCoreHelpers::groupActivityBriefingItems(
         out.append(std::move(dto));
     }
     return out;
+#endif
+}
+
+ActivityBriefingSummaryDto RustCoreHelpers::summarizeActivityBriefing(
+    const QVector<AlkemioNotificationItemDto> &items,
+    const QStringList &answeredRequestIds,
+    const QStringList &votedPollPostIds,
+    const QStringList &completedQueueItemIds) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    std::vector<cb::CppAlkemioNotificationItem> cppItems;
+    cppItems.reserve(static_cast<std::size_t>(items.size()));
+    for (const auto &it : items) {
+        cppItems.push_back(toCppNotificationItem(it));
+    }
+    const auto ans = toRustUuidVec(answeredRequestIds);
+    const auto vot = toRustUuidVec(votedPollPostIds);
+    const auto cmp = toRustUuidVec(completedQueueItemIds);
+    const auto s = cb::summarize_activity_briefing(
+        rust::Slice<const cb::CppAlkemioNotificationItem>(cppItems.data(), cppItems.size()),
+        rust::Slice<const rust::String>(ans.data(), ans.size()),
+        rust::Slice<const rust::String>(vot.data(), vot.size()),
+        rust::Slice<const rust::String>(cmp.data(), cmp.size()));
+    return ActivityBriefingSummaryDto{
+        .needsYouBadgeCount = static_cast<int>(s.needs_you_badge_count),
+        .movedCount = static_cast<int>(s.moved_count),
+        .stillOpenCount = static_cast<int>(s.still_open_count),
+        .earlierCount = static_cast<int>(s.earlier_count),
+        .distinctSpaceCount = static_cast<int>(s.distinct_space_count),
+        .stillOpenExpandedByDefault = s.still_open_expanded_by_default,
+    };
+#else
+    ActivityBriefingSummaryDto out;
+    QSet<QString> activeSpaces;
+    for (const auto &it : items) {
+        const QString sec = classifyActivityBriefingSection(
+            it, answeredRequestIds, votedPollPostIds, completedQueueItemIds);
+        if (sec == QLatin1String("needs_you")) {
+            ++out.needsYouBadgeCount;
+            if (!it.targetSpaceId.trimmed().isEmpty()) activeSpaces.insert(it.targetSpaceId.trimmed());
+        } else if (sec == QLatin1String("moved")) {
+            ++out.movedCount;
+            if (!it.targetSpaceId.trimmed().isEmpty()) activeSpaces.insert(it.targetSpaceId.trimmed());
+        } else if (sec == QLatin1String("still_open")) {
+            ++out.stillOpenCount;
+        } else {
+            ++out.earlierCount;
+        }
+    }
+    out.distinctSpaceCount = static_cast<int>(activeSpaces.size());
+    out.stillOpenExpandedByDefault =
+        out.needsYouBadgeCount == 0 && out.movedCount == 0 && out.stillOpenCount > 0;
+    return out;
+#endif
+}
+
+bool RustCoreHelpers::shouldShowPollResults(bool hasVoted,
+                                            const QString &resultsVisibility,
+                                            bool hasOptionCounts) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return cb::should_show_poll_results(
+        hasVoted, mapPollResultsVisibilityToCpp(resultsVisibility), hasOptionCounts);
+#else
+    const QString v = resultsVisibility.trimmed().toLower();
+    return hasOptionCounts && (hasVoted || (v != QLatin1String("hidden") && v != QLatin1String("total_only") && v != QLatin1String("total-only")));
+#endif
+}
+
+bool RustCoreHelpers::shouldShowPollTotal(bool hasVoted,
+                                          const QString &resultsVisibility,
+                                          bool hasTotal) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return cb::should_show_poll_total(
+        hasVoted, mapPollResultsVisibilityToCpp(resultsVisibility), hasTotal);
+#else
+    const QString v = resultsVisibility.trimmed().toLower();
+    return hasTotal && (hasVoted || v != QLatin1String("hidden"));
+#endif
+}
+
+QString RustCoreHelpers::resolveDockedMemoLayout(int windowWidthLogical) {
+    const std::uint32_t w = windowWidthLogical > 0 ? static_cast<std::uint32_t>(windowWidthLogical) : 0u;
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    switch (cb::resolve_docked_memo_layout(w)) {
+    case cb::CppDockedMemoLayoutMode::FullWorkbench: return QStringLiteral("full_workbench");
+    case cb::CppDockedMemoLayoutMode::AutoHideSidebar: return QStringLiteral("auto_hide_sidebar");
+    case cb::CppDockedMemoLayoutMode::ReferenceStripSideDiscussion: return QStringLiteral("reference_strip_side_discussion");
+    case cb::CppDockedMemoLayoutMode::ReferenceStripOverlayDrawer: return QStringLiteral("reference_strip_overlay_drawer");
+    }
+    return QStringLiteral("reference_strip_overlay_drawer");
+#else
+    if (w >= 1640) return QStringLiteral("full_workbench");
+    if (w >= 1340) return QStringLiteral("auto_hide_sidebar");
+    if (w >= 1000) return QStringLiteral("reference_strip_side_discussion");
+    return QStringLiteral("reference_strip_overlay_drawer");
 #endif
 }
 

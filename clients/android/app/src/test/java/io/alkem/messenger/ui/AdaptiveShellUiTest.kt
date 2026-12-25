@@ -18,18 +18,25 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
 import androidx.core.app.ActivityOptionsCompat
@@ -273,5 +280,157 @@ class AdaptiveShellUiTest {
         }
         assertEquals(1, store.uiState.value.stagedAttachments.size)
         assertEquals("video/quicktime", store.uiState.value.stagedAttachments.first().mimeType)
+    }
+
+    @Test
+    fun portraitTabletCanReachSwitcherAndShrinkFromDockedMemoExpandsCleanly() {
+        val store = createDemoStore("tablet-space-docked-memo")
+        var widthDp by mutableIntStateOf(1280)
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = widthDp)
+        }
+        composeRule.waitForIdle()
+        assertEquals("doc-memo-policy", store.uiState.value.dockedSpaceMemoId)
+
+        // Rotating from landscape (1280 dp) to portrait tablet (768 dp) promotes docked Memo cleanly (B4)
+        widthDp = 768
+        composeRule.waitForIdle()
+        assertNull("Docked memo must not stay orphaned below 900 dp", store.uiState.value.dockedSpaceMemoId)
+        assertEquals("doc-memo-policy", store.uiState.value.activePhoneMemoId)
+
+        // Close full-screen memo -> Portrait tablet Switcher must be reachable (B2)
+        store.closeMemoDocument("doc-memo-policy")
+        store.setTabletSpacesSwitcherVisible(true)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(ClarityStrings.spacesContinueWorking.uppercase()).assertIsDisplayed()
+    }
+
+    @Test
+    fun tabletBackExitsActivityQueueCleanly() {
+        val store = createDemoStore("tablet-activity-grouped")
+        var triggerBack: (() -> Unit)? = null
+        composeRule.setContent {
+            val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            triggerBack = { backDispatcher?.onBackPressed() }
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        assertTrue(store.uiState.value.activityQueueActive)
+
+        // System Back exits Queue cleanly (B6)
+        composeRule.runOnUiThread { triggerBack?.invoke() }
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.activityQueueActive)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
+    fun tabletTappingNeedsYouItemEntersQueueReaderAndNonQueueItemExitsIt() {
+        val store = createDemoStore("tablet-activity-empty")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.activityQueueActive)
+
+        // Tapping a `Needs you` item in the tablet list automatically starts & anchors Queue Reader (Opus N1, ui-qa #3)
+        composeRule.onNodeWithText("Climate Lab Policy Sprint").performClick()
+        composeRule.mainClock.advanceTimeBy(400L)
+        composeRule.waitForIdle()
+        assertTrue(store.uiState.value.activityQueueActive)
+        assertEquals(1 to 2, store.uiState.value.activeActivityQueueProgress)
+        composeRule.onNodeWithText("Needs you · 1 / 2").assertIsDisplayed()
+
+        // Tapping `Next` advances cleanly to item 2 / 2
+        composeRule.onNodeWithText(ClarityStrings.activityQueueNext).performClick()
+        composeRule.waitForIdle()
+        assertEquals(2 to 2, store.uiState.value.activeActivityQueueProgress)
+        composeRule.onNodeWithText("Needs you · 2 / 2").assertIsDisplayed()
+
+        // Tapping a non-queue (`Moved`) item exits Queue Reader cleanly (Opus #4)
+        composeRule.onNodeWithText("Clarity Mobile System Map").performClick()
+        composeRule.mainClock.advanceTimeBy(400L)
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.activityQueueActive)
+        assertTrue(
+            composeRule.onAllNodesWithText("Needs you · ", substring = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
+    fun typingJkmInDiscussionComposerDoesNotTriggerReviewShortcuts() {
+        val store = createDemoStore("tablet-space-review-comments")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        assertEquals(0, store.uiState.value.activeResponseIndex)
+
+        val composer = composeRule.onNodeWithTag("discussion_composer_input")
+        composer.performClick()
+        composeRule.waitForIdle()
+        composer.performKeyInput {
+            pressKey(Key.J)
+            pressKey(Key.K)
+            withKeyDown(Key.ShiftLeft) { pressKey(Key.M) }
+        }
+        composer.performTextInput("jkM")
+        composeRule.waitForIdle()
+
+        assertEquals(
+            "Typing J/K in Discussion composer must never switch Review responses (Opus N2)",
+            0,
+            store.uiState.value.activeResponseIndex,
+        )
+        assertTrue(store.uiState.value.reviewModeActive)
+        assertTrue(
+            "Typed characters must land in Discussion composer",
+            store.uiState.value.activeDiscussion?.composerText?.contains("jkM") == true,
+        )
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
+    fun typingJkmInActivitySearchDoesNotTriggerActivityShortcuts() {
+        val store = createDemoStore("tablet-activity-grouped")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        val initialSelection = store.uiState.value.selectedNotificationId
+        val initialUnread = store.uiState.value.alkemioNotifications.count { !it.isRead }
+        assertTrue(initialUnread > 0)
+
+        composeRule.onNodeWithContentDescription(ClarityStrings.inspectorSearch).performClick()
+        composeRule.waitForIdle()
+        val search = composeRule.onNodeWithTag("activity_search_input")
+        search.performClick()
+        composeRule.waitForIdle()
+        search.performKeyInput {
+            pressKey(Key.J)
+            pressKey(Key.K)
+            withKeyDown(Key.ShiftLeft) { pressKey(Key.M) }
+        }
+        search.performTextInput("jkM")
+        composeRule.waitForIdle()
+
+        assertEquals(
+            "Typing J/K in Activity search must never step notification selection (Opus N2)",
+            initialSelection,
+            store.uiState.value.selectedNotificationId,
+        )
+        assertEquals(
+            "Typing Shift+M in Activity search must never trigger Mark all read (Opus N2)",
+            initialUnread,
+            store.uiState.value.alkemioNotifications.count { !it.isRead },
+        )
+        assertTrue(
+            "Typed characters must land in Activity search field",
+            store.uiState.value.activitySearchQuery.contains("jkM"),
+        )
     }
 }

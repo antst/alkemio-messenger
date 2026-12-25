@@ -276,6 +276,13 @@ struct AlkemioMacApp: App {
                         && store.selectedRoomId == nil
                 )
 
+                Button("Refresh Activity") {
+                    openWindow(id: "main")
+                    Task { await store.loadAlkemioNotifications(reset: true) }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(!store.isActivitySectionActive)
+
                 Divider()
 
                 Button(ClarityStrings.spacesCmdDiscussion) {

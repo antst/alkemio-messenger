@@ -14,6 +14,7 @@ public struct SpaceWorkingListView: View {
     @Bindable var store: MessengerStore
     private let isCompactPhone: Bool
     private let onSelectPost: ((FfiPostItem) -> Void)?
+    @State private var showAllNeedsYou: Bool = false
 
     public init(
         store: MessengerStore,
@@ -30,16 +31,6 @@ public struct SpaceWorkingListView: View {
         switch store.activeSpaceScope {
         case .all, .updates:
             return posts
-        case .needsYou:
-            return posts.filter { post in
-                if let poll = post.poll, poll.status == .open, poll.myVotes.isEmpty {
-                    return true
-                }
-                if post.responseKind != nil && post.responseCount > 0 {
-                    return true
-                }
-                return post.can.respond && post.responseKind != nil
-            }
         case .posts:
             return posts.filter { $0.contentKind != .document }
         case .docs:
@@ -47,25 +38,44 @@ public struct SpaceWorkingListView: View {
         }
     }
 
+    private static func postNeedsYou(_ post: FfiPostItem) -> Bool {
+        if let poll = post.poll, poll.status == .open, poll.myVotes.isEmpty {
+            return true
+        }
+        if post.responseKind != nil && post.can.respond && post.responseCount == 0 {
+            return true
+        }
+        return false
+    }
+
+    private var needsYouPosts: [FfiPostItem] {
+        guard store.activeSpaceScope == .all else { return [] }
+        return filteredPosts.filter(Self.postNeedsYou)
+    }
+
+    private var stagePosts: [FfiPostItem] {
+        let nyIds = Set(needsYouPosts.map(\.id))
+        return filteredPosts.filter { !nyIds.contains($0.id) }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            spaceHeader
-            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
-
-            if let ret = store.spaceReturnTarget {
-                returnStrip(ret)
+            if !isCompactPhone, store.reviewModePostId != nil {
+                reviewModeSidebarQueue
+            } else {
+                spaceHeader
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+                if let ret = store.spaceReturnTarget {
+                    returnStrip(ret)
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                }
+
+                scopeChipsBar
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+                workingBody
             }
-
-            scopeChipsBar
-
-            if !store.visibleActiveSpaceStages.isEmpty && store.activeSpaceScope != .updates {
-                stagePickerBar
-            }
-
-            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
-
-            workingBody
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ClarityTokens.Colors.surfaceSidebar)
@@ -81,10 +91,111 @@ public struct SpaceWorkingListView: View {
         }
     }
 
+    /// Unified Qt-pattern Sidebar-Swap Review Mode queue (`SPACES-UX-CONCEPT.md §3.2`).
+    private var reviewModeSidebarQueue: some View {
+        let calloutTitle = store.selectedSpacePost?.title ?? ClarityStrings.spacesReviewMode
+        let total = max(store.reviewResponses.count, Int(store.selectedSpacePost?.responseCount ?? 0))
+        let currentIdx = (store.selectedReviewResponseId.flatMap { id in
+            store.reviewResponses.firstIndex(where: { $0.id == id })
+        } ?? 0) + (store.reviewResponses.isEmpty ? 0 : 1)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                let headerPrefix = ClarityStrings.format(
+                    ClarityStrings.spacesReviewHeader,
+                    ["title": calloutTitle, "current": "", "total": ""]
+                )
+                .replacingOccurrences(of: " ·  / ", with: "")
+                .trimmingCharacters(in: .whitespaces)
+                Text(headerPrefix)
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .lineLimit(1)
+                Text("· \(currentIdx) / \(max(total, currentIdx))")
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.accentText)
+                    .fixedSize()
+
+                Spacer(minLength: 4)
+
+                ClarityIconButton(
+                    icon: .actionClose,
+                    size: 13.5,
+                    buttonSize: 26,
+                    helpText: ClarityStrings.inspectorClose
+                ) {
+                    store.exitReviewMode()
+                }
+            }
+            .padding(.horizontal, ClarityTokens.Space.s12)
+            .frame(height: ClarityTokens.Layout.headerHeight)
+
+            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(store.reviewResponses, id: \.id) { response in
+                        let isSelected = (store.selectedReviewResponseId == response.id)
+                        Button {
+                            store.selectReviewResponse(response.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(response.title)
+                                    .font(ClarityTokens.Typography.secondary.font.weight(isSelected ? .semibold : .medium))
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                if let author = response.author {
+                                    Text(author.displayName)
+                                        .font(ClarityTokens.Typography.caption.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(
+                                isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+                                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator,
+                                        lineWidth: 1
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if store.reviewResponsesHasMore {
+                        Button {
+                            Task { await store.loadMoreReviewResponses() }
+                        } label: {
+                            Text(ClarityStrings.feedLoadMore)
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                .foregroundStyle(ClarityTokens.Colors.accentText)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isLoadingMoreReviewResponses)
+                    }
+                }
+                .padding(ClarityTokens.Space.s12)
+            }
+        }
+    }
+
     private var spaceHeader: some View {
         HStack(spacing: 6) {
             Button {
-                Task { await store.selectSpaceLens(nil) }
+                if isCompactPhone {
+                    Task { await store.selectSpaceLens(nil) }
+                } else {
+                    store.openSpacesSwitcherSidebar()
+                }
             } label: {
                 ClarityIconView(.actionChevronLeft, size: 15, lineWidth: 2.0)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
@@ -267,11 +378,90 @@ public struct SpaceWorkingListView: View {
             .padding(ClarityTokens.Space.s24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let needsYou = needsYouPosts
+            let remaining = stagePosts
+            let visibleNeedsYou = showAllNeedsYou ? needsYou : Array(needsYou.prefix(3))
+            let hiddenNeedsYouCount = max(0, needsYou.count - visibleNeedsYou.count)
+            let isAllStages = (store.activeSpaceStageId == nil)
+
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(filteredPosts, id: \.id) { post in
-                        postCard(post)
+                    // Deduplicated `Needs you (n)` band (up to 3 rows + `+N more`, omitted when 0, `§3`)
+                    if !needsYou.isEmpty {
+                        Text(
+                            ClarityStrings.format(
+                                ClarityStrings.spacesNeedsYouBand,
+                                ["count": "\(needsYou.count)"]
+                            ).uppercased()
+                        )
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 2)
+
+                        ForEach(visibleNeedsYou, id: \.id) { post in
+                            postCard(post, showStageBadge: isAllStages)
+                        }
+
+                        if hiddenNeedsYouCount > 0 {
+                            Button {
+                                withAnimation(ClarityTokens.Motion.fast) {
+                                    showAllNeedsYou = true
+                                }
+                            } label: {
+                                Text(
+                                    ClarityStrings.format(
+                                        ClarityStrings.spacesNeedsYouMore,
+                                        ["count": "\(hiddenNeedsYouCount)"]
+                                    )
+                                )
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                .foregroundStyle(ClarityTokens.Colors.accentText)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 3)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Rectangle()
+                            .fill(ClarityTokens.Colors.separator)
+                            .frame(height: 1)
+                            .padding(.vertical, 4)
                     }
+
+                    // `This stage` header with integrated stage selector (`§3`)
+                    if !store.visibleActiveSpaceStages.isEmpty {
+                        thisStageHeaderBar
+                    }
+
+                    if isAllStages && !store.visibleActiveSpaceStages.isEmpty {
+                        let groupedByStage = Dictionary(grouping: remaining) { $0.stageName ?? "" }
+                        ForEach(store.visibleActiveSpaceStages, id: \.id) { stage in
+                            if let items = groupedByStage[stage.name], !items.isEmpty {
+                                Text(stage.name.uppercased())
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.top, 4)
+                                ForEach(items, id: \.id) { post in
+                                    postCard(post, showStageBadge: false)
+                                }
+                            }
+                        }
+                        let knownStageNames = Set(store.visibleActiveSpaceStages.map(\.name))
+                        let unstaged = remaining.filter { post in
+                            guard let name = post.stageName, !name.isEmpty else { return true }
+                            return !knownStageNames.contains(name)
+                        }
+                        ForEach(unstaged, id: \.id) { post in
+                            postCard(post, showStageBadge: false)
+                        }
+                    } else {
+                        ForEach(remaining, id: \.id) { post in
+                            postCard(post, showStageBadge: false)
+                        }
+                    }
+
                     if store.activeSpacePostsHasMore {
                         Button {
                             Task { await store.loadMoreSpacePosts() }
@@ -295,6 +485,51 @@ public struct SpaceWorkingListView: View {
                 .padding(.vertical, ClarityTokens.Space.s8)
             }
         }
+    }
+
+    /// Stage selector integrated as the `THIS STAGE` section header (`SPACES-UX-CONCEPT.md §3`).
+    private var thisStageHeaderBar: some View {
+        let selectedStage = store.visibleActiveSpaceStages.first(where: { $0.id == store.activeSpaceStageId })
+        return Menu {
+            Button(ClarityStrings.spacesAllStages) {
+                Task { await store.setSpaceStage(nil) }
+            }
+            Divider()
+            ForEach(store.visibleActiveSpaceStages, id: \.id) { stage in
+                Button {
+                    Task { await store.setSpaceStage(stage.id) }
+                } label: {
+                    Text(stage.isCurrent ? "\(stage.name) (\(ClarityStrings.spacesCurrentStage))" : stage.name)
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if let selectedStage {
+                    Text(ClarityStrings.spacesThisStage.uppercased())
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    Text("·")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    Text(selectedStage.name)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                } else {
+                    Text(ClarityStrings.spacesAllStages.uppercased())
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                ClarityIconView(.actionChevronDown, size: 10, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -358,7 +593,7 @@ public struct SpaceWorkingListView: View {
         }
     }
 
-    private func postCard(_ post: FfiPostItem) -> some View {
+    private func postCard(_ post: FfiPostItem, showStageBadge: Bool = false) -> some View {
         let isSelected = (store.selectedSpacePostId == post.id)
         return Button {
             store.selectSpacePost(post.id)
@@ -367,7 +602,7 @@ public struct SpaceWorkingListView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     kindPill(for: post)
-                    if let stageName = post.stageName, !stageName.isEmpty {
+                    if showStageBadge, let stageName = post.stageName, !stageName.isEmpty {
                         Text(stageName)
                             .font(.system(size: 10.5))
                             .foregroundStyle(
@@ -401,9 +636,7 @@ public struct SpaceWorkingListView: View {
                     if let author = post.author {
                         Text(author.displayName)
                             .font(.system(size: 11))
-                            .foregroundStyle(
-                                isSelected ? ClarityTokens.Colors.textSecondary : ClarityTokens.Colors.textTertiary
-                            )
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                             .lineLimit(1)
                     }
                     Spacer()
@@ -474,7 +707,6 @@ public struct SpaceWorkingListView: View {
     private func scopeTitle(_ scope: SpaceWorkingScope) -> String {
         switch scope {
         case .all: return ClarityStrings.spacesScopeAll
-        case .needsYou: return ClarityStrings.spacesScopeNeedsYou
         case .posts: return ClarityStrings.spacesScopePosts
         case .docs: return ClarityStrings.spacesScopeDocs
         case .updates: return ClarityStrings.spacesScopeUpdates

@@ -60,6 +60,8 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool timelineAtBottom READ timelineAtBottom WRITE setTimelineAtBottom NOTIFY timelineAtBottomChanged)
     Q_PROPERTY(QString selectedNotificationId READ selectedNotificationId NOTIFY selectedNotificationChanged)
     Q_PROPERTY(QVariantMap selectedNotification READ selectedNotificationMap NOTIFY selectedNotificationChanged)
+    Q_PROPERTY(QVariantMap selectedActivityPoll READ selectedActivityPoll NOTIFY selectedNotificationChanged)
+    Q_PROPERTY(int activityBadgeCount READ activityBadgeCount NOTIFY activityBadgeChanged)
     Q_PROPERTY(QVariantMap preferences READ preferencesMap NOTIFY preferencesChanged)
     Q_PROPERTY(bool closeToTray READ closeToTray NOTIFY preferencesChanged)
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
@@ -159,13 +161,17 @@ class AlkemioController final : public QObject {
     // WP-M7: Native Spaces Lens UX, Actionable Activity Queue, On-Demand RoomInterest & Return Strip
     Q_PROPERTY(QVariantList mySpaces READ mySpaces NOTIFY spacesChanged)
     Q_PROPERTY(QVariantList pinnedSpaces READ pinnedSpaces NOTIFY spacesChanged)
+    Q_PROPERTY(QVariantList otherSpaces READ otherSpaces NOTIFY spacesChanged)
     Q_PROPERTY(QVariantList continueWorkingItems READ continueWorkingItems NOTIFY continueWorkingChanged)
+    Q_PROPERTY(bool spacesSwitcherOpen READ spacesSwitcherOpen WRITE setSpacesSwitcherOpen NOTIFY spacesSwitcherChanged)
     Q_PROPERTY(QString activeSpaceLensId READ activeSpaceLensId NOTIFY activeSpaceChanged)
     Q_PROPERTY(QVariantMap activeSpaceDetail READ activeSpaceDetail NOTIFY activeSpaceChanged)
     Q_PROPERTY(QString spaceScope READ spaceScope NOTIFY spaceScopeChanged)
     Q_PROPERTY(QString activeSpaceStageId READ activeSpaceStageId NOTIFY spaceScopeChanged)
     Q_PROPERTY(QVariantList spaceVisibleStages READ spaceVisibleStages NOTIFY activeSpaceChanged)
     Q_PROPERTY(QVariantList spacePosts READ spacePosts NOTIFY spacePostsChanged)
+    Q_PROPERTY(QVariantList spaceNeedsYouItems READ spaceNeedsYouItems NOTIFY spacePostsChanged)
+    Q_PROPERTY(QVariantList spaceWorkingListPosts READ spaceWorkingListPosts NOTIFY spacePostsChanged)
     Q_PROPERTY(bool spacePostsHasNextPage READ spacePostsHasNextPage NOTIFY spacePostsChanged)
     Q_PROPERTY(QVariantList spaceMembers READ spaceMembers NOTIFY spaceMembersChanged)
     Q_PROPERTY(bool spaceMembersHasNextPage READ spaceMembersHasNextPage NOTIFY spaceMembersChanged)
@@ -200,8 +206,12 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool hasReturnTarget READ hasReturnTarget NOTIFY returnTargetChanged)
     Q_PROPERTY(int activityQueueIndex READ activityQueueIndex NOTIFY selectedNotificationChanged)
     Q_PROPERTY(int activityQueueTotal READ activityQueueTotal NOTIFY selectedNotificationChanged)
+    Q_PROPERTY(bool activityQueueActive READ activityQueueActive NOTIFY selectedNotificationChanged)
     Q_PROPERTY(QString dockedMemoId READ dockedMemoId NOTIFY dockedMemoChanged)
     Q_PROPERTY(QString dockedMemoTitle READ dockedMemoTitle NOTIFY dockedMemoChanged)
+    Q_PROPERTY(QString dockedMemoDiscussionRoomId READ dockedMemoDiscussionRoomId NOTIFY dockedMemoChanged)
+    Q_PROPERTY(QString dockedMemoOwnerTitle READ dockedMemoOwnerTitle NOTIFY dockedMemoChanged)
+    Q_PROPERTY(int dockedMemoDiscussionCount READ dockedMemoDiscussionCount NOTIFY dockedMemoChanged)
     Q_PROPERTY(QObject *dockedMemoController READ dockedMemoController NOTIFY dockedMemoChanged)
     Q_PROPERTY(bool hasDockedMemo READ hasDockedMemo NOTIFY dockedMemoChanged)
 
@@ -259,6 +269,8 @@ public:
 
     QString selectedNotificationId() const { return m_selectedNotificationId; }
     QVariantMap selectedNotificationMap() const;
+    QVariantMap selectedActivityPoll() const;
+    int activityBadgeCount() const { return m_notifications.needsYouBadgeCount(); }
     void setActivityDwellMsForTest(int ms);
 
     QVariantMap preferencesMap() const;
@@ -517,6 +529,13 @@ public:
                                                   int maxChoices,
                                                   bool allowsMultiple,
                                                   int selectedCount) const;
+    Q_INVOKABLE bool shouldShowPollResults(bool hasVoted,
+                                           const QString &resultsVisibility,
+                                           bool hasOptionCounts) const;
+    Q_INVOKABLE bool shouldShowPollTotal(bool hasVoted,
+                                         const QString &resultsVisibility,
+                                         bool hasTotal) const;
+    Q_INVOKABLE QString resolveDockedMemoLayout(int windowWidthLogical) const;
     Q_INVOKABLE QObject *documentController(const QString &documentId) const;
     Q_INVOKABLE QString documentKind(const QString &documentId) const;
     Q_INVOKABLE QString documentDiscussionRoomId(const QString &documentId) const;
@@ -544,13 +563,18 @@ public:
     // WP-M7 getters
     QVariantList mySpaces() const { return m_mySpaces; }
     QVariantList pinnedSpaces() const { return m_pinnedSpaces; }
+    QVariantList otherSpaces() const { return m_otherSpaces; }
     QVariantList continueWorkingItems() const { return m_continueWorkingItems; }
+    bool spacesSwitcherOpen() const { return m_spacesSwitcherOpen || m_activeSpaceLensId.isEmpty(); }
+    void setSpacesSwitcherOpen(bool open);
     QString activeSpaceLensId() const { return m_activeSpaceLensId; }
     QVariantMap activeSpaceDetail() const { return m_activeSpaceDetail; }
     QString spaceScope() const { return m_spaceScope; }
     QString activeSpaceStageId() const { return m_activeSpaceStageId; }
     QVariantList spaceVisibleStages() const { return m_spaceVisibleStages; }
     QVariantList spacePosts() const { return m_spacePosts; }
+    QVariantList spaceNeedsYouItems() const { return m_spaceNeedsYouItems; }
+    QVariantList spaceWorkingListPosts() const { return m_spaceWorkingListPosts; }
     bool spacePostsHasNextPage() const { return m_spacePostsHasNextPage; }
     QVariantList spaceMembers() const { return m_spaceMembers; }
     bool spaceMembersHasNextPage() const { return m_spaceMembersHasNextPage; }
@@ -583,17 +607,26 @@ public:
     bool hasReturnTarget() const { return !m_returnTarget.isEmpty(); }
     int activityQueueIndex() const;
     int activityQueueTotal() const;
+    bool activityQueueActive() const;
 
     QString dockedMemoId() const { return m_dockedMemoId; }
     QString dockedMemoTitle() const { return m_dockedMemoTitle; }
+    QString dockedMemoDiscussionRoomId() const { return m_dockedMemoDiscussionRoomId; }
+    QString dockedMemoOwnerTitle() const { return m_dockedMemoOwnerTitle; }
+    int dockedMemoDiscussionCount() const;
     QObject *dockedMemoController() const;
     bool hasDockedMemo() const { return !m_dockedMemoId.isEmpty() && m_dockedMemoController != nullptr; }
 
     // WP-M7 Q_INVOKABLE actions
     Q_INVOKABLE void refreshSpaces();
     Q_INVOKABLE void evictSpaceLocalState(const QString &spaceId);
+    Q_INVOKABLE void onSpacesRailClicked();
+    Q_INVOKABLE void openSpacesSidebarSwitcher();
+    Q_INVOKABLE void closeSpacesSidebarSwitcher();
     Q_INVOKABLE void activateSpaceLens(const QString &spaceId);
     Q_INVOKABLE void clearSpaceLens();
+    Q_INVOKABLE bool isReviewParentExpanded(const QString &calloutId) const;
+    Q_INVOKABLE void setReviewParentExpanded(const QString &calloutId, bool expanded);
     Q_INVOKABLE void setSpaceScope(const QString &scope);
     Q_INVOKABLE void setSpaceStageId(const QString &stageId);
     Q_INVOKABLE void stepSpaceStage(int delta);
@@ -616,6 +649,7 @@ public:
     Q_INVOKABLE void closeDockedMemo();
     Q_INVOKABLE void popOutDockedMemo();
     Q_INVOKABLE void toggleDockedMemoForActivePost();
+    Q_INVOKABLE void toggleDockedMemoDiscussion();
     Q_INVOKABLE void selectSpaceResponse(const QString &responseId);
     Q_INVOKABLE void stepSpaceResponse(int delta);
     Q_INVOKABLE void submitPollVote(const QString &postId, const QStringList &optionIds);
@@ -676,6 +710,7 @@ signals:
     void windowActiveChanged();
     void timelineAtBottomChanged();
     void selectedNotificationChanged();
+    void activityBadgeChanged();
     void preferencesChanged();
     void selectedContactProfileChanged();
     void myProfileChanged();
@@ -706,6 +741,7 @@ signals:
 
     // WP-M7 signals
     void spacesChanged();
+    void spacesSwitcherChanged();
     void continueWorkingChanged();
     void activeSpaceChanged();
     void spaceScopeChanged();
@@ -751,6 +787,8 @@ private:
     // WP-M7 internal helpers (RoomInterest slots delegated directly to Rust `set_room_interest_slot`)
     void loadCachedSpaces();
     void rebuildPinnedSpaces();
+    void rebuildSpaceNeedsYouAndWorkingList();
+    void syncSpaceNameLookupToNotifications();
     void refreshContinueWorking();
     void fetchActiveSpaceDetail(const QString &spaceId);
     void fetchActiveSpacePosts(bool loadMore = false);
@@ -836,6 +874,7 @@ private:
     std::uint64_t m_threadOpenGen = 0;
     QHash<QString, PresenceState> m_actorPresenceById;
     QString m_selectedNotificationId;
+    QStringList m_activityQueueSnapshotIds;
     QString m_dwellNotificationId;
     QTimer m_activityDwellTimer;
     AppPreferencesDto m_preferences;
@@ -906,7 +945,9 @@ private:
     // WP-M7 state
     QVariantList m_mySpaces;
     QVariantList m_pinnedSpaces;
+    QVariantList m_otherSpaces;
     QVariantList m_continueWorkingItems;
+    bool m_spacesSwitcherOpen = true;
     QString m_activeSpaceLensId;
     QVariantMap m_activeSpaceDetail;
     QVariantMap m_activeSpaceLensState;
@@ -917,6 +958,10 @@ private:
     QString m_activeSpaceStageId;
     QVariantList m_spaceVisibleStages;
     QVariantList m_spacePosts;
+    QVariantList m_spaceNeedsYouItems;
+    QVariantList m_spaceWorkingListPosts;
+    QSet<QString> m_expandedReviewCalloutIds;
+    QHash<QString, QVariantMap> m_activityPollCacheById;
     QString m_spacePostsEndCursor;
     bool m_spacePostsHasNextPage = false;
     QVariantList m_spaceMembers;
@@ -965,6 +1010,8 @@ private:
     QString m_dockedMemoTitle;
     QString m_dockedMemoWebUrl;
     QString m_dockedMemoDiscussionRoomId;
+    QString m_dockedMemoOwnerTitle;
+    int m_dockedMemoDiscussionCount = 0;
     MemoDocumentController *m_dockedMemoController = nullptr;
 };
 

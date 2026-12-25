@@ -542,6 +542,10 @@ class VisualQaScreenshotTest {
 
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceReviewCommentsLight() = captureScene("tablet-space-review-comments", FfiAppearancePreference.LIGHT, 1280, "tablet-space-review-comments-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletSpaceReviewCommentsDark() = captureScene("tablet-space-review-comments", FfiAppearancePreference.DARK, 1280, "tablet-space-review-comments-dark.png")
 
     @Test
@@ -659,6 +663,10 @@ class VisualQaScreenshotTest {
             composeRule.onNodeWithTag("activity_feed_list").performScrollToKey("section-moved")
         },
     )
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityEarlierLight() = captureScene("phone-activity-earlier", FfiAppearancePreference.LIGHT, 393, "phone-activity-earlier-light.png")
 
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")

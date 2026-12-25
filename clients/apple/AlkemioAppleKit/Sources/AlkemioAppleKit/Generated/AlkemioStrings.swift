@@ -609,6 +609,35 @@ public enum ClarityStrings {
     public static let spacesCmdDockedMemo = "Toggle docked memo"
     public static let spacesCmdNextStage = "Next stage"
     public static let spacesCmdPrevStage = "Previous stage"
+    public static let activitySinceSpacesOne = "Since {since} · 1 Space"
+    public static let activitySinceSpacesMany = "Since {since} · {count} Spaces"
+    public static let activitySinceThisMorning = "this morning"
+    public static let activitySinceYesterday = "yesterday"
+    public static let activityFilterShow = "Show"
+    public static let activityFilterEverything = "Everything"
+    public static let activityFilterUnreadOnly = "Unread only"
+    public static let activityStillOpenCount = "Still open ({count})"
+    public static let activityEarlierDisclosure = "Earlier ›"
+    public static let activityQueueHeader = "Needs you · {current} / {total}"
+    public static let activityGroupNewCount = "{title} · {count} new"
+    public static let activityGroupReasonMentioned = "{actor} mentioned you: \"{excerpt}\""
+    public static let activityGroupReasonReplied = "{actor} replied to you: \"{excerpt}\""
+    public static let activityGroupReasonCommentsOnResponse = "{count} comments on your response"
+    public static let activityGroupReasonLatest = "{actor}: \"{excerpt}\""
+    public static let activityGroupMoreInDiscussion = "+{count} more in Discussion ›"
+    public static let activityOpenInNamedSpace = "Open in {space}"
+    public static let spacesOtherSpaces = "Other Spaces"
+    public static let spacesNeedsYouBand = "Needs you ({count})"
+    public static let spacesNeedsYouMore = "+{count} more"
+    public static let spacesThisStage = "This stage"
+    public static let spacesReviewHeader = "Review · {title} · {current} / {total}"
+    public static let spacesRespondingTo = "Responding to: {title}"
+    public static let spacesMemoOpenBeside = "Open beside"
+    public static let spacesMemoShowingBeside = "Showing beside ✓"
+    public static let spacesMemoDockedBadge = "Docked"
+    public static let spacesMemoFromReference = "From: {title}"
+    public static let spacesPollResultsHidden = "Vote to see results"
+    public static let officeFallbackUnavailable = "Open in browser to view; the discussion stays here."
 
     public static let allByKey: [String: String] = [
         "app.name": "Alkemio",
@@ -1214,6 +1243,35 @@ public enum ClarityStrings {
         "spaces.cmd_docked_memo": "Toggle docked memo",
         "spaces.cmd_next_stage": "Next stage",
         "spaces.cmd_prev_stage": "Previous stage",
+        "activity.since_spaces_one": "Since {since} · 1 Space",
+        "activity.since_spaces_many": "Since {since} · {count} Spaces",
+        "activity.since_this_morning": "this morning",
+        "activity.since_yesterday": "yesterday",
+        "activity.filter_show": "Show",
+        "activity.filter_everything": "Everything",
+        "activity.filter_unread_only": "Unread only",
+        "activity.still_open_count": "Still open ({count})",
+        "activity.earlier_disclosure": "Earlier ›",
+        "activity.queue_header": "Needs you · {current} / {total}",
+        "activity.group_new_count": "{title} · {count} new",
+        "activity.group_reason_mentioned": "{actor} mentioned you: \"{excerpt}\"",
+        "activity.group_reason_replied": "{actor} replied to you: \"{excerpt}\"",
+        "activity.group_reason_comments_on_response": "{count} comments on your response",
+        "activity.group_reason_latest": "{actor}: \"{excerpt}\"",
+        "activity.group_more_in_discussion": "+{count} more in Discussion ›",
+        "activity.open_in_named_space": "Open in {space}",
+        "spaces.other_spaces": "Other Spaces",
+        "spaces.needs_you_band": "Needs you ({count})",
+        "spaces.needs_you_more": "+{count} more",
+        "spaces.this_stage": "This stage",
+        "spaces.review_header": "Review · {title} · {current} / {total}",
+        "spaces.responding_to": "Responding to: {title}",
+        "spaces.memo_open_beside": "Open beside",
+        "spaces.memo_showing_beside": "Showing beside ✓",
+        "spaces.memo_docked_badge": "Docked",
+        "spaces.memo_from_reference": "From: {title}",
+        "spaces.poll_results_hidden": "Vote to see results",
+        "office.fallback_unavailable": "Open in browser to view; the discussion stays here.",
     ]
 
     public static func format(_ template: String, _ values: [String: String]) -> String {

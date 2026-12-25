@@ -4,6 +4,7 @@
 #include "bridge/LiveAlkemioBackend.h"
 #include "bridge/MockAlkemioBackend.h"
 #include "bridge/RoomListModel.h"
+#include "bridge/RustCoreHelpers.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/UserFacingError.h"
 #include "bridge/WopiOriginPolicy.h"
@@ -4947,37 +4948,43 @@ private slots:
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
 
-        // 1. Finite Activity briefing contains Needs you, Moved, Caught-Up divider, and Earlier
+        // 1. Finite Activity briefing contains Needs you, Moved, Caught-Up divider, quiet footer,
+        //    and Earlier lives behind the `Earlier ›` disclosure (`earlierEntries()`)!
         const auto entries = ctrl.notifications()->briefingEntries();
         bool hasNeedsYou = false;
         bool hasMoved = false;
         bool hasCaughtUp = false;
-        bool hasEarlier = false;
+        bool hasQuietFooter = false;
         for (const auto &ev : entries) {
             const auto m = ev.toMap();
             const QString type = m.value(QStringLiteral("entryType")).toString();
             if (type == QLatin1String("caught_up_divider")) {
                 hasCaughtUp = true;
+            } else if (type == QLatin1String("quiet_footer")) {
+                hasQuietFooter = true;
             } else if (type == QLatin1String("section")) {
                 const QString b = m.value(QStringLiteral("bucket")).toString();
                 if (b == QLatin1String("needs_you")) hasNeedsYou = true;
                 if (b == QLatin1String("moved")) hasMoved = true;
-                if (b == QLatin1String("earlier")) hasEarlier = true;
             }
         }
         QVERIFY(hasNeedsYou);
         QVERIFY(hasMoved);
         QVERIFY(hasCaughtUp);
-        QVERIFY(hasEarlier);
+        QVERIFY(hasQuietFooter);
+        QVERIFY(!ctrl.notifications()->earlierEntries().isEmpty());
 
-        // 2. Queue Reader steps through Needs you items & Done marks read + advances
-        QCOMPARE(ctrl.activityQueueTotal(), 2); // notif-1 (mention) & notif-3 (invite)
+        // 2. Queue Reader steps through Needs you items (including open poll inside Needs you!)
+        QCOMPARE(ctrl.activityQueueTotal(), 3); // poll:post-coastal-poll, notif-1 (mention) & notif-3 (invite)
         ctrl.activityQueueNext();
-        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-1"));
+        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("poll:post-coastal-poll"));
         QCOMPARE(ctrl.activityQueueIndex(), 0);
         ctrl.activityQueueNext();
-        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-3"));
+        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-1"));
         QCOMPARE(ctrl.activityQueueIndex(), 1);
+        ctrl.activityQueueNext();
+        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-3"));
+        QCOMPARE(ctrl.activityQueueIndex(), 2);
 
         // 3. Inline Invitation Accept calls respondToMembershipRequest with exact server verb ("ACCEPT")
         //    AND calls server markAlkemioNotificationsRead before local removal (Opus R3 #2)!
@@ -4989,7 +4996,7 @@ private slots:
         QCOMPARE(mock->lastMembershipRequestResponse().second, QStringLiteral("ACCEPT"));
         QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBeforeAccept + 1);
         QVERIFY(mock->lastMarkedNotificationReadIds().contains(QStringLiteral("notif-3")));
-        QCOMPARE(ctrl.activityQueueTotal(), 1);
+        QCOMPARE(ctrl.activityQueueTotal(), 2);
 
         // 3b. WP-M7-1c DRY: Invitation actionability driven strictly by Rust's authoritative
         //     `hasInvitationAction` + `invitationRequestId` + `invitationAcceptEvent` / `invitationRejectEvent`.
@@ -6197,10 +6204,13 @@ private slots:
         QCOMPARE(ctrl.notifications()->unreadCount(), unreadBeforeFailedBatch);
 
         // Now succeed: sends only the 2 remaining unread IDs; calling again on all-read skips RPC!
+        // Once all 3 replies are read, they move from `needs_you` to `still_open` (which is collapsed
+        // while other unread items remain above the finish line, so expand `still_open` to inspect!).
         const int readCallsBefore = mock->markAlkemioNotificationsReadCallCount();
         ctrl.markNotificationIdsRead(groupItemIds);
         QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBefore + 1);
         QCOMPARE(mock->lastMarkedNotificationReadIds().size(), 2);
+        ctrl.notifications()->setStillOpenExpanded(true);
         const QVariantMap grpAfterRead = findGroupEntry();
         QCOMPARE(grpAfterRead.value(QStringLiteral("unreadCount")).toInt(), 0);
         QCOMPARE(grpAfterRead.value(QStringLiteral("isRead")).toBool(), true);
@@ -6295,6 +6305,224 @@ private slots:
         ctrl.signOut();
         QCOMPARE(ctrl.hasDockedMemo(), false);
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+    }
+
+    void wpM71eCalmActivitySpacesSwitcherDockedMemoAndPollVisibility() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. Rust `summarize_activity_briefing` + `group_activity_briefing_items` (mention-first + real Space names!)
+        ctrl.seedActivityStillOpenForDemo();
+        ctrl.seedGroupedActivityRepliesForDemo();
+
+        QVERIFY2(ctrl.activityBadgeCount() >= 5,
+                 "Badge MUST count every Needs you item once (even inside collapsed groups + open polls)");
+        QVERIFY2(ctrl.notifications()->distinctSpaceCount() >= 3,
+                 "Header subtitle counts distinct Spaces represented above the finish line");
+        QCOMPARE(ctrl.notifications()->stillOpenExpandedByDefault(), false);
+
+        // Verify grouped reply card has real Space name ("Coastal Resilience"), mention-first primaryItemId,
+        // reasonKind == "mention", reasonActor == "Maya Lin", and 3 unique actor avatars!
+        QVariantMap grp;
+        bool hasPollInNeedsYou = false;
+        for (const QVariant &v : ctrl.notifications()->briefingEntries()) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("entryType")).toString() == QLatin1String("group")) {
+                grp = m;
+            } else if (m.value(QStringLiteral("entryType")).toString() == QLatin1String("poll")) {
+                hasPollInNeedsYou = true;
+            }
+        }
+        QVERIFY(!grp.isEmpty());
+        QVERIFY(hasPollInNeedsYou);
+        QCOMPARE(grp.value(QStringLiteral("targetSpaceName")).toString(), QStringLiteral("Coastal Resilience"));
+        QCOMPARE(grp.value(QStringLiteral("primaryItemId")).toString(), QStringLiteral("notif-reply-group-2"));
+        QCOMPARE(grp.value(QStringLiteral("reasonKind")).toString(), QStringLiteral("mention"));
+        QCOMPARE(grp.value(QStringLiteral("reasonActor")).toString(), QStringLiteral("Maya Lin"));
+        QCOMPARE(grp.value(QStringLiteral("actorAvatars")).toList().size(), 3);
+
+        // Selecting the Activity poll row exposes it via `selectedActivityPoll` for ActivityDetailPane!
+        ctrl.selectNotification(QStringLiteral("poll:post-coastal-poll"));
+        QCOMPARE(ctrl.selectedActivityPoll().value(QStringLiteral("id")).toString(), QStringLiteral("post-coastal-poll"));
+
+        // 2. `stillOpenExpandedByDefault` flips true ONLY when nothing new sits above `✓ That's everything`!
+        const QVector<AlkemioNotificationItemDto> onlyStillOpen{
+            AlkemioNotificationItemDto{
+                .id = QStringLiteral("so-1"),
+                .category = QStringLiteral("space_member"),
+                .kind = QStringLiteral("invitation_received"),
+                .title = QStringLiteral("Harbor Pilot invite"),
+                .actorName = QStringLiteral("Maya Lin"),
+                .isRead = true,
+                .targetSpaceId = QStringLiteral("space-coastal-harbor"),
+                .targetSpaceName = QStringLiteral("Harbor Pilot"),
+                .targetRequestId = QStringLiteral("req-so-1"),
+                .hasInvitationAction = true,
+                .invitationRequestId = QStringLiteral("req-so-1"),
+                .invitationSpaceId = QStringLiteral("space-coastal-harbor"),
+                .invitationAcceptEvent = QStringLiteral("ACCEPT"),
+                .invitationRejectEvent = QStringLiteral("REJECT"),
+            },
+        };
+        const auto soSummary = RustCoreHelpers::summarizeActivityBriefing(onlyStillOpen);
+        QCOMPARE(soSummary.needsYouBadgeCount, 0);
+        QCOMPARE(soSummary.movedCount, 0);
+        QCOMPARE(soSummary.stillOpenCount, 1);
+        QCOMPARE(soSummary.stillOpenExpandedByDefault, true);
+
+        // 3. Poll results visibility strictly delegated to Rust (`should_show_poll_results` / `should_show_poll_total`)
+        QCOMPARE(ctrl.shouldShowPollResults(false, QStringLiteral("visible"), true), true);
+        QCOMPARE(ctrl.shouldShowPollResults(false, QStringLiteral("total_only"), true), false);
+        QCOMPARE(ctrl.shouldShowPollResults(false, QStringLiteral("hidden"), true), false);
+        QCOMPARE(ctrl.shouldShowPollResults(true, QStringLiteral("hidden"), true), true);
+        QCOMPARE(ctrl.shouldShowPollResults(true, QStringLiteral("visible"), false), false);
+        QCOMPARE(ctrl.shouldShowPollTotal(false, QStringLiteral("visible"), true), true);
+        QCOMPARE(ctrl.shouldShowPollTotal(false, QStringLiteral("total_only"), true), true);
+        QCOMPARE(ctrl.shouldShowPollTotal(false, QStringLiteral("hidden"), true), false);
+        QCOMPARE(ctrl.shouldShowPollTotal(true, QStringLiteral("hidden"), true), true);
+
+        // 4. 4-Tier Docked Memo Responsive Layout delegated to Rust (`resolve_docked_memo_layout`)
+        QCOMPARE(ctrl.resolveDockedMemoLayout(1700), QStringLiteral("full_workbench"));
+        QCOMPARE(ctrl.resolveDockedMemoLayout(1440), QStringLiteral("auto_hide_sidebar"));
+        QCOMPARE(ctrl.resolveDockedMemoLayout(1280), QStringLiteral("reference_strip_side_discussion"));
+        QCOMPARE(ctrl.resolveDockedMemoLayout(920), QStringLiteral("reference_strip_overlay_drawer"));
+
+        // 5. Spaces Rail Re-Tap & Sidebar-Only Switcher + Pinned vs Other Spaces + Deduplicated Working List
+        QCOMPARE(ctrl.spacesSwitcherOpen(), true);
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.spacesSwitcherOpen(), false);
+        QVERIFY(!ctrl.pinnedSpaces().isEmpty());
+        for (const QVariant &ov : ctrl.otherSpaces()) {
+            QCOMPARE(ov.toMap().value(QStringLiteral("is_pinned_local")).toBool(), false);
+        }
+
+        // Deduplication: no post appears in both `spaceNeedsYouItems` and `spaceWorkingListPosts`!
+        QSet<QString> nyIds;
+        for (const QVariant &v : ctrl.spaceNeedsYouItems()) {
+            nyIds.insert(v.toMap().value(QStringLiteral("id")).toString());
+        }
+        QVERIFY(!nyIds.isEmpty());
+        for (const QVariant &v : ctrl.spaceWorkingListPosts()) {
+            QVERIFY(!nyIds.contains(v.toMap().value(QStringLiteral("id")).toString()));
+        }
+
+        // Select a post & open Discussion -> re-tap Spaces rail toggles sidebar-only Switcher
+        // WITHOUT closing the active post or Discussion!
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"), QStringLiteral("Evaluation criteria"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+
+        ctrl.onSpacesRailClicked();
+        QCOMPARE(ctrl.spacesSwitcherOpen(), true);
+        QCOMPARE(ctrl.activePostId(), QStringLiteral("post-coastal-criteria"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+
+        // Switching to Chats and back to Spaces restores the active Space (closing Switcher)!
+        ctrl.setActiveNavSection(QStringLiteral("chats"));
+        ctrl.onSpacesRailClicked();
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
+        QCOMPARE(ctrl.spacesSwitcherOpen(), false);
+        QCOMPARE(ctrl.activeSpaceLensId(), QStringLiteral("space-coastal"));
+
+        // Docking a Memo NEVER closes an open Discussion drawer!
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"), QStringLiteral("Evaluation criteria"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+
+        // Review Mode parent strip expansion state remembered per callout
+        QCOMPARE(ctrl.isReviewParentExpanded(QStringLiteral("post-coastal-callout")), false);
+        ctrl.setReviewParentExpanded(QStringLiteral("post-coastal-callout"), true);
+        QCOMPARE(ctrl.isReviewParentExpanded(QStringLiteral("post-coastal-callout")), true);
+
+        ctrl.signOut();
+    }
+
+    void wpM71eRound2BlockersAndRegressions() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. V3 + Blocker #4: Queue count matches badge 1:1 AND queue snapshot survives 1s dwell mark-read!
+        ctrl.setActiveNavSection(QStringLiteral("notifications"));
+        ctrl.seedActivityStillOpenForDemo();
+        ctrl.seedGroupedActivityRepliesForDemo();
+        QCOMPARE(ctrl.notifications()->needsYouCount(), ctrl.activityBadgeCount());
+        QCOMPARE(ctrl.activityBadgeCount(), 6);
+
+        // Selecting a `Needs you` item snapshots the queue (6 items)
+        ctrl.selectNotification(QStringLiteral("notif-1"));
+        QCOMPARE(ctrl.activityQueueActive(), true);
+        QCOMPARE(ctrl.activityQueueTotal(), 6);
+        const int idxBeforeRead = ctrl.activityQueueIndex();
+        QVERIFY(idxBeforeRead >= 0);
+
+        // Blocker #7: Marking a personal mention read clears its attention (-> `earlier`, NOT stuck in `still_open`!)
+        // AND Blocker #4: Queue reader stays anchored at `idxBeforeRead / 6` instead of collapsing!
+        ctrl.markNotificationRead(QStringLiteral("notif-1"));
+        const auto m1 = ctrl.notifications()->notificationById(QStringLiteral("notif-1"));
+        QVERIFY(m1.has_value());
+        QCOMPARE(ctrl.notifications()->classifyBucketForItem(*m1), QStringLiteral("earlier"));
+        QCOMPARE(ctrl.activityQueueActive(), true);
+        QCOMPARE(ctrl.activityQueueTotal(), 6);
+        QCOMPARE(ctrl.activityQueueIndex(), idxBeforeRead);
+
+        // Failed mark-read on personal mention rolls back both `isRead` AND completed attention!
+        mock->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        ctrl.markNotificationRead(QStringLiteral("notif-reply-group-2"));
+        const auto m2 = ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-2"));
+        QVERIFY(m2.has_value());
+        QCOMPARE(m2->isRead, false);
+        QCOMPARE(ctrl.notifications()->classifyBucketForItem(*m2), QStringLiteral("needs_you"));
+
+        // Selecting a non-queue item (`Moved`) hides the queue bar!
+        ctrl.selectNotification(QStringLiteral("notif-2"));
+        QCOMPARE(ctrl.activityQueueActive(), false);
+
+        // 2. Blocker #2: `Done` on an unvoted Poll ONLY closes the queue — NEVER erases the poll!
+        ctrl.selectNotification(QStringLiteral("poll:post-coastal-poll"));
+        QCOMPARE(ctrl.activityQueueActive(), true);
+        ctrl.activityQueueDone();
+        QVERIFY(ctrl.selectedNotificationId().isEmpty());
+        QCOMPARE(ctrl.activityQueueActive(), false);
+        QVERIFY2(ctrl.notifications()->needsYouIds().contains(QStringLiteral("poll:post-coastal-poll")),
+                 "Done MUST NOT erase an unvoted poll from Needs you!");
+
+        // 3. Blocker #1: Docked Memo `Discussion (n)` ALWAYS opens/counts the Memo's owner room even
+        //    after selecting another post in the Space!
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        QCOMPARE(ctrl.dockedMemoDiscussionRoomId(), QStringLiteral("room-post-callout-comments"));
+        QCOMPARE(ctrl.dockedMemoDiscussionCount(), 3);
+
+        // Switch to another post with a DIFFERENT room -> docked Memo Discussion STILL opens its own owner room!
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-office"));
+        ctrl.toggleDockedMemoDiscussion();
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QCOMPARE(ctrl.spaceDiscussionRoomId(), QStringLiteral("room-post-callout-comments"));
+        ctrl.closeDockedMemo();
+
+        // 4. Blocker #6: `toggleSpaceDiscussionForActivePost` targets the active Review response in Review mode!
+        ctrl.closeSpaceDiscussion();
+        ctrl.enterReviewMode(QStringLiteral("post-coastal-callout"));
+        ctrl.stepSpaceResponse(1); // Response 2 (`resp-coastal-2`)
+        const QString resp2Room =
+            ctrl.activeResponseDetail().value(QStringLiteral("room")).toMap().value(QStringLiteral("id")).toString();
+        QVERIFY(!resp2Room.isEmpty());
+        ctrl.toggleSpaceDiscussionForActivePost();
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QCOMPARE(ctrl.spaceDiscussionRoomId(), resp2Room);
+
+        ctrl.signOut();
     }
 };
 

@@ -1451,7 +1451,7 @@ class AlkemioStoreTest {
         val md = store.memoExportMarkdown("doc-memo-policy")
         assertTrue(md.contains("[Mobile] "))
 
-        store.memoSetFindQuery("doc-memo-policy", "Clarity")
+        store.memoSetFindQuery("doc-memo-policy", "Telemetry")
         assertTrue(store.memoFindNext("doc-memo-policy") >= 0)
 
         store.closeMemoDocument("doc-memo-policy")
@@ -5002,7 +5002,8 @@ class AlkemioStoreTest {
             openPhoneSheet = true,
         )
         advanceUntilIdle()
-        assertEquals("> Prioritise e-bus charging corridors.\n\n", store.uiState.value.activeDiscussion?.composerText)
+        assertEquals("Prioritise e-bus charging corridors.", store.uiState.value.activeDiscussion?.quotedExcerpt)
+        assertEquals("", store.uiState.value.activeDiscussion?.composerText)
         assertTrue(store.uiState.value.showPhoneDiscussionSheet)
 
         store.closeDiscussionRoom()
@@ -5722,5 +5723,384 @@ class AlkemioStoreTest {
         assertEquals(listOf("space-climate-lab" to listOf("room-space-updates")), gateway.evictedSpaces)
         assertNull(store.uiState.value.activeSpaceLensId)
         assertFalse(store.uiState.value.spaces.any { it.id == "space-climate-lab" })
+    }
+
+    @Test
+    fun activityBriefingSummaryBadgeDistinctSpacesAndStillOpenAutoExpand() {
+        val grouped = DemoFixtureFactory.groupedActivityNotifications()
+        val full = classifyActivityBriefing(grouped)
+        // Needs you has 3 grouped replies + 1 poll + 1 memo mention + 1 invitation = 6 items
+        assertEquals(full.needsYou.size.toUInt(), full.summary.needsYouBadgeCount)
+        assertTrue("Distinct spaces above finish line must be >= 2", full.summary.distinctSpaceCount >= 2u)
+        assertFalse(
+            "Still open starts collapsed when Needs you or Moved has items",
+            full.summary.stillOpenExpandedByDefault,
+        )
+
+        // When both Needs you & Moved are empty and Still open has items, auto-expand!
+        val onlyStillOpen = grouped.filter { it.id == DemoFixtureFactory.DEMO_NOTIF_STILL_OPEN_ID }
+        val calm = classifyActivityBriefing(onlyStillOpen)
+        assertEquals(0u, calm.summary.needsYouBadgeCount)
+        assertEquals(0u, calm.summary.movedCount)
+        assertEquals(1u, calm.summary.stillOpenCount)
+        assertTrue(
+            "Still open must auto-expand when Needs you and Moved are both empty",
+            calm.summary.stillOpenExpandedByDefault,
+        )
+    }
+
+    @Test
+    fun subjectFirstGroupingSelectsMentionFirstPrimaryAndPopulatesAllReasonFields() {
+        val postUuid = "20000000-0000-4000-8000-000000000088"
+        val base = DemoFixtureFactory.groupedActivityNotifications().first()
+        val olderMention = base.copy(
+            id = "10000000-0000-4000-8000-000000000081",
+            kind = "mention",
+            targetPostId = postUuid,
+            targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
+            actorName = "Maya Chen",
+            body = "Could we confirm the Rotterdam pier cap?",
+            createdAtMs = 1_000L,
+        )
+        val newerReply = base.copy(
+            id = "10000000-0000-4000-8000-000000000082",
+            kind = "reply",
+            targetPostId = postUuid,
+            targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
+            actorName = "Noah Becker",
+            body = "Aligned the second table.",
+            createdAtMs = 2_000L,
+        )
+        val briefing = classifyActivityBriefing(listOf(newerReply, olderMention))
+        val grp = briefing.needsYouGroups.single().group
+        assertTrue(grp.isGrouped)
+        assertEquals(
+            "Mention must win primaryItemId even when another reply is newer",
+            olderMention.id,
+            grp.primaryItemId,
+        )
+        assertEquals("space-climate-lab", grp.targetSpaceId)
+        assertEquals("Climate Lab", grp.targetSpaceName)
+        assertEquals(uniffi.alkemio_ffi.FfiActivityGroupReasonKind.MENTION, grp.reasonKind)
+        assertEquals("Maya Chen", grp.reasonActor)
+        assertEquals("Could we confirm the Rotterdam pier cap?", grp.reasonExcerpt)
+        assertTrue(formatActivityGroupReason(grp).contains("Maya Chen mentioned you"))
+
+        // Response comments priority #3
+        val c1 = olderMention.copy(id = "10000000-0000-4000-8000-000000000083", kind = "contribution_comment")
+        val c2 = newerReply.copy(id = "10000000-0000-4000-8000-000000000084", kind = "response_comment")
+        val respBriefing = classifyActivityBriefing(listOf(c1, c2))
+        assertEquals(
+            uniffi.alkemio_ffi.FfiActivityGroupReasonKind.COMMENTS_ON_RESPONSE,
+            respBriefing.needsYouGroups.single().group.reasonKind,
+        )
+
+        // Open in Space label never outputs generic "Spaces"
+        assertEquals("Open in Climate Lab", formatOpenInSpaceLabel("Climate Lab"))
+        assertEquals("Open in Space", formatOpenInSpaceLabel("Spaces"))
+        assertEquals("Open in Space", formatOpenInSpaceLabel(null))
+    }
+
+    @Test
+    fun pollResultsVisibilityAndFourTierDockedMemoLayoutMatchRustContracts() {
+        assertTrue(
+            RustSpacesContractHelpers.shouldShowPollResults(
+                hasVoted = false,
+                resultsVisibility = uniffi.alkemio_ffi.FfiPollResultsVisibility.VISIBLE,
+                hasOptionCounts = true,
+            ),
+        )
+        assertFalse(
+            "Never fabricate option counts when server omitted them",
+            RustSpacesContractHelpers.shouldShowPollResults(
+                hasVoted = true,
+                resultsVisibility = uniffi.alkemio_ffi.FfiPollResultsVisibility.VISIBLE,
+                hasOptionCounts = false,
+            ),
+        )
+        assertFalse(
+            RustSpacesContractHelpers.shouldShowPollResults(
+                hasVoted = false,
+                resultsVisibility = uniffi.alkemio_ffi.FfiPollResultsVisibility.TOTAL_ONLY,
+                hasOptionCounts = true,
+            ),
+        )
+        assertTrue(
+            RustSpacesContractHelpers.shouldShowPollTotal(
+                hasVoted = false,
+                resultsVisibility = uniffi.alkemio_ffi.FfiPollResultsVisibility.TOTAL_ONLY,
+                hasTotal = true,
+            ),
+        )
+        assertFalse(
+            RustSpacesContractHelpers.shouldShowPollTotal(
+                hasVoted = false,
+                resultsVisibility = uniffi.alkemio_ffi.FfiPollResultsVisibility.HIDDEN,
+                hasTotal = true,
+            ),
+        )
+        assertTrue(
+            RustSpacesContractHelpers.shouldShowPollResults(
+                hasVoted = true,
+                resultsVisibility = uniffi.alkemio_ffi.FfiPollResultsVisibility.HIDDEN,
+                hasOptionCounts = true,
+            ),
+        )
+
+        assertEquals(
+            uniffi.alkemio_ffi.FfiDockedMemoLayoutMode.FULL_WORKBENCH,
+            RustSpacesContractHelpers.resolveDockedMemoLayout(1640u),
+        )
+        assertEquals(
+            uniffi.alkemio_ffi.FfiDockedMemoLayoutMode.AUTO_HIDE_SIDEBAR,
+            RustSpacesContractHelpers.resolveDockedMemoLayout(1440u),
+        )
+        assertEquals(
+            uniffi.alkemio_ffi.FfiDockedMemoLayoutMode.REFERENCE_STRIP_SIDE_DISCUSSION,
+            RustSpacesContractHelpers.resolveDockedMemoLayout(1280u),
+        )
+        assertEquals(
+            uniffi.alkemio_ffi.FfiDockedMemoLayoutMode.REFERENCE_STRIP_OVERLAY_DRAWER,
+            RustSpacesContractHelpers.resolveDockedMemoLayout(900u),
+        )
+    }
+
+    @Test
+    fun tabletSwitcherToggleReviewFollowsDiscussionQuoteChipAndDockedMemoPreservesDiscussion() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // Cold launch on Spaces opens Switcher
+        store.selectTabletSection(TabletPrimarySection.Spaces)
+        assertTrue(store.uiState.value.showTabletSpacesSwitcher)
+
+        // Selecting Space dismisses Switcher cleanly
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.showTabletSpacesSwitcher)
+        assertTrue(
+            "Climate Lab demo Space must have >= 6 posts for compact working list above fold",
+            store.uiState.value.spacePosts.size >= 6,
+        )
+
+        // Clicking Spaces rail icon again toggles sidebar-only Switcher keeping Space & Post open
+        val callout = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
+        store.openSpacePost(callout, enterReviewMode = true)
+        advanceUntilIdle()
+        store.selectTabletSection(TabletPrimarySection.Spaces)
+        assertTrue(store.uiState.value.showTabletSpacesSwitcher)
+        assertEquals("space-climate-lab", store.uiState.value.activeSpaceLensId)
+        assertEquals(callout.id, store.uiState.value.activeSpacePost?.id)
+
+        // Switching to Chats and back to Spaces restores Space with Switcher dismissed
+        store.selectTabletSection(TabletPrimarySection.Chats)
+        store.selectTabletSection(TabletPrimarySection.Spaces)
+        assertFalse(store.uiState.value.showTabletSpacesSwitcher)
+
+        // Review Mode: parent reference expansion is remembered per callout
+        assertFalse(callout.id in store.uiState.value.expandedReviewParentPostIds)
+        store.toggleReviewParentExpanded(callout.id)
+        assertTrue(callout.id in store.uiState.value.expandedReviewParentPostIds)
+
+        // Quote in discussion attaches removable 1-line quote chip (never raw `> text` in composerText!)
+        store.quoteInDiscussion(
+            excerpt = "Prioritise e-bus charging corridors before winter.",
+            roomId = "room-post-comments",
+            kind = FfiRoomKind.COMMENTS,
+            title = callout.title,
+            openPhoneSheet = false,
+        )
+        advanceUntilIdle()
+        assertEquals("Prioritise e-bus charging corridors before winter.", store.uiState.value.activeDiscussion?.quotedExcerpt)
+        assertEquals("", store.uiState.value.activeDiscussion?.composerText)
+        store.updateDiscussionComposerText("Looks solid for Q2.")
+
+        // Docking a Memo MUST preserve the open Discussion & its draft/quote (§2)!
+        store.dockSpaceMemo(documentId = "doc-memo-policy", title = "Climate Lab Policy Sprint")
+        advanceUntilIdle()
+        assertEquals("doc-memo-policy", store.uiState.value.dockedSpaceMemoId)
+        assertNotNull("Docking a Memo must NEVER close open Discussion", store.uiState.value.activeDiscussion)
+        assertEquals("Looks solid for Q2.", store.uiState.value.activeDiscussion?.composerText)
+        assertEquals("Prioritise e-bus charging corridors before winter.", store.uiState.value.activeDiscussion?.quotedExcerpt)
+
+        store.clearDiscussionQuote()
+        assertNull(store.uiState.value.activeDiscussion?.quotedExcerpt)
+
+        // Demo fixtures must contain realistic domain text (no build command jargon or real personal names)
+        val memoText = (DemoFixtureFactory.sampleMemoSnapshot().segments.first() as uniffi.alkemio_ffi.MemoSegment.Flow).flow.text
+        assertFalse(memoText.contains("./gradlew"))
+        assertFalse(memoText.contains("Anton", ignoreCase = true))
+    }
+
+    @Test
+    fun activityQueueAnchoringDoesNotSkipAfterResolvingAndDoneDoesNotMarkSkippedItemsRead() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+
+        val initialQueue = store.uiState.value.activityBriefing.needsYouQueue
+        assertTrue("Expected at least 2 Needs you items in fixture queue", initialQueue.size >= 2)
+        val itemA = initialQueue[0]
+        val itemB = initialQueue[1]
+
+        // 1. Start queue -> anchored on itemA (`1 / N`)
+        store.startActivityQueue()
+        assertTrue(store.uiState.value.activityQueueActive)
+        assertEquals(itemA.id, store.uiState.value.selectedNotificationId)
+        assertEquals(1 to initialQueue.size, store.uiState.value.activeActivityQueueProgress)
+
+        // 2. Resolving itemA (e.g., marking read) removes it from queue; stepping Next must land on itemB (NOT skip itemB!)
+        store.markAlkemioNotificationRead(itemA.id)
+        advanceUntilIdle()
+        store.stepActivityQueue()
+        assertEquals(
+            "Stepping Next after resolving A must land on B without skipping it",
+            itemB.id,
+            store.uiState.value.selectedNotificationId,
+        )
+
+        // 3. Re-test skipping: reset notifications so we have >= 2 unread items again
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+        val freshQueue = store.uiState.value.activityBriefing.needsYouQueue
+        assertTrue(freshQueue.size >= 2)
+        val firstId = freshQueue.first().id
+        val lastId = freshQueue.last().id
+
+        store.startActivityQueue()
+        // Step through to the last item without resolving earlier items
+        repeat(freshQueue.size - 1) {
+            store.stepActivityQueue()
+        }
+        assertEquals(lastId, store.uiState.value.selectedNotificationId)
+        assertTrue(store.uiState.value.isOnLastActivityQueueItem)
+
+        // Tapping Done on the last item exits cleanly AND must NEVER mark the skipped first item read!
+        store.stepActivityQueue()
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.activityQueueActive)
+        val firstAfterDone = store.uiState.value.alkemioNotifications.first { it.id == firstId }
+        assertFalse("Skipped queue item must remain unread when finishing queue on last item", firstAfterDone.isRead)
+
+        // 4. Resolving the LAST item while on it: stepping Done exits cleanly instead of getting stuck on null
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+        store.startActivityQueue()
+        val q2 = store.uiState.value.activityBriefing.needsYouQueue
+        repeat(q2.size - 1) { store.stepActivityQueue() }
+        val lastItemId = q2.last().id
+        store.markAlkemioNotificationRead(lastItemId)
+        advanceUntilIdle()
+        store.stepActivityQueue()
+        assertFalse("Done after resolving last item must exit queue cleanly", store.uiState.value.activityQueueActive)
+    }
+
+    @Test
+    fun round2SpacesReviewFollowsResponseDiscussionMemoOwnerAndFixturePrivacy() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Selecting a Space then re-selecting the SAME Space dismisses Switcher without resetting post/review state (Opus #11)
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        val callout = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
+        store.openSpacePost(callout, enterReviewMode = true)
+        advanceUntilIdle()
+        // Open Discussion on response 0 (Rotterdam) -> switching to response 1 (Utrecht) MUST follow response room & title!
+        val resp0 = store.uiState.value.reviewModeResponses[0]
+        val resp1 = store.uiState.value.reviewModeResponses[1]
+        store.openDiscussionRoom(
+            roomId = resp0.room!!.id,
+            kind = resp0.room!!.kind,
+            title = resp0.title,
+            canSend = true,
+            canReact = true,
+            openPhoneSheet = false,
+            ownerTag = "response",
+        )
+        advanceUntilIdle()
+        assertEquals("room-resp-rotterdam", store.uiState.value.activeDiscussion?.roomId)
+        assertEquals(resp0.title, store.uiState.value.activeDiscussion?.title)
+
+        store.selectReviewResponse(1)
+        advanceUntilIdle()
+        assertEquals("room-resp-utrecht", store.uiState.value.activeDiscussion?.roomId)
+        assertEquals(resp1.title, store.uiState.value.activeDiscussion?.title)
+
+        // Re-selecting the active Space keeps Review Mode & activePost intact
+        store.setTabletSpacesSwitcherVisible(true)
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.showTabletSpacesSwitcher)
+        assertTrue(store.uiState.value.reviewModeActive)
+        assertEquals(callout.id, store.uiState.value.activeSpacePost?.id)
+
+        // 2. Docked Memo tracks explicit ownerPostId and expandDockedSpaceMemo transfers cleanly
+        store.dockSpaceMemo(
+            documentId = "doc-memo-policy",
+            title = "Climate Lab Policy Sprint",
+            ownerPostId = "post-doc-memo-1",
+        )
+        advanceUntilIdle()
+        assertEquals("post-doc-memo-1", store.uiState.value.dockedSpaceMemoOwnerId)
+        store.expandDockedSpaceMemo()
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+        assertNull(store.uiState.value.dockedSpaceMemoOwnerId)
+        assertEquals("doc-memo-policy", store.uiState.value.activePhoneMemoId)
+
+        // 3. Earlier screen resets when navigating away from Activity (Opus #2)
+        store.selectCompactTab(MobileRootTab.Activity)
+        store.setActivityEarlierScreenVisible(true)
+        assertTrue(store.uiState.value.showActivityEarlierScreen)
+        store.selectCompactTab(MobileRootTab.Chats)
+        assertFalse(store.uiState.value.showActivityEarlierScreen)
+
+        // 4. Dynamic `Since …` helper + Peek quote stripper (`ui-qa #2`) + Privacy hygiene
+        val nowMs = 1_776_000_000_000L
+        assertEquals(ClarityStrings.activitySinceYesterday, formatActivitySinceLabel(null, nowMs))
+        assertEquals(ClarityStrings.activitySinceThisMorning, formatActivitySinceLabel(nowMs - 60_000L, nowMs))
+        assertEquals(
+            "Estimated 18-month grid payback once off-peak tariff kicks in.",
+            io.alkem.messenger.ui.spaces.formatDiscussionPeekExcerpt(
+                "> Corridor charging timeline\nEstimated 18-month grid payback once off-peak tariff kicks in.",
+            ),
+        )
+        val memoDump = DemoFixtureFactory.sampleMemoSnapshot().toString()
+        assertFalse("Demo memo snapshot must not contain personal name", memoDump.contains("Anton", ignoreCase = true))
+        assertFalse("Demo memo snapshot must not contain build commands", memoDump.contains("./gradlew", ignoreCase = true))
+        assertTrue(DemoFixtureFactory.groupedActivityNotifications().none { it.title.startsWith("Poll · ") || it.title.startsWith("Invitation · ") })
     }
 }

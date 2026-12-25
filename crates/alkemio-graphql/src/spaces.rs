@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet};
 
 use alkemio_domain::{
     DocumentId, DocumentKind, DomainError, DomainResult, EventContentView, GalleryImageView,
-    JoiningSpacePreview, LinkContentView, PollContentView, PollOptionItem, PollStatus, PostCan,
-    PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, RoomId, RoomKind,
-    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
-    SpaceDocumentSummary, SpaceKind, SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus,
-    SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary, WopiDocumentSession,
-    compute_avatar_color_index, compute_avatar_monogram, resolve_same_origin_url,
+    JoiningSpacePreview, LinkContentView, PollContentView, PollOptionItem, PollResultsVisibility,
+    PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus,
+    RoomId, RoomKind, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience,
+    SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind, SpaceMemberItem, SpaceMemberPage,
+    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
+    WopiDocumentSession, compute_avatar_color_index, compute_avatar_monogram,
+    resolve_same_origin_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -786,6 +787,12 @@ impl WirePost {
                         .and_then(|v| u32::try_from(v).ok())
                         .unwrap_or(1);
                     let allows_multiple = max_choices == 0 || max_choices > 1;
+                    let results_visibility = PollResultsVisibility::from_wire(
+                        settings
+                            .as_ref()
+                            .and_then(|s| s.get("results_visibility"))
+                            .and_then(Value::as_str),
+                    );
                     poll = Some(PollContentView {
                         question,
                         status: if status.eq_ignore_ascii_case("CLOSED") {
@@ -810,6 +817,7 @@ impl WirePost {
                         allows_multiple,
                         min_choices,
                         max_choices,
+                        results_visibility,
                     });
                 }
                 WirePostContent::EventContent {
@@ -2100,6 +2108,7 @@ mod tests {
         assert!(poll.allows_multiple);
         assert_eq!(poll.min_choices, 2);
         assert_eq!(poll.max_choices, 3);
+        assert_eq!(poll.results_visibility, PollResultsVisibility::Visible);
         let link = page.items[1].link.as_ref().expect("link parsed");
         assert_eq!(link.url, "https://example.org/doc");
 

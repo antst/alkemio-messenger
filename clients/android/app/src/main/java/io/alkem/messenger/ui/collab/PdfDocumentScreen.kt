@@ -560,21 +560,7 @@ fun PdfDocumentScreen(
                     }
                 }
             } else {
-                // Tablet: all actions directly accessible side-by-side with 48 dp touch targets
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = {
-                            renderError = null
-                            onReload()
-                        })
-                        .semantics { contentDescription = ClarityStrings.officeReload },
-                ) {
-                    ClarityIconView(icon = ClarityIcon.StatusRefresh, size = 17.dp, tint = colors.textSecondary)
-                }
-
+                // Tablet: Share, Save, Open in browser side-by-side; manual Reload lives in `⋯` overflow (§3.5)
                 if (hasCachedFile) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -615,6 +601,35 @@ fun PdfDocumentScreen(
                             icon = ClarityIcon.MessageExternalLink,
                             size = 17.dp,
                             tint = colors.textSecondary,
+                        )
+                    }
+                }
+
+                var showTabletMoreMenu by remember { mutableStateOf(false) }
+                Box {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable { showTabletMoreMenu = true }
+                            .semantics { contentDescription = ClarityStrings.timelineMoreActions },
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.ActionMore, size = 18.dp, tint = colors.textSecondary)
+                    }
+                    DropdownMenu(
+                        expanded = showTabletMoreMenu,
+                        onDismissRequest = { showTabletMoreMenu = false },
+                        containerColor = colors.surfaceOverlay,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(ClarityStrings.officeReload, style = type.bodySmall, color = colors.textPrimary) },
+                            leadingIcon = { ClarityIconView(icon = ClarityIcon.StatusRefresh, size = 16.dp, tint = colors.textSecondary) },
+                            onClick = {
+                                showTabletMoreMenu = false
+                                renderError = null
+                                onReload()
+                            },
                         )
                     }
                 }

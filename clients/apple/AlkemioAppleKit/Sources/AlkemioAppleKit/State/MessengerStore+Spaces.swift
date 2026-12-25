@@ -47,7 +47,7 @@ extension MessengerStore {
             didDismiss = true
         }
         if let activeMemo = activeMobileDocumentId, activeMemo != keepingMemoId {
-            activeMobileDocumentId = nil
+            closePopoutMemo(documentId: activeMemo)
             didDismiss = true
         }
         if let activeBoard = activeMobileWhiteboardId, activeBoard != keepingBoardId {
@@ -308,6 +308,7 @@ extension MessengerStore {
         guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
 
         activeSpaceLensId = spaceId
+        showSpaceSwitcherSidebar = false
         activeSpaceDetail = nil
         activeSpaceScope = .all
         activeSpaceStageId = nil
@@ -583,7 +584,14 @@ extension MessengerStore {
             reviewResponses = page.items
             reviewResponsesEndCursor = page.endCursor
             reviewResponsesHasMore = page.hasNextPage
-            selectedReviewResponseId = page.items.first?.id
+            if let first = page.items.first {
+                selectReviewResponse(first.id)
+            } else {
+                selectedReviewResponseId = nil
+                if spaceDiscussion != nil, spaceDiscussion?.roomKind != .updates {
+                    await closeSpaceDiscussion()
+                }
+            }
         } catch {
             errorBanner = UserFacingError.message(for: error)
         }
@@ -613,11 +621,134 @@ extension MessengerStore {
     }
 
     public func exitReviewMode() {
+        let wasInReview = (reviewModePostId != nil)
         reviewModePostId = nil
         reviewResponses = []
         reviewResponsesEndCursor = nil
         reviewResponsesHasMore = false
         selectedReviewResponseId = nil
+        guard wasInReview, spaceDiscussion != nil, spaceDiscussion?.roomKind != .updates else { return }
+        if let callout = selectedSpacePost, let room = callout.room, callout.commentsEnabled {
+            Task { @MainActor [weak self] in
+                await self?.openSpaceDiscussion(
+                    roomId: room.id,
+                    kind: room.kind,
+                    title: callout.title,
+                    canSend: room.canCreateMessage
+                )
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
+        }
+    }
+
+    /// Selects a response inside Review Mode and keeps an open Discussion drawer following that
+    /// response's comments room (`SPACES-UX-CONCEPT.md §3.2`). If the newly selected response has no
+    /// comments room (or comments disabled), closes Discussion so the composer never targets a stale response.
+    public func selectReviewResponse(_ responseId: String) {
+        let changed = (selectedReviewResponseId != responseId)
+        selectedReviewResponseId = responseId
+        guard let currentDiscussion = spaceDiscussion, currentDiscussion.roomKind != .updates else { return }
+        if let response = reviewResponses.first(where: { $0.id == responseId }),
+           let room = response.room,
+           response.commentsEnabled
+        {
+            if changed || currentDiscussion.roomId != room.id || currentDiscussion.title != response.title {
+                Task { @MainActor [weak self] in
+                    await self?.openSpaceDiscussion(
+                        roomId: room.id,
+                        kind: room.kind,
+                        title: response.title,
+                        canSend: room.canCreateMessage
+                    )
+                }
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
+        }
+    }
+
+    /// Steps `J` (+1) / `K` (-1) across the Review Mode response queue.
+    @discardableResult
+    public func stepReviewResponse(delta: Int) -> Bool {
+        guard reviewModePostId != nil, !reviewResponses.isEmpty else { return false }
+        let currentIdx = selectedReviewResponseId.flatMap { id in
+            reviewResponses.firstIndex(where: { $0.id == id })
+        } ?? 0
+        let nextIdx = max(0, min(reviewResponses.count - 1, currentIdx + delta))
+        guard nextIdx != currentIdx || selectedReviewResponseId == nil else { return false }
+        selectReviewResponse(reviewResponses[nextIdx].id)
+        return true
+    }
+
+    public func isReviewParentExpanded(forCalloutId calloutId: String) -> Bool {
+        reviewParentExpandedByCalloutId[calloutId] ?? false
+    }
+
+    public func setReviewParentExpanded(_ expanded: Bool, forCalloutId calloutId: String) {
+        reviewParentExpandedByCalloutId[calloutId] = expanded
+    }
+
+    /// Desktop/iPad `Spaces` rail icon behavior (`SPACES-UX-CONCEPT.md §3.2`):
+    /// - From Chats/Activity: restores last active Space lens (or Switcher on cold launch).
+    /// - While already in Spaces with an active lens: toggles sidebar-only Switcher, keeping
+    ///   Column 3's active item open.
+    public func handleSpacesRailTap() {
+        if !isSpacesSectionActive {
+            showSpaceSwitcherSidebar = false
+            selectNavSection(.spaces)
+        } else if activeSpaceLensId != nil {
+            showSpaceSwitcherSidebar.toggle()
+        } else {
+            showSpaceSwitcherSidebar = false
+        }
+    }
+
+    /// Opens the sidebar-only Switcher from a Space Lens header's `‹` button on Desktop/iPad,
+    /// preserving the active item in Column 3 (`SPACES-UX-CONCEPT.md §3.2`).
+    public func openSpacesSwitcherSidebar() {
+        showSpaceSwitcherSidebar = true
+    }
+
+    /// Returns `true` for personal mentions (excluding organization mentions) whose attention
+    /// clears immediately upon opening (`SPACES-UX-CONCEPT.md §3.4`).
+    public static func isPersonalMentionNotification(_ item: FfiAlkemioNotificationItem) -> Bool {
+        let lowerKind = item.kind.lowercased()
+        guard lowerKind.contains("mention") else { return false }
+        return !lowerKind.contains("organization") && !lowerKind.contains("org_")
+    }
+
+    /// Opens an Activity item from the briefing, anchoring the `Needs you` queue snapshot (so the
+    /// 1s dwell timer never hides `Next`/`Done`) and clearing attention immediately for personal mentions.
+    public func openActivityItemFromBriefing(
+        _ item: FfiAlkemioNotificationItem,
+        needsYouQueueIds: [String]
+    ) {
+        if needsYouQueueIds.contains(item.id) {
+            activityQueueSnapshotIds = needsYouQueueIds
+        } else {
+            activityQueueSnapshotIds = []
+        }
+        selectNotification(item.id, startDwellTimer: true)
+        if Self.isPersonalMentionNotification(item) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let ok = await self.markAlkemioNotificationRead(id: item.id)
+                if ok {
+                    self.completeActivityAttention(notificationId: item.id)
+                }
+            }
+        }
+    }
+
+    /// Marks an Activity item's attention requirement as completed (`§3.4`) — e.g. opening a
+    /// mention or completing a queue item.
+    public func completeActivityAttention(notificationId: String) {
+        completedActivityQueueItemIds.insert(notificationId)
     }
 
     // MARK: - On-Demand RoomInterest Named Slots (Comments & Updates, Rust-owned)
@@ -632,12 +763,6 @@ extension MessengerStore {
         spaceDiscussionEpoch &+= 1
         let myEpoch = spaceDiscussionEpoch
         let capturedSession = sessionEpoch
-
-        // Keep docked Memo and Post Comments mutually exclusive so Column 3 never overflows
-        // on 820 pt macOS or iPad widths (promoting unsaved docked edits to pop-out safely).
-        if kind != .updates, dockedSpaceMemoId != nil {
-            closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
-        }
 
         var initialItems: [FfiTimelineItem] = []
         if let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) {
@@ -1341,30 +1466,32 @@ extension MessengerStore {
         presentedIOSPdfDocId = nil
         pendingMobileCover = nil
         openPopoutMemoIds.removeAll()
+        showSpaceSwitcherSidebar = false
+        reviewParentExpandedByCalloutId.removeAll()
+        showActivityEarlierList = false
+        completedActivityQueueItemIds.removeAll()
+        activityQueueSnapshotIds = []
         closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: false)
     }
 
-    // MARK: - Docked Memo Split View (`WP-M7-1d`, `⌘\`) & Spaces Keyboard Commands
+    // MARK: - Docked Memo Split View (`WP-M7-1d` / `WP-M7-1e`, `⌘\`) & Spaces Keyboard Commands
 
     public func dockSpaceMemo(
         documentId: String,
         title: String? = nil,
         fallbackUrl: String? = nil
     ) {
-        // Mutually exclusive dock vs pop-out: if already open in a pop-out window, focus it
+        // Mutually exclusive dock vs pop-out: if already open in a macOS pop-out window, focus it
         // instead of attaching a duplicate surface to the same MemoDocumentSession.
-        if openPopoutMemoIds.contains(documentId) {
-            onOpenDocumentWindow?(documentId)
+        if openPopoutMemoIds.contains(documentId), let openWindow = onOpenDocumentWindow {
+            openWindow(documentId)
             return
         }
         if let existing = dockedSpaceMemoId, existing != documentId {
             closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
         }
-        if spaceDiscussion != nil {
-            Task { @MainActor [weak self] in
-                await self?.closeSpaceDiscussion()
-            }
-        }
+        // Per SPACES-UX-CONCEPT.md §2: Docking NEVER closes an open Discussion — preserve
+        // thread, open state, and draft across docking and width tier transitions.
         _ = memoSession(for: documentId, fallbackTitle: title, fallbackUrl: fallbackUrl)
         dockedSpaceMemoId = documentId
     }

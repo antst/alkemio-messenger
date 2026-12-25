@@ -3,22 +3,28 @@
 use std::collections::HashSet;
 
 use alkemio_domain::{
-    ActivityBriefingGroup, AlkemioLinkTarget, AlkemioNotificationItem, CachedPdfDocument,
-    ContinueWorkingItem, DocumentId, DocumentKind, EventContentView, GalleryImageView,
-    InvitationAction, JoiningSpacePreview, LinkContentView, MessageId, PollChoiceHintKind,
-    PollContentView, PollOptionItem, PollSelectionEvaluation, PollStatus, PostCan, PostContentKind,
-    PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, ResolvedDocumentTarget, RoomId,
-    RoomKind, RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary,
-    SpaceAudience, SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind, SpaceLensState,
-    SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage,
-    SpaceStatus, SpaceSummary, WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
+    ActivityBriefingGroup, ActivityBriefingSummary, ActivityGroupReasonKind, AlkemioLinkTarget,
+    AlkemioNotificationItem, CachedPdfDocument, ContinueWorkingItem, DockedMemoLayoutMode,
+    DocumentId, DocumentKind, EventContentView, GalleryImageView, InvitationAction,
+    JoiningSpacePreview, LinkContentView, MessageId, NotificationDocumentTarget,
+    PollChoiceHintKind, PollContentView, PollOptionItem, PollResultsVisibility,
+    PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage,
+    PostRoomRef, PostStatus, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
+    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
+    SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceMemberItem, SpaceMemberPage,
+    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
+    WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
     classify_activity_briefing_section as domain_classify_activity_briefing_section,
     compute_wopi_refresh_delay_ms as domain_compute_wopi_refresh_delay_ms,
     compute_wopi_retry_delay_ms as domain_compute_wopi_retry_delay_ms,
     evaluate_poll_selection as domain_evaluate_poll_selection,
     evaluate_wopi_navigation as domain_evaluate_wopi_navigation,
     group_activity_briefing_items as domain_group_activity_briefing_items,
+    resolve_docked_memo_layout as domain_resolve_docked_memo_layout,
     safe_wopi_browser_url as domain_safe_wopi_browser_url,
+    should_show_poll_results as domain_should_show_poll_results,
+    should_show_poll_total as domain_should_show_poll_total,
+    summarize_activity_briefing as domain_summarize_activity_briefing,
 };
 use uuid::Uuid;
 
@@ -498,6 +504,33 @@ impl From<PollOptionItem> for FfiPollOptionItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPollResultsVisibility {
+    Visible,
+    TotalOnly,
+    Hidden,
+}
+
+impl From<PollResultsVisibility> for FfiPollResultsVisibility {
+    fn from(v: PollResultsVisibility) -> Self {
+        match v {
+            PollResultsVisibility::Visible => Self::Visible,
+            PollResultsVisibility::TotalOnly => Self::TotalOnly,
+            PollResultsVisibility::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<FfiPollResultsVisibility> for PollResultsVisibility {
+    fn from(v: FfiPollResultsVisibility) -> Self {
+        match v {
+            FfiPollResultsVisibility::Visible => Self::Visible,
+            FfiPollResultsVisibility::TotalOnly => Self::TotalOnly,
+            FfiPollResultsVisibility::Hidden => Self::Hidden,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPollContentView {
     pub question: String,
@@ -509,6 +542,8 @@ pub struct FfiPollContentView {
     pub allows_multiple: bool,
     pub min_choices: u32,
     pub max_choices: u32,
+    #[uniffi(default = None)]
+    pub results_visibility: Option<FfiPollResultsVisibility>,
 }
 
 impl From<PollContentView> for FfiPollContentView {
@@ -523,6 +558,7 @@ impl From<PollContentView> for FfiPollContentView {
             allows_multiple: p.allows_multiple,
             min_choices: p.min_choices,
             max_choices: p.max_choices,
+            results_visibility: Some(p.results_visibility.into()),
         }
     }
 }
@@ -1026,6 +1062,69 @@ impl From<WopiNavigationDecision> for FfiWopiNavigationDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiActivityGroupReasonKind {
+    Mention,
+    Reply,
+    CommentsOnResponse,
+    LatestUpdate,
+}
+
+impl From<ActivityGroupReasonKind> for FfiActivityGroupReasonKind {
+    fn from(k: ActivityGroupReasonKind) -> Self {
+        match k {
+            ActivityGroupReasonKind::Mention => Self::Mention,
+            ActivityGroupReasonKind::Reply => Self::Reply,
+            ActivityGroupReasonKind::CommentsOnResponse => Self::CommentsOnResponse,
+            ActivityGroupReasonKind::LatestUpdate => Self::LatestUpdate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiActivityBriefingSummary {
+    pub needs_you_badge_count: u32,
+    pub moved_count: u32,
+    pub still_open_count: u32,
+    pub earlier_count: u32,
+    pub distinct_space_count: u32,
+    pub still_open_expanded_by_default: bool,
+}
+
+impl From<ActivityBriefingSummary> for FfiActivityBriefingSummary {
+    fn from(s: ActivityBriefingSummary) -> Self {
+        Self {
+            needs_you_badge_count: s.needs_you_badge_count,
+            moved_count: s.moved_count,
+            still_open_count: s.still_open_count,
+            earlier_count: s.earlier_count,
+            distinct_space_count: s.distinct_space_count,
+            still_open_expanded_by_default: s.still_open_expanded_by_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDockedMemoLayoutMode {
+    FullWorkbench,
+    AutoHideSidebar,
+    ReferenceStripSideDiscussion,
+    ReferenceStripOverlayDrawer,
+}
+
+impl From<DockedMemoLayoutMode> for FfiDockedMemoLayoutMode {
+    fn from(m: DockedMemoLayoutMode) -> Self {
+        match m {
+            DockedMemoLayoutMode::FullWorkbench => Self::FullWorkbench,
+            DockedMemoLayoutMode::AutoHideSidebar => Self::AutoHideSidebar,
+            DockedMemoLayoutMode::ReferenceStripSideDiscussion => {
+                Self::ReferenceStripSideDiscussion
+            }
+            DockedMemoLayoutMode::ReferenceStripOverlayDrawer => Self::ReferenceStripOverlayDrawer,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiActivityBriefingGroup {
     pub group_id: String,
@@ -1039,6 +1138,16 @@ pub struct FfiActivityBriefingGroup {
     pub unread_count: u32,
     pub latest_created_at_ms: i64,
     pub is_grouped: bool,
+    #[uniffi(default = None)]
+    pub target_space_id: Option<String>,
+    #[uniffi(default = None)]
+    pub target_space_name: Option<String>,
+    #[uniffi(default = None)]
+    pub reason_kind: Option<FfiActivityGroupReasonKind>,
+    #[uniffi(default = None)]
+    pub reason_actor: Option<String>,
+    #[uniffi(default = None)]
+    pub reason_excerpt: Option<String>,
 }
 
 impl From<ActivityBriefingGroup> for FfiActivityBriefingGroup {
@@ -1055,11 +1164,27 @@ impl From<ActivityBriefingGroup> for FfiActivityBriefingGroup {
             unread_count: g.unread_count,
             latest_created_at_ms: g.latest_created_at_ms,
             is_grouped: g.is_grouped,
+            target_space_id: g.target_space_id.map(|id| id.to_string()),
+            target_space_name: g.target_space_name,
+            reason_kind: Some(g.reason_kind.into()),
+            reason_actor: g.reason_actor,
+            reason_excerpt: g.reason_excerpt,
         }
     }
 }
 
 fn ffi_notification_to_domain(item: FfiAlkemioNotificationItem) -> AlkemioNotificationItem {
+    let document_target = item.document_target.map(|d| NotificationDocumentTarget {
+        id: DocumentId(Uuid::parse_str(d.id.trim()).unwrap_or_else(|_| Uuid::nil())),
+        kind: d.kind,
+        title: d.title,
+        url: d.url,
+        discussion_room_id: d
+            .discussion_room_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            .map(RoomId),
+    });
     AlkemioNotificationItem {
         id: Uuid::parse_str(item.id.trim()).unwrap_or_else(|_| Uuid::nil()),
         category: item.category,
@@ -1073,13 +1198,14 @@ fn ffi_notification_to_domain(item: FfiAlkemioNotificationItem) -> AlkemioNotifi
         is_read: item.is_read,
         created_at_ms: item.created_at_ms,
         browser_url: item.browser_url,
-        document_target: None,
+        document_target,
         referenced_room_ids: Vec::new(),
         target_message_id: None,
         target_space_id: item
             .target_space_id
             .as_deref()
             .and_then(|s| Uuid::parse_str(s.trim()).ok()),
+        target_space_name: item.target_space_name,
         target_post_id: item
             .target_post_id
             .as_deref()
@@ -1102,6 +1228,53 @@ fn ffi_notification_to_domain(item: FfiAlkemioNotificationItem) -> AlkemioNotifi
         }),
         briefing_section: alkemio_domain::ActivityBriefingSection::Earlier,
     }
+}
+
+#[uniffi::export]
+pub fn summarize_activity_briefing(
+    items: Vec<FfiAlkemioNotificationItem>,
+    answered_request_ids: Vec<String>,
+    voted_poll_post_ids: Vec<String>,
+    completed_queue_item_ids: Vec<String>,
+) -> FfiActivityBriefingSummary {
+    let answered: HashSet<Uuid> = answered_request_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let voted: HashSet<Uuid> = voted_poll_post_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let completed: HashSet<Uuid> = completed_queue_item_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let domain_items: Vec<AlkemioNotificationItem> =
+        items.into_iter().map(ffi_notification_to_domain).collect();
+    domain_summarize_activity_briefing(&domain_items, &answered, &voted, &completed).into()
+}
+
+#[uniffi::export]
+pub fn should_show_poll_results(
+    has_voted: bool,
+    results_visibility: FfiPollResultsVisibility,
+    has_option_counts: bool,
+) -> bool {
+    domain_should_show_poll_results(has_voted, results_visibility.into(), has_option_counts)
+}
+
+#[uniffi::export]
+pub fn should_show_poll_total(
+    has_voted: bool,
+    results_visibility: FfiPollResultsVisibility,
+    has_total: bool,
+) -> bool {
+    domain_should_show_poll_total(has_voted, results_visibility.into(), has_total)
+}
+
+#[uniffi::export]
+pub fn resolve_docked_memo_layout(window_width_logical: u32) -> FfiDockedMemoLayoutMode {
+    domain_resolve_docked_memo_layout(window_width_logical).into()
 }
 
 #[uniffi::export]
