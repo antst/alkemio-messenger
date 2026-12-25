@@ -108,13 +108,20 @@ public struct AdaptiveMessengerShellView: View {
             }
             .task(id: store.sessionState) {
                 if store.sessionState == .signedIn {
+                    store.refreshAppPreferences()
                     if store.myProfile == nil {
                         await store.loadMyProfile(silent: true)
                     }
                     store.hydrateOpenedActivityItemIds()
-                    store.loadPostDrafts()
-                    await store.loadPlatformForum()
-                    await store.startSpaceLiveEventsSubscription()
+                    if store.experimentalSpacesEnabled {
+                        store.bootstrapExperimentalSpaces()
+                    }
+                }
+            }
+            .onChange(of: store.experimentalSpacesEnabled) { _, enabled in
+                if !enabled && selectedTab == .spaces {
+                    compactSpacesPath.removeAll()
+                    selectedTab = .chats
                 }
             }
             .onChange(of: compactNavigationPath) { _, nextPath in
@@ -785,7 +792,10 @@ public struct AdaptiveMessengerShellView: View {
                 .fill(ClarityTokens.Colors.separator)
                 .frame(height: 1)
             HStack(spacing: 0) {
-                ForEach(MobileRootTab.allCases) { tab in
+                let visibleTabs = MobileRootTab.allCases.filter { tab in
+                    tab != .spaces || store.experimentalSpacesEnabled
+                }
+                ForEach(visibleTabs) { tab in
                     let isSelected = (selectedTab == tab)
                     Button {
                         MobileHaptics.selection()

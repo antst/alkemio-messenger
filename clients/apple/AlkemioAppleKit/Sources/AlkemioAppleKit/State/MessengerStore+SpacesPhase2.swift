@@ -749,6 +749,7 @@ extension MessengerStore {
     }
 
     public func openPlatformForum(categoryId: String? = nil) async {
+        guard experimentalSpacesEnabled else { return }
         closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
         await closeSpaceDiscussion()
         isPlatformForumActive = true

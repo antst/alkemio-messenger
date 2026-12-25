@@ -284,6 +284,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         let taskR1 = Task { @MainActor in
@@ -318,6 +319,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         await store.selectSpaceLens("space-1")
@@ -379,6 +381,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         await store.loadSpaces(refreshRemote: true)
@@ -421,6 +424,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         await store.selectSpaceLens("space-1")
@@ -451,6 +455,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         let action = FfiInvitationAction(
@@ -479,6 +484,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var openedWindowIds: [String] = []
@@ -516,6 +522,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         await store.openWopiDiscussion(documentId: "doc-office-1", roomId: "room-comments-1", title: "Watershed Proposal")
@@ -573,6 +580,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var openedWindowIds: [String] = []
@@ -634,6 +642,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var openedMemos: [String] = []
@@ -733,6 +742,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var openedWopi: [String] = []
@@ -792,6 +802,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var openedPdfWindows: [String] = []
@@ -903,6 +914,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var externalOpened: [String] = []
@@ -940,6 +952,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         // Simulate active iOS WOPI fullScreenCover with its own discussion slot.
@@ -981,6 +994,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         let openTask = Task { @MainActor in
@@ -1084,6 +1098,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
         store.alkemioNotifications = [n1, n2, n3, inv]
         store.alkemioNotificationsUnreadCount = 4
@@ -1109,6 +1124,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         await store.openPdfDocument(documentId: "doc-pdf-reload")
@@ -1136,6 +1152,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var poppedOutMemoIds: [String] = []
@@ -1188,6 +1205,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         var mainWindowFocusCount = 0
@@ -1247,6 +1265,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
 
         store.activeMobileDocumentId = "memo-a"
@@ -1281,6 +1300,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
         store.sessionState = .signedIn
         store.syncStatus = .syncing
@@ -1642,6 +1662,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
         store.sessionState = .signedIn
         store.syncStatus = .syncing
@@ -1869,6 +1890,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
         store.sessionState = .signedIn
         store.syncStatus = .syncing
@@ -2118,6 +2140,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testDockedMemoAndPopOutAreMutuallyExclusiveWithLiveHandover() {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         var openedPopoutIds: [String] = []
         store.onOpenDocumentWindow = { openedPopoutIds.append($0) }
 
@@ -2148,6 +2171,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testDockedMemoWithUnsavedEditsPromotesToPopOutOnSpaceOrSectionSwitch() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         var openedPopoutIds: [String] = []
         store.onOpenDocumentWindow = { openedPopoutIds.append($0) }
         store.selectNavSection(.spaces)
@@ -2187,6 +2211,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testReturnStripShortcutIsScopedStrictlyToActiveSpaceLens() {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         store.selectNavSection(.chats)
         store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
 
@@ -2210,6 +2235,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testPendingMobileCoverFlushesDeterministicallyOnDismiss() {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         // Present Memo cover first.
         store.presentMobileCoverAfterDismiss(didDismissPrevious: false, cover: .memo("memo-1"))
         XCTAssertEqual(store.activeMobileDocumentId, "memo-1")
@@ -2232,6 +2258,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testDockingSpaceMemoPreservesOpenSpaceDiscussion() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         store.spaceDiscussion = SpaceDiscussionContext(
             roomId: "room-comments-1",
             roomKind: .comments,
@@ -2286,6 +2313,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testActivityNeedsYouBadgeCountAndStillOpenAutoExpand() {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         // 3 grouped `Needs you` items -> badge counts each item once (3), and Still open collapses.
         let n1 = makeNotification(
             id: "n-1", category: "COMMENT", kind: "MENTION",
@@ -2316,6 +2344,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testSpacesRailRetapTogglesSidebarOnlySwitcherKeepingWorkOpen() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         store.selectNavSection(.spaces)
         store.activeSpaceLensId = "space-1"
         store.selectedSpacePostId = "post-1"
@@ -2387,6 +2416,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testReviewModeSidebarSwapSteppingAndParentStripPersistence() {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         let r1 = makeSpacePost(id: "resp-1", title: "North Basin Playbook")
         let r2 = makeSpacePost(id: "resp-2", title: "East Estuary Playbook")
         store.reviewModePostId = "callout-1"
@@ -2473,6 +2503,7 @@ final class WPM7SpacesTests: XCTestCase {
             oauthAuthorizer: NoopTestOAuth(),
             clientFactory: { _, _ in mock }
         )
+        store.appPreferences.experimentalSpacesEnabled = true
         store.injectClientForTesting(mock)
         store.sessionState = .signedIn
         store.syncStatus = .syncing
@@ -2788,6 +2819,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testPersonalMentionClearsAttentionWhileOrgMentionAndUnactedInviteDoNot() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         store.alkemioNotificationsMarkReadOverride = { _ in 1 }
 
         let personalMention = makeNotification(
@@ -2848,6 +2880,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testReviewModeDiscussionFollowsResponsesClosesOnNoCommentsAndRestoresCalloutOnExit() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         let calloutRoom = FfiPostRoomRef(id: "room-callout", kind: .comments, messageCount: 1, lastMessageAtMs: nil, canCreateMessage: true, canReact: true)
         let resp1Room = FfiPostRoomRef(id: "room-resp-1", kind: .comments, messageCount: 1, lastMessageAtMs: nil, canCreateMessage: true, canReact: true)
 
@@ -2886,6 +2919,7 @@ final class WPM7SpacesTests: XCTestCase {
     @MainActor
     func testLeavingActivityResetsEarlierListAndQueueSnapshot() {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         store.selectNavSection(.activity)
         store.showActivityEarlierList = true
         store.activityQueueSnapshotIds = ["a", "b"]

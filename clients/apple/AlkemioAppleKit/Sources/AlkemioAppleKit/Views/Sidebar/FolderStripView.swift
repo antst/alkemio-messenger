@@ -16,6 +16,9 @@ public struct FolderStripView: View {
     @State private var pendingDeleteFolder: FfiChatFolderSummary?
     @State private var dropTargetedFolderId: String?
     @State private var draggingFolderId: String?
+    @State private var dragTargetFolderId: String?
+    @State private var dragTranslationX: CGFloat = 0
+    @State private var chipFramesById: [String: CGRect] = [:]
     @State private var isScrolledFromLeading: Bool = false
 
     /// Pure deterministic reorder helper moving `movingId` to the position of `targetId` across
@@ -35,6 +38,35 @@ public struct FolderStripView: View {
         let moved = updated.remove(at: fromIdx)
         updated.insert(moved, at: toIdx)
         return updated
+    }
+
+    /// Pure deterministic hit-test helper mapping a horizontal drag X coordinate in the folder strip
+    /// content coordinate space to the target folder ID across ALL visible folders (built-in + custom).
+    public static func targetFolderId(
+        forDragX dragX: CGFloat,
+        orderedIds: [String],
+        framesById: [String: CGRect]
+    ) -> String? {
+        let laidOut: [(id: String, frame: CGRect)] = orderedIds.compactMap { id in
+            guard let frame = framesById[id], frame.width > 0 else { return nil }
+            return (id: id, frame: frame)
+        }
+        guard let first = laidOut.first, let last = laidOut.last else { return nil }
+        if dragX <= first.frame.minX {
+            return first.id
+        }
+        if dragX >= last.frame.maxX {
+            return last.id
+        }
+        if let direct = laidOut.first(where: { dragX >= $0.frame.minX && dragX <= $0.frame.maxX }) {
+            return direct.id
+        }
+        // Dragging over a 5pt inter-chip gap: snap to the chip whose edge is closest.
+        return laidOut.min(by: {
+            let d0 = min(abs($0.frame.minX - dragX), abs($0.frame.maxX - dragX))
+            let d1 = min(abs($1.frame.minX - dragX), abs($1.frame.maxX - dragX))
+            return d0 < d1
+        })?.id
     }
 
     public init(store: MessengerStore) {
@@ -99,9 +131,13 @@ public struct FolderStripView: View {
                                 .id(summary.folder.id)
                         }
                     }
+                    .coordinateSpace(name: "folder-strip-content")
                     .padding(.leading, 12)
                     .padding(.trailing, 18)
                     .padding(.vertical, 2)
+                    .onPreferenceChange(FolderChipFramesKey.self) { frames in
+                        chipFramesById = frames
+                    }
                     .background(
                         ZStack {
                             GeometryReader { geo in
@@ -156,9 +192,13 @@ public struct FolderStripView: View {
             )
 
             HStack(spacing: 2) {
+                #if os(iOS)
+                overflowMenu
+                #else
                 if displayedFolders.count > 4 {
                     overflowMenu
                 }
+                #endif
 
                 Button {
                     store.folderEditorTarget = .create
@@ -216,8 +256,11 @@ public struct FolderStripView: View {
 
     @ViewBuilder
     private func folderChip(_ summary: FfiChatFolderSummary) -> some View {
+        let folderId = summary.folder.id
         let isSelected = store.isFolderSelected(summary)
-        let isDropTargeted = dropTargetedFolderId == summary.folder.id
+        let isDragging = (draggingFolderId == folderId)
+        let isReorderTarget = (draggingFolderId != nil && dragTargetFolderId == folderId && !isDragging)
+        let isDropTargeted = (dropTargetedFolderId == folderId) || isReorderTarget
         let title = Self.displayTitle(for: summary.folder)
         let showUnread = summary.folder.kind != .all
             && summary.folder.showsUnreadCount
@@ -225,7 +268,54 @@ public struct FolderStripView: View {
         let badgeCount = summary.unreadChatCount > 0 ? summary.unreadChatCount : summary.mutedUnreadChatCount
         let isMutedBadge = summary.unreadChatCount == 0 && summary.mutedUnreadChatCount > 0
 
+        let reorderGesture = LongPressGesture(minimumDuration: 0.25)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("folder-strip-content")))
+            .onChanged { value in
+                switch value {
+                case .second(true, let drag):
+                    if draggingFolderId != folderId {
+                        draggingFolderId = folderId
+                        dragTargetFolderId = folderId
+                        MobileHaptics.light()
+                    }
+                    if let drag {
+                        dragTranslationX = drag.translation.width
+                        let nextTarget = Self.targetFolderId(
+                            forDragX: drag.location.x,
+                            orderedIds: displayedFolders.map(\.folder.id),
+                            framesById: chipFramesById
+                        )
+                        if let nextTarget, nextTarget != dragTargetFolderId {
+                            dragTargetFolderId = nextTarget
+                            MobileHaptics.selection()
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                let movedId = draggingFolderId
+                let targetId = dragTargetFolderId
+                draggingFolderId = nil
+                dragTargetFolderId = nil
+                dragTranslationX = 0
+                guard let movedId, let targetId, movedId != targetId else { return }
+                let allIds = store.chatFolders.isEmpty
+                    ? displayedFolders.map(\.folder.id)
+                    : store.chatFolders.map(\.folder.id)
+                guard let reordered = Self.reorderedFolderIds(
+                    allFolderIds: allIds,
+                    movingId: movedId,
+                    targetId: targetId
+                ) else { return }
+                Task {
+                    await store.reorderChatFolders(orderedFolderIds: reordered)
+                }
+            }
+
         Button {
+            guard draggingFolderId == nil else { return }
             store.selectFolder(summary)
         } label: {
             HStack(spacing: 5) {
@@ -270,69 +360,40 @@ public struct FolderStripView: View {
             .overlay(
                 Capsule(style: .circular)
                     .strokeBorder(
-                        isSelected || isDropTargeted
-                            ? ClarityTokens.Colors.accent.opacity(0.45)
-                            : ClarityTokens.Colors.separator,
-                        lineWidth: isSelected || isDropTargeted ? 1 : 0.5
+                        isReorderTarget
+                            ? ClarityTokens.Colors.accent
+                            : (isSelected || isDropTargeted
+                                ? ClarityTokens.Colors.accent.opacity(0.45)
+                                : ClarityTokens.Colors.separator),
+                        lineWidth: isReorderTarget ? 1.75 : (isSelected || isDropTargeted ? 1 : 0.5)
                     )
             )
         }
         .buttonStyle(.plain)
-        .opacity(draggingFolderId == summary.folder.id ? 0.55 : 1.0)
-        .scaleEffect(draggingFolderId == summary.folder.id ? 1.04 : 1.0)
-        .draggable(Self.folderDragPrefix + summary.folder.id) {
-            HStack(spacing: 5) {
-                if let emoji = summary.folder.iconEmoji, !emoji.isEmpty {
-                    Text(emoji).font(.system(size: 12))
-                }
-                Text(title)
-                    .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
-                    .foregroundStyle(ClarityTokens.Colors.accent)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: FolderChipFramesKey.self,
+                    value: [folderId: geo.frame(in: .named("folder-strip-content"))]
+                )
             }
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(ClarityTokens.Colors.surfaceSelected, in: Capsule(style: .circular))
-            .overlay(Capsule(style: .circular).strokeBorder(ClarityTokens.Colors.accent.opacity(0.5), lineWidth: 1))
-            .onAppear {
-                draggingFolderId = summary.folder.id
-                MobileHaptics.light()
-            }
-            .onDisappear {
-                if draggingFolderId == summary.folder.id {
-                    draggingFolderId = nil
-                }
-            }
-        }
+        )
+        .scaleEffect(isDragging ? 1.06 : 1.0)
+        .offset(x: isDragging ? dragTranslationX : 0)
+        .shadow(color: isDragging ? Color.black.opacity(0.18) : .clear, radius: isDragging ? 6 : 0, y: isDragging ? 2 : 0)
+        .zIndex(isDragging ? 10 : 0)
+        .simultaneousGesture(reorderGesture)
         .dropDestination(for: String.self) { payloads, _ in
             defer {
-                draggingFolderId = nil
                 dropTargetedFolderId = nil
             }
-            guard let first = payloads.first else { return false }
-            if first.hasPrefix(Self.folderDragPrefix) {
-                let sourceFolderId = String(first.dropFirst(Self.folderDragPrefix.count))
-                let allIds = store.chatFolders.isEmpty
-                    ? displayedFolders.map(\.folder.id)
-                    : store.chatFolders.map(\.folder.id)
-                guard let reordered = Self.reorderedFolderIds(
-                    allFolderIds: allIds,
-                    movingId: sourceFolderId,
-                    targetId: summary.folder.id
-                ) else {
-                    return false
-                }
-                MobileHaptics.selection()
-                Task {
-                    await store.reorderChatFolders(orderedFolderIds: reordered)
-                }
-                return true
-            }
-            guard summary.folder.kind == .custom,
+            guard let first = payloads.first,
+                  summary.folder.kind == .custom,
                   UUID(uuidString: first) != nil
             else { return false }
             Task {
                 await store.setChatFolderMembership(
-                    folderId: summary.folder.id,
+                    folderId: folderId,
                     roomUuid: first,
                     isMember: true
                 )
@@ -340,9 +401,10 @@ public struct FolderStripView: View {
             return true
         } isTargeted: { targeted in
             if summary.folder.kind == .custom {
-                dropTargetedFolderId = targeted ? summary.folder.id : (dropTargetedFolderId == summary.folder.id ? nil : dropTargetedFolderId)
+                dropTargetedFolderId = targeted ? folderId : (dropTargetedFolderId == folderId ? nil : dropTargetedFolderId)
             }
         }
+        #if os(macOS)
         .contextMenu {
             if summary.folder.kind == .custom {
                 Button(ClarityStrings.foldersEditFolder) {
@@ -351,7 +413,7 @@ public struct FolderStripView: View {
             }
             if summary.unreadChatCount > 0 || summary.mutedUnreadChatCount > 0 {
                 Button(ClarityStrings.foldersMarkAllRead) {
-                    Task { await store.markFolderRead(folderId: summary.folder.id) }
+                    Task { await store.markFolderRead(folderId: folderId) }
                 }
             }
             if summary.folder.kind == .custom {
@@ -361,6 +423,7 @@ public struct FolderStripView: View {
                 }
             }
         }
+        #endif
         .accessibilityLabel(title)
     }
 
@@ -375,6 +438,26 @@ public struct FolderStripView: View {
                         store.selectFolder(summary)
                     }
                 }
+                #if os(iOS)
+                if let active = displayedFolders.first(where: { store.isFolderSelected($0) }) {
+                    Divider()
+                    if active.folder.kind == .custom {
+                        Button(ClarityStrings.foldersEditFolder) {
+                            store.folderEditorTarget = .edit(active)
+                        }
+                    }
+                    if active.unreadChatCount > 0 || active.mutedUnreadChatCount > 0 {
+                        Button(ClarityStrings.foldersMarkAllRead) {
+                            Task { await store.markFolderRead(folderId: active.folder.id) }
+                        }
+                    }
+                    if active.folder.kind == .custom {
+                        Button(ClarityStrings.foldersDeleteFolder, role: .destructive) {
+                            pendingDeleteFolder = active
+                        }
+                    }
+                }
+                #endif
                 Divider()
                 Button(ClarityStrings.foldersNewFolder) {
                     store.folderEditorTarget = .create
@@ -408,6 +491,13 @@ private struct FolderStripLeadingOffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = nextValue()
+    }
+}
+
+private struct FolderChipFramesKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
 

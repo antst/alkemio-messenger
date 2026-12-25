@@ -166,6 +166,7 @@ final class WPM7Phase2Tests: XCTestCase {
     @MainActor
     func testPlatformForumNavigationAndAllLiveEventVariants() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.appPreferences.experimentalSpacesEnabled = true
         let forumPost = makePhase2Post(id: "forum-post-1", title: "Open Sensor Standards 2026", spaceId: "forum-1")
         let cat = FfiForumCategoryView(
             id: "cat-general",
@@ -587,6 +588,7 @@ final class WPM7Phase2Tests: XCTestCase {
     @MainActor
     func testSpacesNavSwitchRespectsStalenessWindow() async {
         let (store, mock) = makeMockStore()
+        store.appPreferences.experimentalSpacesEnabled = true
         let space = FfiSpaceSummary(
             id: "11111111-1111-4111-8111-111111111111",
             parentId: nil,
@@ -628,6 +630,86 @@ final class WPM7Phase2Tests: XCTestCase {
         store.selectNavSection(.spaces)
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(mock.listMySpacesCallCount, 2)
+    }
+
+    @MainActor
+    func testExperimentalSpacesDefaultOffToggleOnBootstrapsAndToggleOffTearsDown() async {
+        XCTAssertFalse(FfiAppPreferences.defaultPreferences.experimentalSpacesEnabled)
+        let (store, mock) = makeMockStore()
+        XCTAssertFalse(store.experimentalSpacesEnabled)
+
+        // When OFF: Spaces navigation entrypoints are cleanly gated
+        store.selectNavSection(.spaces)
+        XCTAssertFalse(store.isSpacesSectionActive)
+        store.handleSpacesRailTap()
+        XCTAssertFalse(store.isSpacesSectionActive)
+        await store.selectSpaceLens("11111111-1111-4111-8111-111111111111")
+        XCTAssertNil(store.activeSpaceLensId)
+        await store.openPlatformForum()
+        XCTAssertFalse(store.isPlatformForumActive)
+        XCTAssertEqual(mock.listMySpacesCallCount, 0)
+
+        // Toggle OFF -> ON via updateAppPreferences triggers Spaces bootstrap
+        var enabledPrefs = FfiAppPreferences.defaultPreferences
+        enabledPrefs.experimentalSpacesEnabled = true
+        await store.updateAppPreferences(enabledPrefs)
+        XCTAssertTrue(store.experimentalSpacesEnabled)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertGreaterThanOrEqual(mock.listMySpacesCallCount, 1)
+        XCTAssertNotNil(store.spaceLiveSubscription)
+
+        // Navigate into Spaces while ON
+        store.selectNavSection(.spaces)
+        XCTAssertTrue(store.isSpacesSectionActive)
+        store.activeSpaceLensId = "11111111-1111-4111-8111-111111111111"
+
+        // Toggle ON -> OFF tears down Spaces runtime state and returns cleanly to `.chats`
+        var disabledPrefs = enabledPrefs
+        disabledPrefs.experimentalSpacesEnabled = false
+        await store.updateAppPreferences(disabledPrefs)
+        XCTAssertFalse(store.experimentalSpacesEnabled)
+        XCTAssertEqual(store.selectedNavSection, .chats)
+        XCTAssertFalse(store.isSpacesSectionActive)
+        XCTAssertNil(store.activeSpaceLensId)
+        XCTAssertFalse(store.isPlatformForumActive)
+        XCTAssertNil(store.spaceLiveSubscription)
+    }
+
+    func testFolderDragTargetIndexAndReorderAcrossBuiltInAndCustomFolders() {
+        let orderedIds = ["all", "unread", "people", "groups", "custom-1", "custom-2"]
+        let frames: [String: CGRect] = [
+            "all": CGRect(x: 12, y: 2, width: 42, height: 26),
+            "unread": CGRect(x: 59, y: 2, width: 64, height: 26),
+            "people": CGRect(x: 128, y: 2, width: 62, height: 26),
+            "groups": CGRect(x: 195, y: 2, width: 64, height: 26),
+            "custom-1": CGRect(x: 264, y: 2, width: 70, height: 26),
+            "custom-2": CGRect(x: 339, y: 2, width: 70, height: 26),
+        ]
+
+        // Leading clamp, direct hit, inter-chip gap snap, and trailing clamp
+        XCTAssertEqual(FolderStripView.targetFolderId(forDragX: 0, orderedIds: orderedIds, framesById: frames), "all")
+        XCTAssertEqual(FolderStripView.targetFolderId(forDragX: 150, orderedIds: orderedIds, framesById: frames), "people")
+        XCTAssertEqual(FolderStripView.targetFolderId(forDragX: 262, orderedIds: orderedIds, framesById: frames), "custom-1")
+        XCTAssertEqual(FolderStripView.targetFolderId(forDragX: 500, orderedIds: orderedIds, framesById: frames), "custom-2")
+
+        // Moving built-in `groups` to the very front (before `all`)
+        let builtInMoved = FolderStripView.reorderedFolderIds(
+            allFolderIds: orderedIds,
+            movingId: "groups",
+            targetId: "all"
+        )
+        XCTAssertEqual(builtInMoved, ["groups", "all", "unread", "people", "custom-1", "custom-2"])
+
+        // Moving `custom-2` between `all` and `people` (onto `unread`)
+        let customMoved = FolderStripView.reorderedFolderIds(
+            allFolderIds: orderedIds,
+            movingId: "custom-2",
+            targetId: "unread"
+        )
+        XCTAssertEqual(customMoved, ["all", "custom-2", "unread", "people", "groups", "custom-1"])
+
+        // Dropping onto self is a no-op
+        XCTAssertNil(FolderStripView.reorderedFolderIds(allFolderIds: orderedIds, movingId: "all", targetId: "all"))
     }
 
     // MARK: - Env-Gated Light & Dark Visual QA Capture (`ALKEMIO_CAPTURE_WPM72B_QA=1`)

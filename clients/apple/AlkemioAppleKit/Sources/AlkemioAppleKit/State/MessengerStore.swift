@@ -208,7 +208,8 @@ public extension FfiAppPreferences {
             sound: .default,
             playSoundInOpenChat: false,
             muteSoundsInCall: true,
-            badgeMode: .unreadMessages
+            badgeMode: .unreadMessages,
+            experimentalSpacesEnabled: false
         )
     }
 }
@@ -7628,6 +7629,10 @@ public final class MessengerStore {
 
     // MARK: - Slice 4: App-Local Preferences & Alkemio Notifications Feed
 
+    public var experimentalSpacesEnabled: Bool {
+        appPreferences.experimentalSpacesEnabled
+    }
+
     private func applyLoadedAppPreferences(
         _ prefs: FfiAppPreferences,
         fromRemoteEvent: Bool = false,
@@ -7636,9 +7641,19 @@ public final class MessengerStore {
         if fromRemoteEvent && (isWritingAppPreferences || pendingAppPreferencesWrite != nil) {
             return
         }
+        let wasExperimentalSpacesEnabled = appPreferences.experimentalSpacesEnabled
         appPreferences = prefs
         if commitAsAuthoritative {
             lastCommittedAppPreferences = prefs
+        }
+        if prefs.experimentalSpacesEnabled != wasExperimentalSpacesEnabled {
+            if prefs.experimentalSpacesEnabled {
+                if sessionState == .signedIn || client != nil {
+                    bootstrapExperimentalSpaces()
+                }
+            } else {
+                teardownExperimentalSpaces()
+            }
         }
         let mappedSendKey: SendKeyBehavior = prefs.sendKey == .enter ? .enter : .commandOrControlEnter
         if sendKeyBehavior != mappedSendKey {
@@ -7894,6 +7909,9 @@ public final class MessengerStore {
     /// Switches the active top-level navigation section while preserving each section's own
     /// Column 3 selection (`Chats` owns `selectedRoomId`; `Activity` owns `selectedNotificationId`).
     public func selectNavSection(_ section: NavSection) {
+        if section == .spaces && !experimentalSpacesEnabled {
+            return
+        }
         if section != .activity {
             cancelNotificationDwellTimer()
             showActivityEarlierList = false
