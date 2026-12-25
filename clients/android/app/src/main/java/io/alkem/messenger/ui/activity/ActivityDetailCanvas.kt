@@ -276,6 +276,7 @@ fun ActivityDetailCanvas(
                     onOpenSpaceTarget = { spaceId, postId ->
                         onOpenSpaceTarget(spaceId, postId, selected.id)
                     },
+                    experimentalSpacesEnabled = uiState.appPreferences.experimentalSpacesEnabled,
                     onOpenDocument = { target -> onOpenDocument(target, selected.id) },
                     onOpenChat = { roomId -> onOpenChat(roomId, selected.id) },
                     onOpenInBrowser = { url -> onOpenInBrowser(url, selected.id) },
@@ -419,6 +420,7 @@ private fun ActivityDetailCard(
     onSubmitPollVote: () -> Unit = {},
     onOpenCommentContext: (roomId: String, messageId: String) -> Unit = { _, _ -> },
     onOpenSpaceTarget: (spaceId: String, postId: String?) -> Unit = { _, _ -> },
+    experimentalSpacesEnabled: Boolean = false,
     onOpenDocument: (FfiNotificationDocumentTarget) -> Unit,
     onOpenChat: (String) -> Unit,
     onOpenInBrowser: (String) -> Unit,
@@ -731,12 +733,13 @@ private fun ActivityDetailCard(
                 }
             }
 
-            // Primary Space Navigation: `Open in <Space>` — filled when no item action applies, tonal otherwise!
+            // Primary Space Navigation: `Open in <Space>` when Experimental Spaces is ON,
+            // or `Open in browser` with external-link icon when OFF!
             if (targetSpaceId != null) {
                 val isPrimary = !hasItemAction && !primaryUsed
                 ActivityDetailActionButton(
-                    label = openInSpaceLabel,
-                    icon = ClarityIcon.NavSpaces,
+                    label = if (experimentalSpacesEnabled) openInSpaceLabel else ClarityStrings.spacesOpenInBrowser,
+                    icon = if (experimentalSpacesEnabled) ClarityIcon.NavSpaces else ClarityIcon.MessageExternalLink,
                     isPrimary = isPrimary,
                     onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
                 )

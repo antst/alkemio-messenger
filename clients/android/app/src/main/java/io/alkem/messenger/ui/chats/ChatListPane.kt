@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -578,6 +579,9 @@ internal fun FolderStrip(
     ) {
         items(items = folders, key = { it.folder.id }) { summary ->
             val folderId = summary.folder.id
+            DisposableEffect(folderId) {
+                onDispose { itemBoundsInRoot.remove(folderId) }
+            }
             val isSelected = folderId == selectedFolderId
             val isDragging = folderId == draggingFolderId
             val isDropTarget = folderId == hoverTargetFolderId && draggingFolderId != null && !isDragging
@@ -622,6 +626,7 @@ internal fun FolderStrip(
                             scaleX = 1.06f
                             scaleY = 1.06f
                             shadowElevation = 8f
+                            shape = CircleShape
                         }
                     }
                     .height(34.dp)

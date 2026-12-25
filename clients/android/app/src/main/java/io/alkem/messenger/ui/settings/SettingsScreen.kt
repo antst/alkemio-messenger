@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -420,11 +422,14 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(ClaritySpace.s12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            onUpdatePreferences {
-                                it.copy(experimentalSpacesEnabled = !it.experimentalSpacesEnabled)
-                            }
-                        }
+                        .toggleable(
+                            value = uiState.appPreferences.experimentalSpacesEnabled,
+                            role = Role.Switch,
+                            onValueChange = { enabled ->
+                                onUpdatePreferences { it.copy(experimentalSpacesEnabled = enabled) }
+                            },
+                        )
+                        .testTag("settings_experimental_spaces_switch")
                         .padding(horizontal = ClaritySpace.s16.dp, vertical = 12.dp),
                 ) {
                     Column(
@@ -458,10 +463,7 @@ fun SettingsScreen(
                     }
                     Switch(
                         checked = uiState.appPreferences.experimentalSpacesEnabled,
-                        onCheckedChange = { enabled ->
-                            onUpdatePreferences { it.copy(experimentalSpacesEnabled = enabled) }
-                        },
-                        modifier = Modifier.testTag("settings_experimental_spaces_switch"),
+                        onCheckedChange = null,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = colors.textOnAccent,
                             checkedTrackColor = colors.accent,

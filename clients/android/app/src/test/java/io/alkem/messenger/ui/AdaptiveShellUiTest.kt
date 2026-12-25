@@ -651,4 +651,16 @@ class AdaptiveShellUiTest {
         composeRule.waitForIdle()
         assertEquals(listOf("all" to "people"), reorderedPairs)
     }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp")
+    fun activityDetailShowsOpenInBrowserWhenExperimentalSpacesIsOff() {
+        val store = createDemoStore("phone-activity-detail-space")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 393)
+        }
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        composeRule.onNodeWithText(ClarityStrings.spacesOpenInBrowser).assertIsDisplayed()
+    }
 }

@@ -3669,35 +3669,35 @@ class AlkemioStore(
 
     // MARK: - Preferences
 
-    fun updateAppPreferences(transform: (FfiAppPreferences) -> FfiAppPreferences) {
-        val previous = _uiState.value.appPreferences
-        val updated = transform(previous)
-        val wasSpacesEnabled = previous.experimentalSpacesEnabled
-        val nowSpacesEnabled = updated.experimentalSpacesEnabled
-        _uiState.update { it.copy(appPreferences = updated) }
-
+    private fun applyAppPreferencesTransition(next: FfiAppPreferences) {
+        val wasSpacesEnabled = _uiState.value.appPreferences.experimentalSpacesEnabled
+        _uiState.update { it.copy(appPreferences = next) }
+        val nowSpacesEnabled = next.experimentalSpacesEnabled
         if (!wasSpacesEnabled && nowSpacesEnabled) {
             activateExperimentalSpaces()
         } else if (wasSpacesEnabled && !nowSpacesEnabled) {
             deactivateExperimentalSpaces()
         }
+    }
+
+    fun updateAppPreferences(transform: (FfiAppPreferences) -> FfiAppPreferences) {
+        val previous = _uiState.value.appPreferences
+        val updated = transform(previous)
+        val seq = appPrefsMutationSeq.incrementAndGet()
+        applyAppPreferencesTransition(updated)
 
         if (_uiState.value.isDemoMode) return
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
         viewModelScope.launch {
             runCatching {
-                val persisted = withContext(ioDispatcher) { gw.updateAppPreferences(updated) }
-                if (sessionEpoch.get() != epoch) return@launch
-                val prevPersistedSpaces = _uiState.value.appPreferences.experimentalSpacesEnabled
-                _uiState.update { it.copy(appPreferences = persisted) }
-                if (!prevPersistedSpaces && persisted.experimentalSpacesEnabled) {
-                    activateExperimentalSpaces()
-                } else if (prevPersistedSpaces && !persisted.experimentalSpacesEnabled) {
-                    deactivateExperimentalSpaces()
-                }
+                withContext(ioDispatcher) { gw.updateAppPreferences(updated) }
+            }.onSuccess { persisted ->
+                if (sessionEpoch.get() != epoch || appPrefsMutationSeq.get() != seq) return@launch
+                applyAppPreferencesTransition(persisted)
             }.onFailure { err ->
-                if (sessionEpoch.get() != epoch) return@launch
+                if (sessionEpoch.get() != epoch || appPrefsMutationSeq.get() != seq) return@launch
+                applyAppPreferencesTransition(previous)
                 _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
             }
         }
@@ -3740,7 +3740,14 @@ class AlkemioStore(
         if (_uiState.value.dockedSpaceMemoId != null) {
             closeDockedSpaceMemo()
         }
-        releaseActiveRoomInterestAsync()
+        // Only tear down Space-owned discussions (`post` / `updates`); preserve open Document (PDF/WOPI/Memo)
+        // and Activity notification comment discussions!
+        val activeDisc = _uiState.value.activeDiscussion
+        val isSpaceDiscussion = activeDisc != null &&
+            (activeDisc.ownerTag == "post" || activeDisc.ownerTag == "updates")
+        if (isSpaceDiscussion) {
+            releaseActiveRoomInterestAsync(slotToClear = activeDisc!!.slot)
+        }
         spaceLoadJob?.cancel()
         spaceLoadJob = null
         spacePostsJob?.cancel()
@@ -3756,15 +3763,12 @@ class AlkemioStore(
         alkemioSearchJob?.cancel()
         alkemioSearchJob = null
 
-        val liveSub = spaceLiveEventsSub
-        spaceLiveEventsSub = null
+        // Keep `spaceLiveEventsSub` alive so `NotificationsUnreadCountChanged` keeps updating the Activity badge;
+        // clearing `setLiveContext(null, null, null)` tears down all Space/Post/Forum live streams in Rust.
         val gw = currentClient()
-        if (liveSub != null || gw != null) {
+        if (gw != null && !_uiState.value.isDemoMode) {
             viewModelScope.launch(ioDispatcher) {
-                if (liveSub != null) runCatching { liveSub.cancel() }
-                if (gw != null && !_uiState.value.isDemoMode) {
-                    runCatching { gw.setLiveContext(FfiSpaceLiveContext(null, null, null)) }
-                }
+                runCatching { gw.setLiveContext(FfiSpaceLiveContext(null, null, null)) }
             }
         }
 
@@ -3791,8 +3795,8 @@ class AlkemioStore(
                 reviewModeResponses = emptyList(),
                 activeResponseIndex = 0,
                 spaceReturnTarget = null,
-                activeDiscussion = null,
-                showPhoneDiscussionSheet = false,
+                activeDiscussion = if (isSpaceDiscussion) null else st.activeDiscussion,
+                showPhoneDiscussionSheet = if (isSpaceDiscussion) false else st.showPhoneDiscussionSheet,
                 showPlatformForum = false,
                 platformForum = null,
                 activeForumCategoryId = null,
@@ -5121,12 +5125,15 @@ class AlkemioStore(
 
         refreshFoldersFromCache()
         refreshRoomsFromCache()
+        // Keep live events subscription running unconditionally so `NotificationsUnreadCountChanged`
+        // keeps updating the Activity badge even when Experimental Spaces is OFF (Rust core enforces
+        // empty SpaceLiveContext when Spaces is disabled).
+        viewModelScope.launch {
+            ensureSpaceLiveEventsSubscription(gw, epoch)
+        }
         if (prefs.experimentalSpacesEnabled) {
             loadSpaces(refreshRemote = true)
             loadPlatformForum()
-            viewModelScope.launch {
-                ensureSpaceLiveEventsSubscription(gw, epoch)
-            }
         }
 
         val queuedRoom = pendingDeepLinkRoomId
@@ -5177,7 +5184,8 @@ class AlkemioStore(
                 refreshActorPresenceFromCache()
             }
             is FfiCoreEvent.AppPreferencesChanged -> {
-                _uiState.update { it.copy(appPreferences = event.preferences) }
+                appPrefsMutationSeq.incrementAndGet()
+                applyAppPreferencesTransition(event.preferences)
             }
             is FfiCoreEvent.TimelineUpdated,
             is FfiCoreEvent.OutboxUpdated,
@@ -7398,6 +7406,8 @@ class AlkemioStore(
 
     @Volatile
     private var spaceLiveEventsSub: EventSubscriptionHandle? = null
+    private val spaceLiveSubMutex = Mutex()
+    private val appPrefsMutationSeq = AtomicLong(0L)
     private val draftSaveMutex = Mutex()
     private var draftAutosaveJob: Job? = null
     private var alkemioSearchJob: Job? = null
@@ -11155,26 +11165,28 @@ class AlkemioStore(
     // MARK: - Live Subscriptions (`setLiveContext` & `subscribeSpaceLiveEvents`)
 
     private suspend fun ensureSpaceLiveEventsSubscription(gw: AlkemioClientGateway, epoch: Long) {
-        if (spaceLiveEventsSub != null) return
-        val sub = withContext(ioDispatcher) {
-            runCatching {
-                gw.subscribeSpaceLiveEvents(
-                    object : FfiSpaceLiveEventListener {
-                        override fun onSpaceLiveEvent(event: FfiSpaceLiveEvent?) {
-                            viewModelScope.launch {
-                                if (sessionEpoch.get() != epoch) return@launch
-                                handleSpaceLiveEvent(event)
+        spaceLiveSubMutex.withLock {
+            if (spaceLiveEventsSub != null || sessionEpoch.get() != epoch || storeCleared.get()) return
+            val sub = withContext(ioDispatcher) {
+                runCatching {
+                    gw.subscribeSpaceLiveEvents(
+                        object : FfiSpaceLiveEventListener {
+                            override fun onSpaceLiveEvent(event: FfiSpaceLiveEvent?) {
+                                viewModelScope.launch {
+                                    if (sessionEpoch.get() != epoch) return@launch
+                                    handleSpaceLiveEvent(event)
+                                }
                             }
-                        }
-                    },
-                )
-            }.getOrNull()
-        }
-        if (sub != null) {
-            if (sessionEpoch.get() == epoch && !storeCleared.get()) {
-                spaceLiveEventsSub = sub
-            } else {
-                withContext(ioDispatcher) { runCatching { sub.cancel() } }
+                        },
+                    )
+                }.getOrNull()
+            }
+            if (sub != null) {
+                if (sessionEpoch.get() == epoch && !storeCleared.get() && spaceLiveEventsSub == null) {
+                    spaceLiveEventsSub = sub
+                } else {
+                    withContext(ioDispatcher) { runCatching { sub.cancel() } }
+                }
             }
         }
     }
@@ -11201,15 +11213,17 @@ class AlkemioStore(
         val nowMs = System.currentTimeMillis()
         when (event) {
             null -> {
-                // Lagged delivery: refresh active Space, Activity notifications, and Forum if visible
+                // Lagged delivery: ALWAYS refresh Activity notifications; only refresh Space/Forum when enabled.
                 val state = _uiState.value
                 if (state.showTabletActivityFeed || state.activeCompactTab == MobileRootTab.Activity) {
                     loadAlkemioNotifications(reset = true)
                 }
-                if (state.showPlatformForum) {
-                    loadPlatformForum()
-                } else if (state.activeSpaceLensId != null) {
-                    refreshActiveSpacePosts()
+                if (state.appPreferences.experimentalSpacesEnabled) {
+                    if (state.showPlatformForum) {
+                        loadPlatformForum()
+                    } else if (state.activeSpaceLensId != null) {
+                        refreshActiveSpacePosts()
+                    }
                 }
             }
             is FfiSpaceLiveEvent.NotificationsUnreadCountChanged -> {
@@ -11219,12 +11233,14 @@ class AlkemioStore(
                 }
             }
             is FfiSpaceLiveEvent.SpaceActivityCreated -> {
+                if (!isExperimentalSpacesEnabled) return
                 if (_uiState.value.activeSpaceLensId == event.spaceId) {
                     _uiState.update { it.copy(liveUpdatedNoticeAtMs = nowMs) }
                     refreshActiveSpacePosts()
                 }
             }
             is FfiSpaceLiveEvent.PostChanged -> {
+                if (!isExperimentalSpacesEnabled) return
                 val updated = event.post
                 _uiState.update { st ->
                     val inSpace = st.activeSpaceLensId != null && updated.spaceId == st.activeSpaceLensId
@@ -11260,6 +11276,7 @@ class AlkemioStore(
                 }
             }
             is FfiSpaceLiveEvent.ResponseCreated -> {
+                if (!isExperimentalSpacesEnabled) return
                 _uiState.update { st ->
                     val nextResponses = if (st.activeSpacePost?.id == event.parentPostId) {
                         val exists = st.reviewModeResponses.any { it.id == event.response.id }
@@ -11286,6 +11303,7 @@ class AlkemioStore(
                 }
             }
             is FfiSpaceLiveEvent.ForumDiscussionCreated -> {
+                if (!isExperimentalSpacesEnabled) return
                 val forum = _uiState.value.platformForum
                 _uiState.update { it.copy(liveUpdatedNoticeAtMs = nowMs) }
                 if (forum != null && forum.id == event.forumId) {

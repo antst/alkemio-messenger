@@ -197,6 +197,7 @@ class AlkemioStoreTest {
         var prefs: FfiAppPreferences = DemoFixtureFactory.defaultPreferences().copy(
             experimentalSpacesEnabled = experimentalSpacesEnabled,
         )
+        var failNextUpdateAppPreferences: Boolean = false
         val folders: MutableList<FfiChatFolderSummary> = DemoFixtureFactory.folders().toMutableList()
         val rooms: List<FfiRoomSummary> = DemoFixtureFactory.rooms()
 
@@ -256,6 +257,10 @@ class AlkemioStoreTest {
         override fun effectiveBadgeCount(): UInt = 6u
         override fun appPreferences(): FfiAppPreferences = prefs
         override suspend fun updateAppPreferences(preferences: FfiAppPreferences): FfiAppPreferences {
+            if (failNextUpdateAppPreferences) {
+                failNextUpdateAppPreferences = false
+                throw IllegalStateException("Preferences save failed")
+            }
             prefs = preferences
             return preferences
         }
@@ -6856,13 +6861,27 @@ class AlkemioStoreTest {
         store.bootstrap()
         advanceUntilIdle()
 
-        // 1. Sign-in with experimentalSpacesEnabled == false MUST NOT load Spaces, Forum, drafts, or live events!
+        // 1. Sign-in with experimentalSpacesEnabled == false MUST NOT load Spaces, Forum, or drafts,
+        //    BUT MUST keep the live subscription running so NotificationsUnreadCountChanged still updates Activity badge!
         assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
         assertEquals(0, gateway.listMySpacesCallCount)
         assertEquals(0, gateway.getPlatformForumCallCount)
         assertEquals(0, gateway.listPostDraftsCallCount)
-        assertEquals(0, gateway.subscribeSpaceLiveEventsCallCount)
-        assertNull(gateway.spaceLiveListener)
+        assertEquals(1, gateway.subscribeSpaceLiveEventsCallCount)
+        assertNotNull(gateway.spaceLiveListener)
+
+        // Live Activity unread badge updates even while Spaces is OFF, while Space-only events are ignored!
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(
+            uniffi.alkemio_ffi.FfiSpaceLiveEvent.NotificationsUnreadCountChanged(9u),
+        )
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(
+            uniffi.alkemio_ffi.FfiSpaceLiveEvent.PostChanged(
+                DemoFixtureFactory.spacePosts("space-climate-lab").first(),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(9u, store.uiState.value.alkemioNotificationsUnreadCount)
+        assertNull("Space-only live events must be ignored while experimentalSpacesEnabled == false", store.uiState.value.liveUpdatedNoticeAtMs)
 
         // 2. Entry points are gated when disabled
         store.selectCompactTab(MobileRootTab.Spaces)
@@ -6923,14 +6942,14 @@ class AlkemioStoreTest {
         assertEquals("doc-memo-1", store.uiState.value.activePhoneMemoId)
         store.closeMemoDocument("doc-memo-1")
 
-        // 4. Toggling false -> true immediately activates Spaces, Forum, drafts, and live events!
+        // 4. Toggling false -> true immediately activates Spaces, Forum, and drafts without duplicating live sub!
         store.updateAppPreferences { it.copy(experimentalSpacesEnabled = true) }
         advanceUntilIdle()
         assertTrue(store.uiState.value.appPreferences.experimentalSpacesEnabled)
         assertTrue(gateway.listMySpacesCallCount > 0)
         assertTrue(gateway.getPlatformForumCallCount > 0)
         assertTrue(gateway.listPostDraftsCallCount > 0)
-        assertEquals(1, gateway.subscribeSpaceLiveEventsCallCount)
+        assertEquals("Live subscription must NOT be duplicated on toggle", 1, gateway.subscribeSpaceLiveEventsCallCount)
         assertNotNull(gateway.spaceLiveListener)
 
         // Open Space Lens + Discussion while enabled
@@ -6942,11 +6961,12 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         assertNotNull(store.uiState.value.activeDiscussion)
 
-        // 5. Toggling true -> false immediately tears down Spaces, Discussion, live sub, and returns to Chats!
+        // 5. Toggling true -> false tears down Spaces & Space Discussion, keeps live sub alive for Activity badge,
+        //    clears SpaceLiveContext, and returns cleanly to Chats!
         store.updateAppPreferences { it.copy(experimentalSpacesEnabled = false) }
         advanceUntilIdle()
         assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
-        assertTrue(gateway.spaceLiveCancelled)
+        assertFalse("Live subscription stays alive for Activity badge until sign-out", gateway.spaceLiveCancelled)
         assertNull(store.uiState.value.activeSpaceLensId)
         assertNull(store.uiState.value.activeDiscussion)
         assertFalse(store.uiState.value.showPlatformForum)
@@ -6956,6 +6976,58 @@ class AlkemioStoreTest {
             uniffi.alkemio_ffi.FfiSpaceLiveContext(null, null, null),
             gateway.liveContexts.last(),
         )
+
+        // Live Activity unread badge STILL delivers after turning Spaces OFF!
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(
+            uniffi.alkemio_ffi.FfiSpaceLiveEvent.NotificationsUnreadCountChanged(11u),
+        )
+        advanceUntilIdle()
+        assertEquals(11u, store.uiState.value.alkemioNotificationsUnreadCount)
+
+        // 6. Failed updateAppPreferences RPC rolls back experimentalSpacesEnabled cleanly!
+        gateway.failNextUpdateAppPreferences = true
+        store.updateAppPreferences { it.copy(experimentalSpacesEnabled = true) }
+        advanceUntilIdle()
+        assertFalse("Failed preference save must roll back experimentalSpacesEnabled", store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertNotNull(store.uiState.value.errorBanner)
+
+        // 7. FfiCoreEvent.AppPreferencesChanged runs shared transition helper, AND turning Spaces OFF preserves
+        //    non-Space discussions (Activity notification comment / Document PDF/WOPI)!
+        val spacesBeforeEvent = gateway.listMySpacesCallCount
+        gateway.listener!!.onEvent(
+            FfiCoreEvent.AppPreferencesChanged(
+                DemoFixtureFactory.defaultPreferences().copy(experimentalSpacesEnabled = true),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertTrue(gateway.listMySpacesCallCount > spacesBeforeEvent)
+
+        // Open an Activity notification comment discussion (ownerTag = "notification")
+        store.openDiscussionRoom(
+            roomId = "room-notif-comment-1",
+            kind = FfiRoomKind.COMMENTS,
+            title = "Activity Comment",
+            openPhoneSheet = true,
+            ownerTag = "notification",
+        )
+        advanceUntilIdle()
+        assertEquals("room-notif-comment-1", store.uiState.value.activeDiscussion?.roomId)
+
+        // Disable Spaces via AppPreferencesChanged -> non-Space notification discussion & room interest stay intact!
+        gateway.listener!!.onEvent(
+            FfiCoreEvent.AppPreferencesChanged(
+                DemoFixtureFactory.defaultPreferences().copy(experimentalSpacesEnabled = false),
+            ),
+        )
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.appPreferences.experimentalSpacesEnabled)
+        assertEquals(
+            "Disabling Spaces must preserve non-Space Activity/Document discussions",
+            "room-notif-comment-1",
+            store.uiState.value.activeDiscussion?.roomId,
+        )
+        assertTrue(gateway.activeRoomInterestSlots.values.any { it.first == "room-notif-comment-1" })
     }
 
     @Test
