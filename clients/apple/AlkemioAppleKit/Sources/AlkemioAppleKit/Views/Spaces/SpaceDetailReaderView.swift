@@ -556,11 +556,11 @@ public struct SpaceDetailReaderView: View {
                                 )
                         )
                             .font(ClarityTokens.Typography.caption.font)
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     } else if !hasVoted && visibility == .hidden {
                         Text(ClarityStrings.spacesPollResultsHidden)
                             .font(ClarityTokens.Typography.caption.font)
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     }
                     Spacer()
                     Button {

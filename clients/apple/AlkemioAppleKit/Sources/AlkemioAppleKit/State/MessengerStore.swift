@@ -557,6 +557,9 @@ public final class MessengerStore {
     /// Notification IDs whose attention requirement has been explicitly cleared (acted on, dismissed,
     /// or opened mention) so `summarizeActivityBriefing` drops them from `Needs you` (`§3.4`).
     public var completedActivityQueueItemIds: Set<String> = []
+    /// Anchored `Needs you` queue snapshot captured when opening an item from the Activity briefing
+    /// so the 1-second dwell mark-read never hides the `Next` / `Done` queue controls (`§3.4`).
+    public var activityQueueSnapshotIds: [String] = []
     /// Active pop-out / full-screen Memo document IDs so docked and pop-out surfaces stay mutually
     /// exclusive and closing one surface never tears down an active session owned by the other.
     public var openPopoutMemoIds: Set<String> = []
@@ -7702,13 +7705,14 @@ public final class MessengerStore {
         }
     }
 
-    public func markAlkemioNotificationRead(id: String, fromDwellTimer: Bool = false) async {
+    @discardableResult
+    public func markAlkemioNotificationRead(id: String, fromDwellTimer: Bool = false) async -> Bool {
         if !fromDwellTimer && selectedNotificationId == id {
             cancelNotificationDwellTimer()
         }
         guard let idx = alkemioNotifications.firstIndex(where: { $0.id == id }),
               !alkemioNotifications[idx].isRead
-        else { return }
+        else { return true }
         let previousUnread = alkemioNotificationsUnreadCount
         alkemioNotifications[idx].isRead = true
         if alkemioNotificationsUnreadCount > 0 {
@@ -7736,6 +7740,7 @@ public final class MessengerStore {
             {
                 alkemioNotificationsUnreadCount = serverUnread
             }
+            return true
         } catch {
             if sessionEpoch == capturedSession {
                 if notificationMutationEpochById[id] == nextEpoch {
@@ -7743,9 +7748,11 @@ public final class MessengerStore {
                         alkemioNotifications[rollbackIdx].isRead = false
                     }
                     alkemioNotificationsUnreadCount = previousUnread
+                    completedActivityQueueItemIds.remove(id)
                 }
                 errorBanner = describeError(error)
             }
+            return false
         }
     }
 
@@ -7808,6 +7815,8 @@ public final class MessengerStore {
     public func selectNavSection(_ section: NavSection) {
         if section != .activity {
             cancelNotificationDwellTimer()
+            showActivityEarlierList = false
+            activityQueueSnapshotIds = []
         }
         if section != .spaces {
             closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)

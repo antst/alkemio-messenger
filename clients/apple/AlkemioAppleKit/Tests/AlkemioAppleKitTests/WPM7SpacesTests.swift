@@ -2563,14 +2563,20 @@ final class WPM7SpacesTests: XCTestCase {
             filename: "06-space-lens-dark.png"
         )
 
-        // 3. Unified Sidebar-Swap Review Mode + Collapsed Parent Strip + Attached Discussion
+        // 3. Unified Sidebar-Swap Review Mode + Collapsed Parent Strip + Attached Discussion (4 responses!)
         if let callout = store.activeSpacePosts.first(where: { $0.responseKind != nil }) {
             await store.openReviewMode(for: callout)
         }
+        let resp1 = store.reviewResponses.first ?? makeSpacePost(id: "resp-1", title: "North District Flood SOP Draft")
+        let resp2 = makeSpacePost(id: "resp-2", title: "East Estuary Gauge Calibration")
+        let resp3 = makeSpacePost(id: "resp-3", title: "Highland Reservoir Spillway Protocol")
+        let resp4 = makeSpacePost(id: "resp-4", title: "South Pier Emergency Dispatch")
+        store.reviewResponses = [resp1, resp2, resp3, resp4]
+        store.selectedReviewResponseId = resp1.id
         store.spaceDiscussion = SpaceDiscussionContext(
             roomId: "room-review-1",
             roomKind: .comments,
-            title: "North Basin Flood Protocol",
+            title: resp1.title,
             items: [
                 FfiTimelineItem(
                     id: "evt-rev-1",
@@ -2732,7 +2738,124 @@ final class WPM7SpacesTests: XCTestCase {
     }
     #endif
 
-    private func makeSpacePost(id: String, title: String) -> FfiPostItem {
+    // MARK: - WP-M7-1e Round 2 Regression Tests
+
+    @MainActor
+    func testPersonalMentionClearsAttentionWhileOrgMentionAndUnactedInviteDoNot() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.alkemioNotificationsMarkReadOverride = { _ in 1 }
+
+        let personalMention = makeNotification(
+            id: "11110001-0000-4000-8000-000000000001",
+            category: "COMMENT", kind: "MENTION",
+            title: "Watershed Proposal", body: "Mentioned you", isRead: false, briefingSection: .needsYou
+        )
+        let orgMention = makeNotification(
+            id: "11110002-0000-4000-8000-000000000002",
+            category: "COMMENT", kind: "ORGANIZATION_MENTION",
+            title: "Org Announcement", body: "Org mention", isRead: false, briefingSection: .needsYou
+        )
+        let invite = makeNotification(
+            id: "11110003-0000-4000-8000-000000000003",
+            category: "INVITATION", kind: "INVITATION_RECEIVED",
+            title: "Open Sensor Mesh", body: "Invited you", isRead: false,
+            requestId: "55550001-0000-4000-8000-000000000001",
+            invitationAction: FfiInvitationAction(
+                requestId: "55550001-0000-4000-8000-000000000001",
+                spaceId: "22220001-0000-4000-8000-000000000001",
+                acceptEvent: "ACCEPT_INVITATION",
+                rejectEvent: "REJECT_INVITATION"
+            ),
+            briefingSection: .needsYou
+        )
+        store.alkemioNotifications = [personalMention, orgMention, invite]
+        store.alkemioNotificationsUnreadCount = 3
+
+        XCTAssertTrue(MessengerStore.isPersonalMentionNotification(personalMention))
+        XCTAssertFalse(MessengerStore.isPersonalMentionNotification(orgMention))
+        XCTAssertFalse(MessengerStore.isPersonalMentionNotification(invite))
+
+        // Opening personal mention clears attention & anchors queue snapshot.
+        let queueIds = [personalMention.id, orgMention.id, invite.id]
+        store.openActivityItemFromBriefing(personalMention, needsYouQueueIds: queueIds)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(store.completedActivityQueueItemIds.contains(personalMention.id))
+        XCTAssertEqual(store.activityQueueSnapshotIds, queueIds)
+
+        // Opening an unacted invitation does NOT mark it completed (it moves to Still open when read).
+        store.openActivityItemFromBriefing(invite, needsYouQueueIds: queueIds)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(store.completedActivityQueueItemIds.contains(invite.id))
+
+        // Mark-read rollback removes id from completedActivityQueueItemIds.
+        let failingMention = makeNotification(
+            id: "11110004-0000-4000-8000-000000000004",
+            category: "COMMENT", kind: "MENTION",
+            title: "Failing Mention", body: "Should roll back", isRead: false, briefingSection: .needsYou
+        )
+        store.alkemioNotifications.append(failingMention)
+        store.alkemioNotificationsMarkReadOverride = { _ in throw FfiError.Unauthenticated(message: "offline") }
+        let ok = await store.markAlkemioNotificationRead(id: failingMention.id)
+        XCTAssertFalse(ok)
+        XCTAssertFalse(store.completedActivityQueueItemIds.contains(failingMention.id))
+    }
+
+    @MainActor
+    func testReviewModeDiscussionFollowsResponsesClosesOnNoCommentsAndRestoresCalloutOnExit() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        let calloutRoom = FfiPostRoomRef(id: "room-callout", kind: .comments, messageCount: 1, lastMessageAtMs: nil, canCreateMessage: true, canReact: true)
+        let resp1Room = FfiPostRoomRef(id: "room-resp-1", kind: .comments, messageCount: 1, lastMessageAtMs: nil, canCreateMessage: true, canReact: true)
+
+        let callout = makeSpacePost(id: "callout-1", title: "Municipal Flood Playbooks", room: calloutRoom, commentsEnabled: true)
+        let resp1 = makeSpacePost(id: "resp-1", title: "North District SOP", room: resp1Room, commentsEnabled: true)
+        let resp2NoComments = makeSpacePost(id: "resp-2", title: "Read-Only Annex", room: nil, commentsEnabled: false)
+
+        store.activeSpacePosts = [callout]
+        store.selectedSpacePostId = callout.id
+        store.spaceDiscussion = SpaceDiscussionContext(
+            roomId: calloutRoom.id, roomKind: .comments, title: callout.title
+        )
+
+        // Enter Review Mode -> Discussion retargets to resp1!
+        store.reviewModePostId = callout.id
+        store.reviewResponses = [resp1, resp2NoComments]
+        store.selectReviewResponse(resp1.id)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(store.spaceDiscussion?.roomId, resp1Room.id)
+        XCTAssertEqual(store.spaceDiscussion?.title, resp1.title)
+
+        // Step to response without comments -> Discussion closes (never targets stale resp1)!
+        store.selectReviewResponse(resp2NoComments.id)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertNil(store.spaceDiscussion)
+
+        // Step back to resp1, reopen Discussion, then exit Review Mode -> Discussion retargets to callout!
+        store.selectReviewResponse(resp1.id)
+        store.spaceDiscussion = SpaceDiscussionContext(roomId: resp1Room.id, roomKind: .comments, title: resp1.title)
+        store.exitReviewMode()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(store.spaceDiscussion?.roomId, calloutRoom.id)
+        XCTAssertEqual(store.spaceDiscussion?.title, callout.title)
+    }
+
+    @MainActor
+    func testLeavingActivityResetsEarlierListAndQueueSnapshot() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.selectNavSection(.activity)
+        store.showActivityEarlierList = true
+        store.activityQueueSnapshotIds = ["a", "b"]
+
+        store.selectNavSection(.chats)
+        XCTAssertFalse(store.showActivityEarlierList)
+        XCTAssertTrue(store.activityQueueSnapshotIds.isEmpty)
+    }
+
+    private func makeSpacePost(
+        id: String,
+        title: String,
+        room: FfiPostRoomRef? = nil,
+        commentsEnabled: Bool = true
+    ) -> FfiPostItem {
         FfiPostItem(
             id: id,
             spaceId: "space-1",
@@ -2751,14 +2874,14 @@ final class WPM7SpacesTests: XCTestCase {
             contentKind: .text,
             responseKind: nil,
             responseCount: 0,
-            commentsEnabled: true,
+            commentsEnabled: commentsEnabled,
             author: nil,
             createdAtMs: 1_760_000_000_000,
             updatedAtMs: 1_760_000_000_000,
             reactionTotal: 0,
             myReactionEmoji: nil,
-            room: nil,
-            can: FfiPostCan(read: true, update: false, delete: false, respond: false, readAllResponses: true, comment: true, react: true, vote: false),
+            room: room,
+            can: FfiPostCan(read: true, update: false, delete: false, respond: false, readAllResponses: true, comment: commentsEnabled, react: true, vote: false),
             document: nil,
             poll: nil,
             event: nil,

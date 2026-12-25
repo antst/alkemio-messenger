@@ -273,7 +273,13 @@ public struct SpacesSwitcherView: View {
         let isSelected = (store.activeSpaceLensId == space.id)
         return HStack(spacing: 10) {
             Button {
-                Task { await store.selectSpaceLens(space.id) }
+                if space.id == store.activeSpaceLensId {
+                    // Per SPACES-UX-CONCEPT.md §3.2: tapping the already-active Space in the
+                    // sidebar Switcher simply closes the Switcher without resetting active work!
+                    store.showSpaceSwitcherSidebar = false
+                } else {
+                    Task { await store.selectSpaceLens(space.id) }
+                }
             } label: {
                 HStack(spacing: 10) {
                     AvatarView(

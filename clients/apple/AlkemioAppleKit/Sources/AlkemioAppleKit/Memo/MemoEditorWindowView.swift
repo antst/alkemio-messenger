@@ -75,13 +75,33 @@ public struct MemoEditorWindowView: View {
                     .frame(height: 1)
             }
 
+            #if os(macOS)
+            if isDocked && session.canEdit {
+                HStack {
+                    Spacer(minLength: 0)
+                    floatingFormatPalette
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, ClarityTokens.Space.s8)
+                .background(ClarityTokens.Colors.surfaceCanvas)
+                Rectangle()
+                    .fill(ClarityTokens.Colors.separator)
+                    .frame(height: 1)
+            }
+            #endif
+
             ZStack(alignment: .top) {
                 editorScrollCanvas
                     .popover(isPresented: $session.showSlashMenu) {
                         slashCommandPopover
                     }
 
-                if session.canEdit && (session.showFormatPalette || hasNonEmptySelection) {
+                #if os(macOS)
+                let showFloatingToolbar = !isDocked && session.canEdit && (session.showFormatPalette || hasNonEmptySelection)
+                #else
+                let showFloatingToolbar = session.canEdit && (session.showFormatPalette || hasNonEmptySelection)
+                #endif
+                if showFloatingToolbar {
                     floatingFormatPalette
                         .padding(.top, ClarityTokens.Space.s8)
                         .transition(.move(edge: .top).combined(with: .opacity))

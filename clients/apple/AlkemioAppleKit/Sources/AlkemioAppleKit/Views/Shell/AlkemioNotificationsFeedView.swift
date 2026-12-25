@@ -150,7 +150,7 @@ public struct AlkemioNotificationsFeedView: View {
             if isCompactPhone && !store.showActivityEarlierList && !briefing.needsYou.isEmpty {
                 Button {
                     if let first = briefing.needsYou.first {
-                        store.selectNotification(first.id, startDwellTimer: true)
+                        store.openActivityItemFromBriefing(first, needsYouQueueIds: briefing.needsYou.map(\.id))
                         onPushDetail?(first.id)
                     }
                 } label: {
@@ -512,9 +512,12 @@ public struct AlkemioNotificationsFeedView: View {
             // Compact phone: direct open for Memo, Whiteboard, or matched Chat; push Detail for others.
             let isDirectOpen = item.documentTarget != nil || store.matchedChatRoomId(for: item) != nil
             if isDirectOpen {
+                if MessengerStore.isPersonalMentionNotification(item) {
+                    store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
+                }
                 store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: false)
             } else {
-                store.selectNotification(item.id, startDwellTimer: true)
+                store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
                 onPushDetail?(item.id)
             }
             return
@@ -529,7 +532,7 @@ public struct AlkemioNotificationsFeedView: View {
             return
         }
         #endif
-        store.selectNotification(item.id, startDwellTimer: true)
+        store.openActivityItemFromBriefing(item, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
     }
 
     private func notificationRow(_ item: FfiAlkemioNotificationItem) -> some View {
@@ -583,7 +586,11 @@ public struct AlkemioNotificationsFeedView: View {
                 }
 
                 // Line 2: <Real Space name (<=40%)> · <reason or excerpt> — NEVER generic "Spaces"
-                let spaceName = resolvedSpaceName(for: item)
+                // Avoid repeating the card title verbatim as the Space name (e.g. invitation cards).
+                let rawSpaceName = resolvedSpaceName(for: item)
+                let spaceName: String? = rawSpaceName.flatMap { name in
+                    name.caseInsensitiveCompare(item.title) == .orderedSame ? nil : name
+                }
                 HStack(spacing: 4) {
                     if let spaceName, !spaceName.isEmpty {
                         Text(spaceName)
@@ -869,16 +876,22 @@ public struct AlkemioNotificationsFeedView: View {
                     .accessibilityLabel(isExpanded ? ClarityStrings.activityGroupCollapse : ClarityStrings.format(ClarityStrings.activityGroupExpand, ["count": "\(group.totalCount)"]))
                 }
 
-                // Line 1 (Subject-first): <Work title> · N new (title truncates BEFORE count!)
+                // Line 1 (Subject-first): <Work title> · N new (using `group.unreadCount`; title truncates BEFORE count!)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(workTitle)
                         .font(ClarityTokens.Typography.rowTitle.font.weight(hasUnread ? .semibold : .medium))
                         .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         .lineLimit(1)
-                    Text("· \(group.totalCount) new")
-                        .font(ClarityTokens.Typography.badge.font.weight(.semibold))
-                        .foregroundStyle(ClarityTokens.Colors.accentText)
-                        .fixedSize()
+                    if group.unreadCount > 0 {
+                        let countBadge = ClarityStrings.format(
+                            ClarityStrings.activityGroupNewCount,
+                            ["title": "", "count": "\(group.unreadCount)"]
+                        ).trimmingCharacters(in: .whitespaces)
+                        Text(countBadge)
+                            .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                            .foregroundStyle(ClarityTokens.Colors.accentText)
+                            .fixedSize()
+                    }
                 }
 
                 // Line 2: <Real Space name (<=40%)> · <reason>
@@ -917,7 +930,7 @@ public struct AlkemioNotificationsFeedView: View {
             .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
             .onTapGesture {
                 if let primary = primaryItem ?? items.first {
-                    store.selectNotification(primary.id, startDwellTimer: true)
+                    store.openActivityItemFromBriefing(primary, needsYouQueueIds: currentBriefing.needsYou.map(\.id))
                     if isCompactPhone {
                         onPushDetail?(primary.id)
                     }
@@ -983,9 +996,11 @@ public struct AlkemioNotificationsFeedView: View {
         }
     }
 
-    /// Compact 1–2 line expanded child row (`Author · time · excerpt`, never repeating Space or parent title, `§3.4`).
+    /// Compact 1–2 line expanded child row (`Author · time · excerpt`, strictly 1–2 lines total, `§3.4`).
     private func compactExpandedChildRow(_ child: FfiAlkemioNotificationItem) -> some View {
         let isSelected = !isCompactPhone && (store.selectedNotificationId == child.id)
+        let author = child.actorName ?? child.actorAvatarMonogram
+        let timeStr = formatCompactTimestamp(child.createdAtMs)
         return Button {
             if child.targetRoomId != nil && child.targetMessageId != nil {
                 Task { await store.openNotificationCommentDeepLink(child) }
@@ -993,32 +1008,29 @@ public struct AlkemioNotificationsFeedView: View {
                 handlePrimaryTap(on: child)
             }
         } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    if !child.isRead {
-                        Circle()
-                            .fill(ClarityTokens.Colors.accent)
-                            .frame(width: 6, height: 6)
-                    }
-                    Text(child.actorName ?? child.actorAvatarMonogram)
+            HStack(alignment: .top, spacing: 6) {
+                if !child.isRead {
+                    Circle()
+                        .fill(ClarityTokens.Colors.accent)
+                        .frame(width: 6, height: 6)
+                        .padding(.top, 5)
+                }
+                (
+                    Text(author)
                         .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        .lineLimit(1)
-                    Text("·")
+                        .foregroundColor(ClarityTokens.Colors.textPrimary)
+                    + Text(" · \(timeStr)")
                         .font(ClarityTokens.Typography.badge.font)
-                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    Text(formatCompactTimestamp(child.createdAtMs))
-                        .font(ClarityTokens.Typography.badge.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    Spacer(minLength: 0)
-                }
-                if !child.body.isEmpty {
-                    Text(child.body)
-                        .font(ClarityTokens.Typography.secondary.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
+                        .foregroundColor(ClarityTokens.Colors.textSecondary)
+                    + (child.body.isEmpty
+                        ? Text("")
+                        : Text(" · \(child.body)")
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundColor(ClarityTokens.Colors.textSecondary))
+                )
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -1057,7 +1069,7 @@ public struct AlkemioNotificationsFeedView: View {
                     .foregroundStyle(ClarityTokens.Colors.success)
                 Text(ClarityStrings.activityAllCaughtUp)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .lineLimit(1)
             }
             .fixedSize()

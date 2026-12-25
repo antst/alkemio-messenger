@@ -584,7 +584,14 @@ extension MessengerStore {
             reviewResponses = page.items
             reviewResponsesEndCursor = page.endCursor
             reviewResponsesHasMore = page.hasNextPage
-            selectedReviewResponseId = page.items.first?.id
+            if let first = page.items.first {
+                selectReviewResponse(first.id)
+            } else {
+                selectedReviewResponseId = nil
+                if spaceDiscussion != nil, spaceDiscussion?.roomKind != .updates {
+                    await closeSpaceDiscussion()
+                }
+            }
         } catch {
             errorBanner = UserFacingError.message(for: error)
         }
@@ -614,30 +621,54 @@ extension MessengerStore {
     }
 
     public func exitReviewMode() {
+        let wasInReview = (reviewModePostId != nil)
         reviewModePostId = nil
         reviewResponses = []
         reviewResponsesEndCursor = nil
         reviewResponsesHasMore = false
         selectedReviewResponseId = nil
+        guard wasInReview, spaceDiscussion != nil, spaceDiscussion?.roomKind != .updates else { return }
+        if let callout = selectedSpacePost, let room = callout.room, callout.commentsEnabled {
+            Task { @MainActor [weak self] in
+                await self?.openSpaceDiscussion(
+                    roomId: room.id,
+                    kind: room.kind,
+                    title: callout.title,
+                    canSend: room.canCreateMessage
+                )
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
+        }
     }
 
     /// Selects a response inside Review Mode and keeps an open Discussion drawer following that
-    /// response's comments room (`SPACES-UX-CONCEPT.md §3.2`).
+    /// response's comments room (`SPACES-UX-CONCEPT.md §3.2`). If the newly selected response has no
+    /// comments room (or comments disabled), closes Discussion so the composer never targets a stale response.
     public func selectReviewResponse(_ responseId: String) {
-        guard selectedReviewResponseId != responseId else { return }
+        let changed = (selectedReviewResponseId != responseId)
         selectedReviewResponseId = responseId
-        guard spaceDiscussion != nil,
-              let response = reviewResponses.first(where: { $0.id == responseId }),
-              let room = response.room,
-              response.commentsEnabled
-        else { return }
-        Task { @MainActor [weak self] in
-            await self?.openSpaceDiscussion(
-                roomId: room.id,
-                kind: room.kind,
-                title: response.title,
-                canSend: room.canCreateMessage
-            )
+        guard let currentDiscussion = spaceDiscussion, currentDiscussion.roomKind != .updates else { return }
+        if let response = reviewResponses.first(where: { $0.id == responseId }),
+           let room = response.room,
+           response.commentsEnabled
+        {
+            if changed || currentDiscussion.roomId != room.id || currentDiscussion.title != response.title {
+                Task { @MainActor [weak self] in
+                    await self?.openSpaceDiscussion(
+                        roomId: room.id,
+                        kind: room.kind,
+                        title: response.title,
+                        canSend: room.canCreateMessage
+                    )
+                }
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
         }
     }
 
@@ -681,6 +712,37 @@ extension MessengerStore {
     /// preserving the active item in Column 3 (`SPACES-UX-CONCEPT.md §3.2`).
     public func openSpacesSwitcherSidebar() {
         showSpaceSwitcherSidebar = true
+    }
+
+    /// Returns `true` for personal mentions (excluding organization mentions) whose attention
+    /// clears immediately upon opening (`SPACES-UX-CONCEPT.md §3.4`).
+    public static func isPersonalMentionNotification(_ item: FfiAlkemioNotificationItem) -> Bool {
+        let lowerKind = item.kind.lowercased()
+        guard lowerKind.contains("mention") else { return false }
+        return !lowerKind.contains("organization") && !lowerKind.contains("org_")
+    }
+
+    /// Opens an Activity item from the briefing, anchoring the `Needs you` queue snapshot (so the
+    /// 1s dwell timer never hides `Next`/`Done`) and clearing attention immediately for personal mentions.
+    public func openActivityItemFromBriefing(
+        _ item: FfiAlkemioNotificationItem,
+        needsYouQueueIds: [String]
+    ) {
+        if needsYouQueueIds.contains(item.id) {
+            activityQueueSnapshotIds = needsYouQueueIds
+        } else {
+            activityQueueSnapshotIds = []
+        }
+        selectNotification(item.id, startDwellTimer: true)
+        if Self.isPersonalMentionNotification(item) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let ok = await self.markAlkemioNotificationRead(id: item.id)
+                if ok {
+                    self.completeActivityAttention(notificationId: item.id)
+                }
+            }
+        }
     }
 
     /// Marks an Activity item's attention requirement as completed (`§3.4`) — e.g. opening a
@@ -1408,6 +1470,7 @@ extension MessengerStore {
         reviewParentExpandedByCalloutId.removeAll()
         showActivityEarlierList = false
         completedActivityQueueItemIds.removeAll()
+        activityQueueSnapshotIds = []
         closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: false)
     }
 

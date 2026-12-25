@@ -101,7 +101,13 @@ public struct SpaceWorkingListView: View {
 
         return VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Text("Review · \(calloutTitle)")
+                let headerPrefix = ClarityStrings.format(
+                    ClarityStrings.spacesReviewHeader,
+                    ["title": calloutTitle, "current": "", "total": ""]
+                )
+                .replacingOccurrences(of: " ·  / ", with: "")
+                .trimmingCharacters(in: .whitespaces)
+                Text(headerPrefix)
                     .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .lineLimit(1)
@@ -434,7 +440,7 @@ public struct SpaceWorkingListView: View {
                             if let items = groupedByStage[stage.name], !items.isEmpty {
                                 Text(stage.name.uppercased())
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                     .padding(.horizontal, 4)
                                     .padding(.top, 4)
                                 ForEach(items, id: \.id) { post in
@@ -498,16 +504,23 @@ public struct SpaceWorkingListView: View {
             }
         } label: {
             HStack(spacing: 5) {
-                Text(ClarityStrings.spacesThisStage.uppercased())
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                Text("·")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                Text(selectedStage?.name ?? ClarityStrings.spacesAllStages)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                    .lineLimit(1)
+                if let selectedStage {
+                    Text(ClarityStrings.spacesThisStage.uppercased())
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    Text("·")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    Text(selectedStage.name)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                } else {
+                    Text(ClarityStrings.spacesAllStages.uppercased())
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 4)
                 ClarityIconView(.actionChevronDown, size: 10, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
@@ -623,9 +636,7 @@ public struct SpaceWorkingListView: View {
                     if let author = post.author {
                         Text(author.displayName)
                             .font(.system(size: 11))
-                            .foregroundStyle(
-                                isSelected ? ClarityTokens.Colors.textSecondary : ClarityTokens.Colors.textTertiary
-                            )
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                             .lineLimit(1)
                     }
                     Spacer()

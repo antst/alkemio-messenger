@@ -47,15 +47,34 @@ public struct ActivityDetailCanvasView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            if let item = selectedItem {
-                detailHeader(for: item)
-                Rectangle()
-                    .fill(ClarityTokens.Colors.separator)
-                    .frame(height: 1)
-                detailBody(for: item)
-            } else {
-                emptyCanvas
+        ZStack(alignment: .bottomTrailing) {
+            VStack(spacing: 0) {
+                if let item = selectedItem {
+                    detailHeader(for: item)
+                    Rectangle()
+                        .fill(ClarityTokens.Colors.separator)
+                        .frame(height: 1)
+                    detailBody(for: item)
+                } else {
+                    emptyCanvas
+                }
+            }
+
+            if isCompactPhone, let item = selectedItem, let queue = queueContext(for: item.id) {
+                Button {
+                    advanceQueue(from: item, nextId: queue.nextId)
+                } label: {
+                    Text(queue.nextId != nil ? ClarityStrings.activityQueueNext : ClarityStrings.activityQueueDone)
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(ClarityTokens.Colors.accent, in: Capsule(style: .circular))
+                        .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, ClarityTokens.Space.s16)
+                .padding(.bottom, ClarityTokens.Space.s16)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -63,6 +82,47 @@ public struct ActivityDetailCanvasView: View {
         .onDisappear {
             if isCompactPhone {
                 store.cancelNotificationDwellTimer()
+            }
+        }
+    }
+
+    private func queueContext(for itemId: String) -> (index: Int, total: Int, nextId: String?)? {
+        let queueIds: [String]
+        if !store.activityQueueSnapshotIds.isEmpty,
+           store.activityQueueSnapshotIds.contains(itemId)
+        {
+            queueIds = store.activityQueueSnapshotIds
+        } else {
+            let briefing = ActivityBriefingSectioning(
+                items: store.alkemioNotifications,
+                respondedRequestIds: store.respondedRequestIds,
+                votedPollPostIds: store.votedPollPostIds,
+                completedQueueItemIds: store.completedActivityQueueItemIds
+            )
+            queueIds = briefing.needsYou.map(\.id)
+        }
+        guard let idx = queueIds.firstIndex(of: itemId) else { return nil }
+        let nextIdx = idx + 1
+        let nextId = nextIdx < queueIds.count ? queueIds[nextIdx] : nil
+        return (index: idx + 1, total: queueIds.count, nextId: nextId)
+    }
+
+    private func advanceQueue(from item: FfiAlkemioNotificationItem, nextId: String?) {
+        Task {
+            let ok = await store.markAlkemioNotificationRead(id: item.id)
+            // Per SPACES-UX-CONCEPT.md §3.4: ONLY clear attention on `Next` for personal mentions
+            // (never on unacted invitations or unvoted polls — those move to `Still open`).
+            if ok && MessengerStore.isPersonalMentionNotification(item) {
+                store.completeActivityAttention(notificationId: item.id)
+            }
+            if let nextId {
+                store.selectNotification(nextId, startDwellTimer: true)
+            } else {
+                store.activityQueueSnapshotIds = []
+                store.clearSelectedNotification()
+                if isCompactPhone {
+                    onBack?()
+                }
             }
         }
     }
@@ -162,49 +222,36 @@ public struct ActivityDetailCanvasView: View {
             kindBadge(for: item)
             readStatusPill(isRead: item.isRead)
 
-            let briefing = ActivityBriefingSectioning(
-                items: store.alkemioNotifications,
-                respondedRequestIds: store.respondedRequestIds,
-                votedPollPostIds: store.votedPollPostIds,
-                completedQueueItemIds: store.completedActivityQueueItemIds
-            )
-            if let pos = briefing.queuePosition(for: item.id), !isCompactPhone {
+            if let queue = queueContext(for: item.id) {
                 HStack(spacing: 8) {
                     Text(
                         ClarityStrings.format(
                             ClarityStrings.activityQueueHeader,
-                            ["current": "\(pos.index)", "total": "\(pos.total)"]
+                            ["current": "\(queue.index)", "total": "\(queue.total)"]
                         )
                     )
                     .font(ClarityTokens.Typography.badge.font.weight(.semibold))
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    let nextId = briefing.nextNeedsYouId(after: item.id)
-                    Button {
-                        Task {
-                            await store.markAlkemioNotificationRead(id: item.id)
-                            store.completeActivityAttention(notificationId: item.id)
-                            if let nextId {
-                                store.selectNotification(nextId, startDwellTimer: true)
-                            } else {
-                                store.clearSelectedNotification()
-                            }
+                    if !isCompactPhone {
+                        Button {
+                            advanceQueue(from: item, nextId: queue.nextId)
+                        } label: {
+                            Text(
+                                queue.nextId != nil
+                                    ? ClarityStrings.activityQueueNext
+                                    : ClarityStrings.activityQueueDone
+                            )
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                            .foregroundStyle(ClarityTokens.Colors.accentText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                ClarityTokens.Colors.accent.opacity(0.12),
+                                in: Capsule(style: .circular)
+                            )
                         }
-                    } label: {
-                        Text(
-                            nextId != nil
-                                ? ClarityStrings.activityQueueNext
-                                : ClarityStrings.activityQueueDone
-                        )
-                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                        .foregroundStyle(ClarityTokens.Colors.accentText)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            ClarityTokens.Colors.accent.opacity(0.12),
-                            in: Capsule(style: .circular)
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
@@ -400,7 +447,7 @@ public struct ActivityDetailCanvasView: View {
                     }
                 }
                 if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                    secondaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
+                    tonalActionButton(title: openInSpaceLabel, icon: .navSpaces) {
                         Task {
                             await store.markAlkemioNotificationRead(id: item.id)
                             store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -420,7 +467,7 @@ public struct ActivityDetailCanvasView: View {
                     )
                 }
                 if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                    secondaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
+                    tonalActionButton(title: openInSpaceLabel, icon: .navSpaces) {
                         Task {
                             await store.markAlkemioNotificationRead(id: item.id)
                             store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -435,7 +482,7 @@ public struct ActivityDetailCanvasView: View {
                     Task { await store.openNotificationCommentDeepLink(item) }
                 }
                 if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                    secondaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
+                    tonalActionButton(title: openInSpaceLabel, icon: .navSpaces) {
                         Task {
                             await store.markAlkemioNotificationRead(id: item.id)
                             store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -497,6 +544,28 @@ public struct ActivityDetailCanvasView: View {
                 .accessibilityLabel("More actions")
             }
         }
+    }
+
+    private func tonalActionButton(
+        title: String,
+        icon: ClarityIcon,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                ClarityIconView(icon, size: 15, lineWidth: 1.85)
+                Text(title)
+                    .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
+            }
+            .foregroundStyle(ClarityTokens.Colors.accentText)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                ClarityTokens.Colors.accent.opacity(0.12),
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func primaryActionButton(
