@@ -97,6 +97,10 @@ pub struct AppPreferences {
     pub mute_sounds_in_call: bool,
     #[serde(default)]
     pub badge_mode: AppBadgeMode,
+    /// Opt-in gate for the experimental native Spaces workspace (Spaces tab, pinned rail chips,
+    /// in-app Space/Post navigation, and background Spaces sync/live updates). Defaults to `false`.
+    #[serde(default)]
+    pub experimental_spaces_enabled: bool,
 }
 
 impl Default for AppPreferences {
@@ -118,6 +122,7 @@ impl Default for AppPreferences {
             play_sound_in_open_chat: false,
             mute_sounds_in_call: true,
             badge_mode: AppBadgeMode::UnreadMessages,
+            experimental_spaces_enabled: false,
         }
     }
 }
@@ -453,7 +458,7 @@ fn clean_space_name(item: &AlkemioNotificationItem) -> Option<String> {
     item.target_space_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("spaces"))
         .map(str::to_string)
 }
 
@@ -1334,5 +1339,21 @@ mod tests {
             resp_groups[0].reason_kind,
             ActivityGroupReasonKind::CommentsOnResponse
         );
+    }
+
+    #[test]
+    fn app_preferences_experimental_spaces_defaults_off_for_new_and_legacy_json() {
+        let defaults = AppPreferences::default();
+        assert!(!defaults.experimental_spaces_enabled);
+
+        // Legacy JSON missing `experimental_spaces_enabled` MUST deserialize to `false`.
+        let legacy: AppPreferences = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.experimental_spaces_enabled);
+
+        let mut enabled = defaults;
+        enabled.experimental_spaces_enabled = true;
+        let roundtripped: AppPreferences =
+            serde_json::from_str(&serde_json::to_string(&enabled).unwrap()).unwrap();
+        assert!(roundtripped.experimental_spaces_enabled);
     }
 }

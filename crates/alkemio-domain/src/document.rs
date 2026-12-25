@@ -170,6 +170,39 @@ pub enum AlkemioLinkTarget {
     },
 }
 
+/// Applies the experimental Spaces feature flag to a resolved Alkemio link target.
+///
+/// When `experimental_spaces_enabled` is `false`, `Space` and `Post` targets degrade cleanly to
+/// `ExternalUrl` (opening in the user's browser) while `Chat`, `Document`, and `ExternalUrl`
+/// targets continue opening normally.
+pub fn apply_spaces_feature_gate_to_link_target(
+    target: AlkemioLinkTarget,
+    canonical_url: &str,
+    experimental_spaces_enabled: bool,
+) -> AlkemioLinkTarget {
+    if experimental_spaces_enabled {
+        return target;
+    }
+    match target {
+        AlkemioLinkTarget::Space { url, .. } | AlkemioLinkTarget::Post { url, .. } => {
+            let safe_url = url
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| {
+                    Url::parse(raw).ok().is_some_and(|parsed| {
+                        matches!(parsed.scheme(), "https" | "http")
+                            && parsed.username().is_empty()
+                            && parsed.password().is_none()
+                    })
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| canonical_url.to_string());
+            AlkemioLinkTarget::ExternalUrl { url: safe_url }
+        }
+        other => other,
+    }
+}
+
 /// Result of fast local classification before issuing a GraphQL `resolve(url:)` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalUrlClassification {
@@ -602,6 +635,83 @@ mod tests {
         assert_eq!(
             classify_local_alkemio_url(&origin, "https://user:pass@alkem.io/coastal"),
             LocalUrlClassification::Invalid
+        );
+    }
+
+    #[test]
+    fn apply_spaces_feature_gate_degrades_space_and_post_links_when_disabled() {
+        let space_id = Uuid::new_v4();
+        let post_id = Uuid::new_v4();
+        let room_id = RoomId(Uuid::new_v4());
+        let doc_id = DocumentId(Uuid::new_v4());
+
+        let space_target = AlkemioLinkTarget::Space {
+            space_id,
+            title: Some("Coastal".into()),
+            url: Some("https://alkem.io/coastal".into()),
+        };
+        assert_eq!(
+            apply_spaces_feature_gate_to_link_target(
+                space_target.clone(),
+                "https://alkem.io/fallback",
+                false
+            ),
+            AlkemioLinkTarget::ExternalUrl {
+                url: "https://alkem.io/coastal".into()
+            }
+        );
+        assert_eq!(
+            apply_spaces_feature_gate_to_link_target(
+                space_target.clone(),
+                "https://alkem.io/fallback",
+                true
+            ),
+            space_target
+        );
+
+        // Unsafe or missing target URL falls back to canonical_url.
+        let post_unsafe = AlkemioLinkTarget::Post {
+            space_id: Some(space_id),
+            post_id,
+            title: Some("Brief".into()),
+            url: Some("javascript:alert(1)".into()),
+        };
+        assert_eq!(
+            apply_spaces_feature_gate_to_link_target(
+                post_unsafe,
+                "https://alkem.io/coastal/posts/1",
+                false
+            ),
+            AlkemioLinkTarget::ExternalUrl {
+                url: "https://alkem.io/coastal/posts/1".into()
+            }
+        );
+
+        // Chat and Document targets remain native even when Spaces is disabled.
+        let chat = AlkemioLinkTarget::Chat { room_id };
+        assert_eq!(
+            apply_spaces_feature_gate_to_link_target(chat.clone(), "https://alkem.io/", false),
+            chat
+        );
+        let doc = AlkemioLinkTarget::Document {
+            target: ResolvedDocumentTarget {
+                id: doc_id,
+                kind: DocumentKind::Memo,
+                title: "Notes".into(),
+                url: Some("https://alkem.io/docs/notes".into()),
+                preview_url: None,
+                context: None,
+                discussion_room_id: None,
+                can_read: true,
+                can_edit: true,
+                content_file_url: None,
+                content_file_mime: None,
+                content_file_size: None,
+            },
+        };
+        assert_eq!(
+            apply_spaces_feature_gate_to_link_target(doc.clone(), "https://alkem.io/", false),
+            doc
         );
     }
 }

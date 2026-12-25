@@ -540,6 +540,7 @@ pub struct FfiAppPreferences {
     pub play_sound_in_open_chat: bool,
     pub mute_sounds_in_call: bool,
     pub badge_mode: FfiAppBadgeMode,
+    pub experimental_spaces_enabled: bool,
 }
 
 impl From<AppPreferences> for FfiAppPreferences {
@@ -561,6 +562,7 @@ impl From<AppPreferences> for FfiAppPreferences {
             play_sound_in_open_chat: p.play_sound_in_open_chat,
             mute_sounds_in_call: p.mute_sounds_in_call,
             badge_mode: p.badge_mode.into(),
+            experimental_spaces_enabled: p.experimental_spaces_enabled,
         }
     }
 }
@@ -584,6 +586,7 @@ impl From<FfiAppPreferences> for AppPreferences {
             play_sound_in_open_chat: p.play_sound_in_open_chat,
             mute_sounds_in_call: p.mute_sounds_in_call,
             badge_mode: p.badge_mode.into(),
+            experimental_spaces_enabled: p.experimental_spaces_enabled,
         }
     }
 }

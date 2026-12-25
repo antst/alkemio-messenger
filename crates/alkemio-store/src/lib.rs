@@ -17626,6 +17626,7 @@ mod tests {
 
         let defaults = store.get_app_preferences().unwrap();
         assert_eq!(defaults, AppPreferences::default());
+        assert!(!defaults.experimental_spaces_enabled);
 
         let mut custom = defaults;
         custom.show_message_preview = false;
@@ -17633,6 +17634,7 @@ mod tests {
         custom.badge_mode = alkemio_domain::AppBadgeMode::UnreadChats;
         custom.sound = alkemio_domain::NotificationSound::Bell;
         custom.send_read_receipts = false;
+        custom.experimental_spaces_enabled = true;
         let saved = store.set_app_preferences(&custom).unwrap();
         assert_eq!(saved, custom);
         assert_eq!(store.get_app_preferences().unwrap(), custom);

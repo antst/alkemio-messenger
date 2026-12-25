@@ -3230,6 +3230,21 @@ impl MessengerEngine {
             // Sliding Sync ticks NEVER block waiting on `/messages` or `/event` HTTP calls.
             let (child_stop_tx, child_stop_rx) = watch::channel(false);
             spaces::start_live_subscriptions(&rt_sync, child_stop_tx.subscribe(), events.clone());
+            // One-shot startup `io.alkemio.chat_folders` sync + safe backfill of pre-existing
+            // locally-named custom folders so ALL ports (macOS, iOS, Android, Qt) stay in sync
+            // automatically from Rust core without port-specific startup calls.
+            {
+                let rt_folders = rt_sync.clone();
+                let events_folders = events.clone();
+                let mut folder_stop_rx = child_stop_tx.subscribe();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut folder_stop_rx) => {}
+                        _ = sync_chat_folders_from_server_for_runtime(&rt_folders, &events_folders) => {}
+                    }
+                });
+            }
             let recheck_notify = Arc::new(Notify::new());
             let reconcile_notify_bg = reconcile_notify.clone();
             let recheck_notify_from_rec = recheck_notify.clone();
@@ -4357,6 +4372,16 @@ impl MessengerEngine {
     ) -> DomainResult<AppPreferences> {
         let rt = self.require_runtime().await?;
         let saved = rt.store.set_app_preferences(&prefs)?;
+        if !saved.experimental_spaces_enabled {
+            let _ = self
+                .set_live_context(alkemio_domain::SpaceLiveContext::default())
+                .await;
+        }
+        spaces::sync_watched_space_room_interests(
+            &rt,
+            &self.next_room_interest_lease,
+            saved.experimental_spaces_enabled,
+        );
         if self.ensure_same_runtime(&rt).await.is_ok() {
             let _ = self.events.send_for_session(
                 rt.session_epoch,
@@ -4640,39 +4665,15 @@ impl MessengerEngine {
     /// Best-effort sync of cross-device folder definitions (`io.alkemio.chat_folders`,
     /// `alkem-io/server-go#348`). Silently tolerates HTTP 404 before server support
     /// deploys while keeping local definitions and room tags fully functional.
+    /// When the server has no document yet (or lacks locally-named custom folders not in
+    /// `deleted_ids`), safely backfills human-named custom folders without ever uploading raw UUIDs.
     pub async fn sync_chat_folders_from_server(&self) -> DomainResult<bool> {
         let rt = self.require_runtime().await?;
-        let Some(doc) = rt
-            .matrix
-            .get_user_account_data(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE)
-            .await?
-        else {
-            return Ok(false);
-        };
-        let changed = apply_wire_chat_folders_document(&rt.store, &doc)?;
-        if changed {
-            self.emit_rooms_and_folders_for_runtime(&rt).await;
-        }
-        Ok(changed)
+        sync_chat_folders_from_server_for_runtime(&rt, &self.events).await
     }
 
     async fn push_chat_folders_to_server_best_effort(&self, rt: &Arc<ActiveRuntime>) {
-        let Ok(defs) = rt.store.export_chat_folder_definitions() else {
-            return;
-        };
-        let Ok(payload) = serde_json::to_value(build_wire_chat_folders_document(&defs)) else {
-            return;
-        };
-        if let Err(err) = rt
-            .matrix
-            .put_user_account_data(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, &payload)
-            .await
-        {
-            debug!(
-                ?err,
-                "best-effort io.alkemio.chat_folders account_data write skipped"
-            );
-        }
+        push_chat_folders_to_server_best_effort_for_runtime(rt).await;
     }
 
     async fn emit_rooms_and_folders_for_runtime(&self, rt: &Arc<ActiveRuntime>) {
@@ -11967,6 +11968,118 @@ fn apply_wire_chat_folders_document(
     store.apply_remote_chat_folders_snapshot(&stored_defs, &parsed.deleted_ids)
 }
 
+/// Returns `true` only when `title` is a genuine human-authored custom folder name — never empty,
+/// never equal to the folder's opaque `id`, and never a raw UUID string (preventing auto-discovered
+/// unnamed folders on another device from ever overwriting/seeding the server with UUIDs).
+fn is_human_custom_folder_title(id: &str, title: Option<&str>) -> bool {
+    let Some(trimmed) = title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if trimmed.eq_ignore_ascii_case(id.trim()) {
+        return false;
+    }
+    Uuid::parse_str(trimmed).is_err()
+}
+
+fn has_backfillable_local_chat_folders(store: &LocalStore) -> bool {
+    let Ok(defs) = store.export_chat_folder_definitions() else {
+        return false;
+    };
+    defs.iter().any(|def| {
+        !def.tombstone
+            && !ChatFolderId(def.id.clone()).is_builtin()
+            && is_human_custom_folder_title(&def.id, def.title.as_deref())
+    })
+}
+
+fn remote_doc_missing_local_named_custom_folders(
+    store: &LocalStore,
+    doc: &serde_json::Value,
+) -> bool {
+    let Ok(parsed) = serde_json::from_value::<WireChatFoldersDocument>(doc.clone()) else {
+        return false;
+    };
+    if parsed.version != 1 {
+        return false;
+    }
+    let deleted: HashSet<&str> = parsed.deleted_ids.iter().map(String::as_str).collect();
+    let remote_titles: HashMap<&str, Option<&str>> = parsed
+        .folders
+        .iter()
+        .map(|f| (f.id.as_str(), f.title.as_deref()))
+        .collect();
+    let Ok(defs) = store.export_chat_folder_definitions() else {
+        return false;
+    };
+    defs.iter().any(|def| {
+        if def.tombstone || ChatFolderId(def.id.clone()).is_builtin() {
+            return false;
+        }
+        if deleted.contains(def.id.as_str()) {
+            return false;
+        }
+        if !is_human_custom_folder_title(&def.id, def.title.as_deref()) {
+            return false;
+        }
+        match remote_titles.get(def.id.as_str()) {
+            None => true,
+            Some(remote_title) => !is_human_custom_folder_title(&def.id, *remote_title),
+        }
+    })
+}
+
+async fn push_chat_folders_to_server_best_effort_for_runtime(rt: &Arc<ActiveRuntime>) {
+    let Ok(defs) = rt.store.export_chat_folder_definitions() else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_value(build_wire_chat_folders_document(&defs)) else {
+        return;
+    };
+    if let Err(err) = rt
+        .matrix
+        .put_user_account_data(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, &payload)
+        .await
+    {
+        debug!(
+            ?err,
+            "best-effort io.alkemio.chat_folders account_data write skipped"
+        );
+    }
+}
+
+async fn sync_chat_folders_from_server_for_runtime(
+    rt: &Arc<ActiveRuntime>,
+    events: &CoreEventBus,
+) -> DomainResult<bool> {
+    let doc = rt
+        .matrix
+        .get_user_account_data(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE)
+        .await?;
+    match doc {
+        Some(doc) => {
+            let changed = apply_wire_chat_folders_document(&rt.store, &doc)?;
+            if changed {
+                if let Ok((epoch, rooms)) =
+                    rt.store.list_conversations_fenced(&ChatFilter::All, true)
+                {
+                    let _ = events.send_rooms_snapshot(rt.session_epoch, &rt.store, epoch, rooms);
+                }
+                let _ = events.send_for_session(rt.session_epoch, CoreEvent::ChatFoldersChanged);
+            }
+            if remote_doc_missing_local_named_custom_folders(&rt.store, &doc) {
+                push_chat_folders_to_server_best_effort_for_runtime(rt).await;
+            }
+            Ok(changed)
+        }
+        None => {
+            if has_backfillable_local_chat_folders(&rt.store) {
+                push_chat_folders_to_server_best_effort_for_runtime(rt).await;
+            }
+            Ok(false)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16316,6 +16429,93 @@ mod tests {
             !b_folders.iter().any(|s| s.folder.id == doomed.id),
             "deleted folder must stay tombstoned on device B"
         );
+    }
+
+    #[test]
+    fn chat_folder_backfill_seeds_human_names_only_and_never_uuids() {
+        assert!(!is_human_custom_folder_title("abc", None));
+        assert!(!is_human_custom_folder_title("abc", Some("   ")));
+        assert!(!is_human_custom_folder_title("abc", Some("abc")));
+        assert!(!is_human_custom_folder_title(
+            "f-1",
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        ));
+        assert!(is_human_custom_folder_title(
+            "550e8400-e29b-41d4-a716-446655440000",
+            Some("Alkemio")
+        ));
+
+        let dir_uuid = tempfile::tempdir().unwrap();
+        let store_uuid = LocalStore::open(dir_uuid.path(), 1024 * 1024).unwrap();
+        let raw_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        store_uuid
+            .create_chat_folder(ChatFolderId(raw_uuid.into()), raw_uuid.into(), None, &[])
+            .unwrap();
+        assert!(
+            !has_backfillable_local_chat_folders(&store_uuid),
+            "UUID-titled folder must never seed server account_data"
+        );
+
+        let dir_named = tempfile::tempdir().unwrap();
+        let store_named = LocalStore::open(dir_named.path(), 1024 * 1024).unwrap();
+        let named = store_named
+            .create_chat_folder(
+                ChatFolderId("f-alkemio".into()),
+                "Alkemio".into(),
+                None,
+                &[],
+            )
+            .unwrap();
+        assert!(has_backfillable_local_chat_folders(&store_named));
+
+        // Remote doc missing our named custom folder -> triggers backfill.
+        let remote_empty = serde_json::json!({
+            "version": 1,
+            "folders": [],
+            "deleted_ids": []
+        });
+        assert!(remote_doc_missing_local_named_custom_folders(
+            &store_named,
+            &remote_empty
+        ));
+
+        // Remote doc already containing the named custom folder -> no backfill needed.
+        let remote_has_name = serde_json::json!({
+            "version": 1,
+            "folders": [{
+                "id": named.id.as_str(),
+                "kind": "custom",
+                "title": "Alkemio",
+                "position": 4
+            }],
+            "deleted_ids": []
+        });
+        assert!(!remote_doc_missing_local_named_custom_folders(
+            &store_named,
+            &remote_has_name
+        ));
+
+        // Remote doc tombstoning our custom folder -> must NOT backfill.
+        let remote_deleted = serde_json::json!({
+            "version": 1,
+            "folders": [],
+            "deleted_ids": [named.id.as_str()]
+        });
+        assert!(!remote_doc_missing_local_named_custom_folders(
+            &store_named,
+            &remote_deleted
+        ));
+
+        // Unknown future schema version -> must NOT overwrite.
+        let remote_v2 = serde_json::json!({
+            "version": 2,
+            "folders": [],
+            "deleted_ids": []
+        });
+        assert!(!remote_doc_missing_local_named_custom_folders(
+            &store_named,
+            &remote_v2
+        ));
     }
 
     #[test]
