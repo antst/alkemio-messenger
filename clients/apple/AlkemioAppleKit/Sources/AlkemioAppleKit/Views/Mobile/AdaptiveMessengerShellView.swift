@@ -107,8 +107,14 @@ public struct AdaptiveMessengerShellView: View {
                 reportActiveFocusedRoom(for: breakpoint)
             }
             .task(id: store.sessionState) {
-                if store.sessionState == .signedIn, store.myProfile == nil {
-                    await store.loadMyProfile(silent: true)
+                if store.sessionState == .signedIn {
+                    if store.myProfile == nil {
+                        await store.loadMyProfile(silent: true)
+                    }
+                    store.hydrateOpenedActivityItemIds()
+                    store.loadPostDrafts()
+                    await store.loadPlatformForum()
+                    await store.startSpaceLiveEventsSubscription()
                 }
             }
             .onChange(of: compactNavigationPath) { _, nextPath in
@@ -325,7 +331,15 @@ public struct AdaptiveMessengerShellView: View {
                     case .spaces:
                         NavigationStack(path: $compactSpacesPath) {
                             Group {
-                                if store.activeSpaceLensId == nil {
+                                if store.isPlatformForumActive {
+                                    PlatformForumListView(
+                                        store: store,
+                                        isCompactPhone: true,
+                                        onSelectPost: { post in
+                                            compactSpacesPath = [post.id]
+                                        }
+                                    )
+                                } else if store.activeSpaceLensId == nil {
                                     SpacesSwitcherView(store: store, isCompactPhone: true)
                                 } else {
                                     SpaceWorkingListView(
@@ -864,7 +878,9 @@ public struct AdaptiveMessengerShellView: View {
                         HStack(spacing: 0) {
                             if !hideSidebarForMemo {
                                 Group {
-                                    if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
+                                    if store.isPlatformForumActive && !store.showSpaceSwitcherSidebar {
+                                        PlatformForumListView(store: store, isCompactPhone: false)
+                                    } else if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
                                         SpacesSwitcherView(store: store, isCompactPhone: false)
                                     } else {
                                         SpaceWorkingListView(store: store, isCompactPhone: false)
@@ -954,6 +970,18 @@ public struct AdaptiveMessengerShellView: View {
         }
         .sheet(isPresented: $store.showSettingsSheet) {
             SettingsSheetView(store: store)
+        }
+        .sheet(isPresented: $store.showPostComposerSheet) {
+            SpacePostComposerView(store: store)
+        }
+        .sheet(isPresented: $store.showStandaloneDocSheet) {
+            SpaceStandaloneDocumentSheet(store: store)
+        }
+        .sheet(isPresented: $store.showSpaceSearchSheet) {
+            SpaceSearchSheetView(store: store)
+        }
+        .sheet(isPresented: $store.showSpaceApplicationSheet) {
+            SpaceApplicationSheetView(store: store)
         }
     }
 }

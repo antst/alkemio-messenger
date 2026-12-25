@@ -635,6 +635,98 @@ public:
     }
     virtual void seedActivityStillOpenItemForDemo() {}
 
+    // WP-M7-2: Spaces Phase 2 — Contribute, React, Watch, Search, Apply, Forum & Live Updates
+    virtual void savePostDraftJson(const QString & /*draftJson*/,
+                                   std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("post drafts unavailable"), 0}));
+    }
+    virtual void listPostDraftsJson(const QString & /*spaceId*/,
+                                    std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("[]")));
+    }
+    virtual void deletePostDraft(const QString & /*draftId*/,
+                                 std::function<void(BackendResult<bool>)> cb) {
+        cb(BackendResult<bool>::ok(false));
+    }
+    virtual void publishPostDraftJson(const QString & /*draftId*/,
+                                      std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("publishing unavailable"), 0}));
+    }
+    virtual void createStandaloneDocumentJson(const QString & /*reqJson*/,
+                                              std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("document creation unavailable"), 0}));
+    }
+    virtual void updatePostJson(const QString & /*reqJson*/,
+                                std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("post update unavailable"), 0}));
+    }
+    virtual void deletePost(const QString & /*postId*/,
+                            std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("post deletion unavailable"), 0}));
+    }
+    virtual void setPostStatusJson(const QString & /*postId*/,
+                                   const QString & /*event*/,
+                                   int /*notifyMode*/,
+                                   std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("post status update unavailable"), 0}));
+    }
+    virtual void reactToPostJson(const QString & /*postId*/,
+                                 const QString & /*emoji*/,
+                                 std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("post reactions unavailable"), 0}));
+    }
+    virtual void searchAlkemioJson(const QString & /*queryJson*/,
+                                   std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("[]")));
+    }
+    virtual void applyToSpaceJson(const QString & /*spaceId*/,
+                                  const QString & /*answersJson*/,
+                                  std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("space applications unavailable"), 0}));
+    }
+    virtual void markActivityItemOpened(const QString & /*notificationId*/,
+                                        bool /*opened*/,
+                                        std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void listOpenedActivityItemIdsJson(std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("[]")));
+    }
+    virtual void getPlatformForumJson(std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("null")));
+    }
+    virtual void setRoomWatched(const QString & /*roomId*/,
+                                const QString & /*spaceId*/,
+                                RoomKind /*kind*/,
+                                const QString & /*title*/,
+                                bool /*watched*/,
+                                std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void isRoomWatched(const QString & /*roomId*/,
+                               std::function<void(BackendResult<bool>)> cb) {
+        cb(BackendResult<bool>::ok(false));
+    }
+    virtual void listWatchedSpaceRoomsJson(const QString & /*spaceId*/,
+                                           std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("[]")));
+    }
+    virtual void setLiveContext(const QString & /*spaceId*/,
+                                const QString & /*postId*/,
+                                const QString & /*forumId*/,
+                                std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void seedDraftsForDemo() {}
+
 signals:
     void syncStatusChanged(SyncStatusDto status);
     void roomsUpdated(const QVector<RoomSummaryDto> &rooms);
@@ -650,6 +742,7 @@ signals:
     void callDeclinedReceived(const QString &roomId, const QString &callId, const QString &declinerId);
     void callMediaChanged();
     void documentChanged(const QString &sessionId, bool refreshAll);
+    void spaceLiveEventReceived(const QString &eventJson, bool refreshAll);
 };
 
 } // namespace alkemio::bridge

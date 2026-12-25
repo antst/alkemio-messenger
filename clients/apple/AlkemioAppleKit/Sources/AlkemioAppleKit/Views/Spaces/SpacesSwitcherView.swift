@@ -75,6 +75,14 @@ public struct SpacesSwitcherView: View {
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
             Spacer()
             ClarityIconButton(
+                icon: .actionSearch,
+                size: 13.5,
+                buttonSize: 26,
+                helpText: ClarityStrings.spacesSearchAllPlaceholder
+            ) {
+                store.openSpaceSearch(defaultScope: .allAlkemio)
+            }
+            ClarityIconButton(
                 icon: .statusRefresh,
                 size: 13.5,
                 buttonSize: 26,
@@ -160,6 +168,55 @@ public struct SpacesSwitcherView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
+                    if !store.spacePostDrafts.isEmpty {
+                        sectionBlock(
+                            title: ClarityStrings.format(
+                                ClarityStrings.spacesDraftsSection,
+                                ["count": "\(store.spacePostDrafts.count)"]
+                            )
+                        ) {
+                            ForEach(store.spacePostDrafts, id: \.id) { draft in
+                                Button {
+                                    store.openExistingPostDraft(draft)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        ClarityIconView(PostDraftKindPresentation.icon(for: draft.kind), size: 14, lineWidth: 1.75)
+                                            .foregroundStyle(ClarityTokens.Colors.accent)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(draft.title.isEmpty ? ClarityStrings.spacesDraftBadge : draft.title)
+                                                .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
+                                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                                .lineLimit(1)
+                                            Text(
+                                                draft.publishState == .failed
+                                                    ? (draft.lastError ?? ClarityStrings.spacesDraftPublishFailed)
+                                                    : ClarityStrings.spacesDraftBadge
+                                            )
+                                            .font(ClarityTokens.Typography.badge.font)
+                                            .foregroundStyle(
+                                                draft.publishState == .failed
+                                                    ? ClarityTokens.Colors.danger
+                                                    : ClarityTokens.Colors.textSecondary
+                                            )
+                                            .lineLimit(1)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(10)
+                                    .background(
+                                        ClarityTokens.Colors.surfaceRaised,
+                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
                     if !filteredContinueWorking.isEmpty {
                         sectionBlock(title: ClarityStrings.spacesContinueWorking) {
                             ForEach(filteredContinueWorking, id: \.objectId) { item in
@@ -188,6 +245,46 @@ public struct SpacesSwitcherView: View {
                             ForEach(remainingSpaces, id: \.id) { space in
                                 spaceRow(space)
                             }
+                        }
+                    }
+
+                    if let forum = store.platformForum, forum.canRead {
+                        sectionBlock(title: ClarityStrings.spacesForumTitle) {
+                            Button {
+                                Task { await store.openPlatformForum() }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                            .fill(ClarityTokens.Colors.accent.opacity(0.12))
+                                            .frame(width: 32, height: 32)
+                                        ClarityIconView(.navChats, size: 15, lineWidth: 1.75)
+                                            .foregroundStyle(ClarityTokens.Colors.accent)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ClarityStrings.spacesForumTitle)
+                                            .font(ClarityTokens.Typography.rowTitle.font.weight(.medium))
+                                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        Text("\(forum.categories.filter { !$0.archived }.count) categories")
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                    }
+                                    Spacer()
+                                    ClarityIconView(.actionChevronRight, size: 12, lineWidth: 1.75)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    store.isPlatformForumActive ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }

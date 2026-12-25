@@ -12,6 +12,7 @@ import SwiftUI
 /// - Updates stream (on-demand `RoomInterest` `.updates` room) when `Updates` scope is active.
 public struct SpaceWorkingListView: View {
     @Bindable var store: MessengerStore
+    @Environment(\.colorScheme) private var colorScheme
     private let isCompactPhone: Bool
     private let onSelectPost: ((FfiPostItem) -> Void)?
     @State private var showAllNeedsYou: Bool = false
@@ -39,13 +40,8 @@ public struct SpaceWorkingListView: View {
     }
 
     private static func postNeedsYou(_ post: FfiPostItem) -> Bool {
-        if let poll = post.poll, poll.status == .open, poll.myVotes.isEmpty {
-            return true
-        }
-        if post.responseKind != nil && post.can.respond && post.responseCount == 0 {
-            return true
-        }
-        return false
+        let hasOpenUnvotedPoll = (post.poll?.status == .open && (post.poll?.myVotes.isEmpty ?? false))
+        return postNeedsUserAttention(hasOpenUnvotedPoll: hasOpenUnvotedPoll, canVote: post.can.vote)
     }
 
     private var needsYouPosts: [FfiPostItem] {
@@ -224,6 +220,46 @@ public struct SpaceWorkingListView: View {
 
             Spacer(minLength: 4)
 
+            ClarityIconButton(
+                icon: .actionSearch,
+                size: 13.5,
+                buttonSize: 26,
+                helpText: ClarityStrings.spacesSearchAllPlaceholder
+            ) {
+                store.openSpaceSearch(defaultScope: .currentSpace)
+            }
+
+            if let detail = store.activeSpaceDetail, (detail.can.createPost || detail.can.createDocument) {
+                Menu {
+                    if detail.can.createPost {
+                        Button(ClarityStrings.spacesNewPost) {
+                            store.beginNewPostDraft(
+                                spaceId: detail.summary.id,
+                                parentId: detail.summary.id,
+                                parentIsPost: false,
+                                stageId: store.activeSpaceStageId,
+                                kind: .text
+                            )
+                        }
+                    }
+                    if detail.can.createDocument {
+                        Button(ClarityStrings.spacesCreateOfficeDoc) {
+                            store.showStandaloneDocSheet = true
+                        }
+                    }
+                } label: {
+                    ClarityIconView(.actionPlus, size: 14, lineWidth: 1.9)
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(ClarityStrings.spacesQuickCreate)
+                .accessibilityLabel(ClarityStrings.spacesQuickCreate)
+            }
+
             if let space = store.activeSpaceSummary {
                 ClarityIconButton(
                     icon: .actionPin,
@@ -383,9 +419,32 @@ public struct SpaceWorkingListView: View {
             let visibleNeedsYou = showAllNeedsYou ? needsYou : Array(needsYou.prefix(3))
             let hiddenNeedsYouCount = max(0, needsYou.count - visibleNeedsYou.count)
             let isAllStages = (store.activeSpaceStageId == nil)
+            let localDrafts = store.draftsForActiveSpace()
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
+                    if !localDrafts.isEmpty {
+                        Text(
+                            ClarityStrings.format(
+                                ClarityStrings.spacesDraftsSection,
+                                ["count": "\(localDrafts.count)"]
+                            ).uppercased()
+                        )
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 2)
+
+                        ForEach(localDrafts, id: \.id) { draft in
+                            localDraftRow(draft)
+                        }
+
+                        Rectangle()
+                            .fill(ClarityTokens.Colors.separator)
+                            .frame(height: 1)
+                            .padding(.vertical, 4)
+                    }
+
                     // Deduplicated `Needs you (n)` band (up to 3 rows + `+N more`, omitted when 0, `§3`)
                     if !needsYou.isEmpty {
                         Text(
@@ -532,52 +591,170 @@ public struct SpaceWorkingListView: View {
         .buttonStyle(.plain)
     }
 
+    private func localDraftRow(_ draft: FfiSpacePostDraft) -> some View {
+        let isPublishing = (draft.publishState == .publishing)
+        let isFailed = (draft.publishState == .failed)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                store.openExistingPostDraft(draft)
+            } label: {
+                HStack(spacing: 6) {
+                    ClarityIconView(PostDraftKindPresentation.icon(for: draft.kind), size: 12.5, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                    Text(draft.title.isEmpty ? ClarityStrings.spacesDraftBadge : draft.title)
+                        .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(isPublishing ? ClarityStrings.spacesDraftPublishing : ClarityStrings.spacesDraftBadge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(
+                            isFailed
+                                ? ClarityTokens.Colors.danger
+                                : (colorScheme == .dark ? ClarityTokens.Colors.warning : Color(red: 0.54, green: 0.31, blue: 0.0))
+                        )
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (isFailed ? ClarityTokens.Colors.danger : ClarityTokens.Colors.warning).opacity(colorScheme == .dark ? 0.16 : 0.14),
+                            in: Capsule(style: .circular)
+                        )
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isFailed, let err = draft.lastError, !err.isEmpty {
+                Text(err)
+                    .font(ClarityTokens.Typography.badge.font)
+                    .foregroundStyle(ClarityTokens.Colors.danger)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task { await store.publishPostDraft(draftId: draft.id) }
+                } label: {
+                    Text(isFailed ? ClarityStrings.spacesDraftRetryPublish : ClarityStrings.spacesDraftPublish)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(ClarityTokens.Colors.accent, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isPublishing)
+
+                Button {
+                    store.discardPostDraft(draftId: draft.id)
+                } label: {
+                    Text(ClarityStrings.spacesDraftDiscard)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(isPublishing)
+                Spacer()
+            }
+        }
+        .padding(10)
+        .background(
+            ClarityTokens.Colors.surfaceRaised,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                .strokeBorder(isFailed ? ClarityTokens.Colors.danger.opacity(0.45) : ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+    }
+
     @ViewBuilder
     private var updatesStreamList: some View {
         if let discussion = store.spaceDiscussion, discussion.roomKind == .updates {
-            if discussion.isLoading && discussion.items.isEmpty {
-                VStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading updates…")
-                        .font(ClarityTokens.Typography.caption.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if discussion.items.isEmpty {
-                VStack(spacing: 8) {
-                    ClarityIconView(.navActivity, size: 24, lineWidth: 1.5)
-                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    Text("No updates yet")
-                        .font(ClarityTokens.Typography.rowTitle.font)
-                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(discussion.items, id: \.id) { item in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.senderName ?? item.senderId)
-                                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                Text(item.bodyPlain)
-                                    .font(ClarityTokens.Typography.secondary.font)
-                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0) {
+                if let spaceId = store.activeSpaceLensId {
+                    let isWatched = store.isSpaceRoomWatchedCached(discussion.roomId)
+                    let isInFlight = store.watchingRoomIdsInFlight.contains(discussion.roomId)
+                    HStack {
+                        Text(ClarityStrings.spacesScopeUpdates)
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        Spacer()
+                        Button {
+                            Task {
+                                await store.toggleWatchSpaceRoom(
+                                    roomId: discussion.roomId,
+                                    spaceId: spaceId,
+                                    kind: .updates,
+                                    title: store.activeSpaceSummary?.displayName ?? ClarityStrings.spacesScopeUpdates
+                                )
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                            .background(
-                                ClarityTokens.Colors.surfaceRaised,
-                                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                            )
+                        } label: {
+                            Text(isWatched ? ClarityStrings.spacesRoomWatching : ClarityStrings.spacesRoomWatch)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(isWatched ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    isWatched ? ClarityTokens.Colors.accent.opacity(0.12) : ClarityTokens.Colors.surfaceRaised,
+                                    in: Capsule(style: .circular)
+                                )
                         }
+                        .buttonStyle(.plain)
+                        .disabled(isInFlight)
+                        .opacity(isInFlight ? 0.6 : 1.0)
+                        .accessibilityLabel(isWatched ? ClarityStrings.spacesRoomWatching : ClarityStrings.spacesRoomWatch)
+                        .accessibilityValue(isWatched ? "On" : "Off")
                     }
-                    .padding(ClarityTokens.Space.s12)
+                    .padding(.horizontal, ClarityTokens.Space.s12)
+                    .padding(.vertical, 6)
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                }
+
+                if discussion.isLoading && discussion.items.isEmpty {
+                    VStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading updates…")
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if discussion.items.isEmpty {
+                    VStack(spacing: 8) {
+                        ClarityIconView(.navActivity, size: 24, lineWidth: 1.5)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        Text("No updates yet")
+                            .font(ClarityTokens.Typography.rowTitle.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(discussion.items, id: \.id) { item in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.senderName ?? item.senderId)
+                                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    Text(item.bodyPlain)
+                                        .font(ClarityTokens.Typography.secondary.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(
+                                    ClarityTokens.Colors.surfaceRaised,
+                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
+                            }
+                        }
+                        .padding(ClarityTokens.Space.s12)
+                    }
                 }
             }
         } else {

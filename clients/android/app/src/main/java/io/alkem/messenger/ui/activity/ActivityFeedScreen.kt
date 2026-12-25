@@ -512,7 +512,7 @@ fun ActivityFeedScreen(
                             start = ClaritySpace.s12.dp,
                             end = ClaritySpace.s12.dp,
                             top = ClaritySpace.s12.dp,
-                            bottom = if (isCompact && briefing.needsYou.isNotEmpty()) 76.dp else ClaritySpace.s16.dp,
+                            bottom = ClaritySpace.s16.dp,
                         ),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
@@ -703,35 +703,47 @@ fun ActivityFeedScreen(
                 }
             }
             }
-        }
-
-        // Phone thumb-zone bottom-right `Next (n)` pill above tab bar (§3.1 #1)
-        if (isCompact && briefing.needsYou.isNotEmpty() && !uiState.showActivityEarlierScreen) {
-            Surface(
-                shape = CircleShape,
-                color = colors.accent,
-                shadowElevation = 4.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = ClaritySpace.s16.dp, bottom = ClaritySpace.s12.dp)
-                    .heightIn(min = 48.dp)
-                    .clickable(onClick = onStartQueue),
-            ) {
+            // Docked Phone thumb-zone `Next (n)` footer above tab bar (§3.1 #1) — zero overlap with cards or inline Accept/Decline/Submit buttons!
+            if (isCompact && briefing.needsYou.isNotEmpty() && !uiState.showActivityEarlierScreen) {
+                HorizontalDivider(color = colors.separator)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surfaceSidebar)
+                        .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
                 ) {
                     Text(
-                        text = "${ClarityStrings.activityQueueNext} (${summary.needsYouBadgeCount})",
+                        text = ClarityStrings.activityNeedsYou,
                         style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.textOnAccent,
+                        color = colors.textSecondary,
                     )
-                    ClarityIconView(
-                        icon = ClarityIcon.ActionChevronRight,
-                        size = 14.dp,
-                        tint = colors.textOnAccent,
-                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = colors.accent,
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clickable(onClick = onStartQueue),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Text(
+                                text = "${ClarityStrings.activityQueueNext} (${summary.needsYouBadgeCount})",
+                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textOnAccent,
+                            )
+                            ClarityIconView(
+                                icon = ClarityIcon.ActionChevronRight,
+                                size = 14.dp,
+                                tint = colors.textOnAccent,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -822,17 +834,17 @@ private fun BriefingGroupOrRow(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                // Up to 3 gently overlapped avatars (+ `+N` chip) with primary on top so monograms never clip
+                // Up to 3 compact overlapped avatars (+ `+N` chip) with primary on top so monograms stay crisp & titles get wider space
                 Box {
                     val distinctItems = groupView.items.distinctBy { it.actorName ?: it.id }
                     val shown = distinctItems.take(3)
                     val extra = (distinctItems.size - 3).coerceAtLeast(0)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy((-4).dp),
+                        horizontalArrangement = Arrangement.spacedBy((-5).dp),
                     ) {
                         shown.forEachIndexed { idx, member ->
                             Box(
@@ -844,7 +856,7 @@ private fun BriefingGroupOrRow(
                                 ClarityAvatar(
                                     monogram = member.actorAvatarMonogram,
                                     colorIndex = member.actorAvatarColorIndex,
-                                    size = 26.dp,
+                                    size = 24.dp,
                                     localImagePath = member.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                                     presenceBorderColor = cardBg,
                                 )
@@ -854,7 +866,7 @@ private fun BriefingGroupOrRow(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(26.dp)
+                                    .size(24.dp)
                                     .clip(CircleShape)
                                     .background(colors.surfaceRaised)
                                     .border(1.5.dp, cardBg, CircleShape),
@@ -906,12 +918,11 @@ private fun BriefingGroupOrRow(
                                 modifier = Modifier.weight(1f, fill = false),
                             )
                             if (group.unreadCount > 0u) {
-                                val countSuffix = ClarityStrings.activityGroupNewCount
-                                    .substringAfter("{title}", " · {count} new")
+                                val countSuffix = " · " + ClarityStrings.activityGroupNewSuffix
                                     .replace("{count}", group.unreadCount.toString())
                                 Text(
                                     text = countSuffix,
-                                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
                                     color = colors.accentText,
                                     maxLines = 1,
                                 )

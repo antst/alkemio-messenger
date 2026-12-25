@@ -1039,6 +1039,166 @@ class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
         self.listener = listener
         return sub
     }
+
+    // MARK: - WP-M7-2a Spaces Phase 2 Mock Support
+
+    var mockedPostDrafts: [FfiSpacePostDraft] = []
+    var mockedWatchedRooms: [FfiWatchedSpaceRoom] = []
+    var mockedSearchBuckets: [FfiAlkemioSearchBucket] = []
+    var mockedPlatformForum: FfiForumView?
+    var mockedOpenedActivityItemIds: Set<String> = []
+    var lastLiveContext: FfiSpaceLiveContext?
+    var spaceLiveEventListener: FfiSpaceLiveEventListener?
+    var recordedApplicationAnswers: [(spaceUuid: String, answers: [FfiSpaceApplicationAnswer])] = []
+    var recordedPostReactions: [(postUuid: String, emoji: String?)] = []
+
+    func savePostDraft(draft: FfiSpacePostDraft) throws -> FfiSpacePostDraft {
+        mockedPostDrafts.removeAll { $0.id == draft.id }
+        mockedPostDrafts.insert(draft, at: 0)
+        return draft
+    }
+
+    func listPostDrafts(spaceUuid: String?) throws -> [FfiSpacePostDraft] {
+        guard let spaceUuid else { return mockedPostDrafts }
+        return mockedPostDrafts.filter { $0.spaceId == spaceUuid }
+    }
+
+    func deletePostDraft(draftUuid: String) throws -> Bool {
+        let before = mockedPostDrafts.count
+        mockedPostDrafts.removeAll { $0.id == draftUuid }
+        return mockedPostDrafts.count < before
+    }
+
+    var mockedPublishPostResult: FfiCreatedPostResult?
+    var publishPostDraftHandler: ((String) async throws -> FfiCreatedPostResult)?
+    func publishPostDraft(draftUuid: String) async throws -> FfiCreatedPostResult {
+        if let handler = publishPostDraftHandler {
+            return try await handler(draftUuid)
+        }
+        mockedPostDrafts.removeAll { $0.id == draftUuid }
+        if let result = mockedPublishPostResult {
+            return result
+        }
+        throw FfiError.InvalidArgument(message: "publishPostDraft not stubbed in MockAlkemioClient")
+    }
+
+    func updatePost(req: FfiUpdatePostRequest) async throws -> FfiPostItem {
+        throw FfiError.InvalidArgument(message: "updatePost not stubbed in MockAlkemioClient")
+    }
+
+    func setPostStatus(postUuid: String, event: String, notify: Bool?) async throws -> FfiPostItem {
+        throw FfiError.InvalidArgument(message: "setPostStatus not stubbed in MockAlkemioClient")
+    }
+
+    func deletePost(postUuid: String) async throws -> String {
+        postUuid
+    }
+
+    func createStandaloneDocument(req: FfiCreateStandaloneDocumentRequest) async throws -> FfiSpaceDocumentSummary {
+        FfiSpaceDocumentSummary(
+            id: "doc-new",
+            docType: .memo,
+            engine: "YJS_BLOCKNOTE",
+            title: "Document",
+            url: nil,
+            previewUrl: nil,
+            canRead: true,
+            canEdit: true,
+            updatedAtMs: 0
+        )
+    }
+
+    var reactToPostHandler: ((String, String?) async throws -> FfiPostReactionSummary)?
+    func reactToPost(postUuid: String, emoji: String?) async throws -> FfiPostReactionSummary {
+        recordedPostReactions.append((postUuid: postUuid, emoji: emoji))
+        if let handler = reactToPostHandler {
+            return try await handler(postUuid, emoji)
+        }
+        return FfiPostReactionSummary(
+            postId: postUuid,
+            total: emoji == nil ? 0 : 1,
+            emojis: emoji.map { [$0] } ?? [],
+            myReactionEmoji: emoji,
+            allowed: ["👍", "❤️", "🎉"]
+        )
+    }
+
+    func setRoomWatched(
+        roomUuid: String,
+        spaceUuid: String,
+        kind: FfiRoomKind,
+        title: String,
+        watched: Bool
+    ) async throws {
+        mockedWatchedRooms.removeAll { $0.roomId == roomUuid }
+        if watched {
+            mockedWatchedRooms.append(
+                FfiWatchedSpaceRoom(
+                    roomId: roomUuid,
+                    spaceId: spaceUuid,
+                    kind: kind,
+                    title: title,
+                    watchedAtMs: 0
+                )
+            )
+        }
+    }
+
+    func isRoomWatched(roomUuid: String) throws -> Bool {
+        mockedWatchedRooms.contains { $0.roomId == roomUuid }
+    }
+
+    func listWatchedSpaceRooms(spaceUuid: String?) throws -> [FfiWatchedSpaceRoom] {
+        guard let spaceUuid else { return mockedWatchedRooms }
+        return mockedWatchedRooms.filter { $0.spaceId == spaceUuid }
+    }
+
+    var searchAlkemioHandler: ((FfiAlkemioSearchQuery) async throws -> [FfiAlkemioSearchBucket])?
+    func searchAlkemio(query: FfiAlkemioSearchQuery) async throws -> [FfiAlkemioSearchBucket] {
+        if let handler = searchAlkemioHandler {
+            return try await handler(query)
+        }
+        return mockedSearchBuckets
+    }
+
+    var applyToSpaceHandler: ((String, [FfiSpaceApplicationAnswer]) async throws -> FfiSpaceApplicationResult)?
+    func applyToSpace(
+        spaceUuid: String,
+        answers: [FfiSpaceApplicationAnswer]
+    ) async throws -> FfiSpaceApplicationResult {
+        recordedApplicationAnswers.append((spaceUuid: spaceUuid, answers: answers))
+        if let handler = applyToSpaceHandler {
+            return try await handler(spaceUuid, answers)
+        }
+        return FfiSpaceApplicationResult(spaceId: spaceUuid, status: .applied, requestId: "req-\(spaceUuid)")
+    }
+
+    func getPlatformForum() async throws -> FfiForumView? {
+        mockedPlatformForum
+    }
+
+    func setLiveContext(context: FfiSpaceLiveContext) async throws {
+        lastLiveContext = context
+    }
+
+    func subscribeSpaceLiveEvents(listener: any FfiSpaceLiveEventListener) async throws -> FfiSubscription {
+        let sub = FakeSubscription()
+        issuedSubscriptions.append(sub)
+        self.spaceLiveEventListener = listener
+        return sub
+    }
+
+    func markActivityItemOpened(notificationUuid: String, opened: Bool) throws {
+        if opened {
+            mockedOpenedActivityItemIds.insert(notificationUuid)
+        } else {
+            mockedOpenedActivityItemIds.remove(notificationUuid)
+        }
+    }
+
+    func listOpenedActivityItemIds() throws -> [String] {
+        Array(mockedOpenedActivityItemIds)
+    }
 }
 
 @MainActor

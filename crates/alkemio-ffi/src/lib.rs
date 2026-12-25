@@ -4,14 +4,19 @@ mod collab;
 pub use collab::{FfiDocumentCard, FfiDocumentEventListener, FfiDocumentInfo, FfiMemoSession};
 mod spaces;
 pub use spaces::{
-    FfiAlkemioLinkTarget, FfiCachedPdfDocument, FfiContinueWorkingItem, FfiEventContentView,
-    FfiGalleryImageView, FfiJoiningSpacePreview, FfiLinkContentView, FfiPollChoiceHintKind,
-    FfiPollContentView, FfiPollOptionItem, FfiPollSelectionEvaluation, FfiPollStatus, FfiPostCan,
-    FfiPostContentKind, FfiPostItem, FfiPostOrder, FfiPostPage, FfiPostRoomRef, FfiPostStatus,
-    FfiResolvedDocumentTarget, FfiSpaceActivityItem, FfiSpaceActivityPage, FfiSpaceActorSummary,
-    FfiSpaceAudience, FfiSpaceCan, FfiSpaceDetail, FfiSpaceDocumentSummary, FfiSpaceKind,
-    FfiSpaceLensState, FfiSpaceMemberItem, FfiSpaceMemberPage, FfiSpaceMembershipStatus,
-    FfiSpaceMembershipSummary, FfiSpaceStage, FfiSpaceStatus, FfiSpaceSummary,
+    FfiAlkemioLinkTarget, FfiAlkemioSearchBucket, FfiAlkemioSearchHit, FfiAlkemioSearchQuery,
+    FfiAlkemioSearchResultType, FfiCachedPdfDocument, FfiContinueWorkingItem,
+    FfiCreateStandaloneDocumentRequest, FfiCreatedPostResult, FfiEventContentView,
+    FfiForumCategoryView, FfiForumView, FfiGalleryImageView, FfiJoiningSpacePreview,
+    FfiLinkContentView, FfiPollChoiceHintKind, FfiPollContentView, FfiPollOptionItem,
+    FfiPollSelectionEvaluation, FfiPollStatus, FfiPostCan, FfiPostContentKind, FfiPostDraftKind,
+    FfiPostDraftPublishState, FfiPostItem, FfiPostOrder, FfiPostPage, FfiPostReactionSummary,
+    FfiPostRoomRef, FfiPostStatus, FfiResolvedDocumentTarget, FfiSpaceActivityItem,
+    FfiSpaceActivityPage, FfiSpaceActorSummary, FfiSpaceApplicationResult, FfiSpaceAudience,
+    FfiSpaceCan, FfiSpaceDetail, FfiSpaceDocumentSummary, FfiSpaceKind, FfiSpaceLensState,
+    FfiSpaceLiveContext, FfiSpaceLiveEvent, FfiSpaceMemberItem, FfiSpaceMemberPage,
+    FfiSpaceMembershipStatus, FfiSpaceMembershipSummary, FfiSpacePostDraft, FfiSpaceStage,
+    FfiSpaceStatus, FfiSpaceSummary, FfiUpdatePostRequest, FfiWatchedSpaceRoom,
     FfiWopiDocumentSession, FfiWopiNavigationDecision, FfiWorkObjectKind,
 };
 
@@ -215,6 +220,7 @@ impl From<SyncStatus> for FfiSyncStatus {
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
+#[allow(clippy::large_enum_variant)]
 pub enum FfiCoreEvent {
     SessionChanged {
         authenticated: bool,
@@ -4082,6 +4088,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
         }),
         CoreEvent::Error { message } => Some(FfiCoreEvent::Error { message }),
         CoreEvent::DocumentChanged { .. } => None,
+        CoreEvent::SpaceLiveUpdate(_) => None,
         CoreEvent::HierarchyUpdated(_) => None,
     }
 }

@@ -7,6 +7,7 @@ import uniffi.alkemio_ffi.FfiActivityBriefingSection
 import uniffi.alkemio_ffi.FfiActivityBriefingSummary
 import uniffi.alkemio_ffi.FfiActivityGroupReasonKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
+import uniffi.alkemio_ffi.FfiAlkemioSearchBucket
 import uniffi.alkemio_ffi.FfiCachedPdfDocument
 import uniffi.alkemio_ffi.FfiDockedMemoLayoutMode
 import uniffi.alkemio_ffi.FfiPollChoiceHintKind
@@ -15,8 +16,11 @@ import uniffi.alkemio_ffi.FfiPollResultsVisibility
 import uniffi.alkemio_ffi.FfiPollSelectionEvaluation
 import uniffi.alkemio_ffi.FfiPollStatus
 import uniffi.alkemio_ffi.FfiPostContentKind
+import uniffi.alkemio_ffi.FfiPostDraftKind
+import uniffi.alkemio_ffi.FfiPostDraftPublishState
 import uniffi.alkemio_ffi.FfiPostItem
 import uniffi.alkemio_ffi.FfiRoomKind
+import uniffi.alkemio_ffi.FfiSpaceApplicationForm
 import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiWopiDocumentSession
 import uniffi.alkemio_ffi.FfiWopiNavigationDecision
@@ -34,6 +38,92 @@ enum class SpaceScope {
     POSTS,
     DOCS,
     UPDATES,
+}
+
+enum class AlkemioSearchScope {
+    SPACE,
+    STAGE,
+    ALL,
+}
+
+enum class PostComposerMode {
+    CREATE_POST,
+    ADD_RESPONSE,
+    CREATE_FORUM_DISCUSSION,
+    CREATE_STANDALONE_DOC,
+    EDIT_POST,
+}
+
+/**
+ * Unified composer state for creating posts, responses, forum discussions, standalone documents,
+ * or editing existing posts (`WP-M7-2b`). Editing is locked while [publishState] is `PUBLISHING`.
+ */
+data class PostComposerState(
+    val mode: PostComposerMode,
+    val draftId: String = "",
+    val spaceId: String,
+    val parentId: String,
+    val parentIsPost: Boolean = false,
+    val parentTitle: String? = null,
+    val stageId: String? = null,
+    val kind: FfiPostDraftKind = FfiPostDraftKind.TEXT,
+    val title: String = "",
+    val tagline: String = "",
+    val description: String = "",
+    val linkUrl: String = "",
+    val initialMarkdown: String = "",
+    val tags: List<String> = emptyList(),
+    val commentsEnabled: Boolean = true,
+    val publishImmediately: Boolean = true,
+    val notifyMembers: Boolean = true,
+    val publishState: FfiPostDraftPublishState = FfiPostDraftPublishState.DRAFT,
+    val lastError: String? = null,
+    val draftSavedNotice: Boolean = false,
+    val editingPostId: String? = null,
+    val originalTagline: String = "",
+    val originalDescription: String = "",
+) {
+    val isPublishing: Boolean get() = publishState == FfiPostDraftPublishState.PUBLISHING
+    val supportsDraftAutosave: Boolean
+        get() = mode == PostComposerMode.CREATE_POST ||
+            mode == PostComposerMode.ADD_RESPONSE ||
+            mode == PostComposerMode.CREATE_FORUM_DISCUSSION
+}
+
+/**
+ * Native Space Membership Application form state (`WP-M7-2b`).
+ * [answersByQuestion] MUST be keyed by the verbatim `question` string from `applicationForm`
+ * (never trimmed!).
+ */
+data class SpaceApplicationDialogState(
+    val spaceId: String,
+    val spaceTitle: String,
+    val form: FfiSpaceApplicationForm,
+    val answersByQuestion: Map<String, String> = emptyMap(),
+    val isSubmitting: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+/**
+ * Native Scoped Search state (`searchAlkemio`, `WP-M7-2b`).
+ */
+data class AlkemioSearchState(
+    val visible: Boolean = false,
+    val queryText: String = "",
+    val scope: AlkemioSearchScope = AlkemioSearchScope.SPACE,
+    val selectedCategory: String? = null,
+    val submittedTerms: List<String> = emptyList(),
+    val submittedScopeId: String? = null,
+    val submittedStageId: String? = null,
+    val submittedCategories: List<String> = emptyList(),
+    val buckets: List<FfiAlkemioSearchBucket> = emptyList(),
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val errorMessage: String? = null,
+    val hasSearched: Boolean = false,
+) {
+    val hasNextPage: Boolean
+        get() = buckets.any { !it.cursor.isNullOrBlank() }
 }
 
 data class SpaceReturnTarget(
@@ -263,6 +353,35 @@ object RustSpacesContractHelpers {
             windowWidthLogical >= 1000u -> FfiDockedMemoLayoutMode.REFERENCE_STRIP_SIDE_DISCUSSION
             else -> FfiDockedMemoLayoutMode.REFERENCE_STRIP_OVERLAY_DRAWER
         }
+    }
+
+    fun isPersonalMentionNotification(kind: String): Boolean {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.isPersonalMentionNotification(kind)
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        val k = kind.trim().lowercase(java.util.Locale.ROOT)
+        return k.contains("mention") &&
+            !k.contains("organization") &&
+            !k.contains("org_") &&
+            !k.contains("adminmentioned")
+    }
+
+    fun postNeedsUserAttention(hasOpenUnvotedPoll: Boolean, canVote: Boolean): Boolean {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.postNeedsUserAttention(
+                    hasOpenUnvotedPoll = hasOpenUnvotedPoll,
+                    canVote = canVote,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        return hasOpenUnvotedPoll && canVote
     }
 
     internal fun groupActivityBriefingItemsKotlinFallback(

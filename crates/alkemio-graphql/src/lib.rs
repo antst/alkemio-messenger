@@ -1,5 +1,8 @@
 mod document;
 mod spaces;
+pub mod subscriptions;
+
+pub use subscriptions::GraphqlSubscriptionClient;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -143,6 +146,18 @@ impl AlkemioGraphqlClient {
             endpoint,
             tokens,
         }
+    }
+
+    pub fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    pub fn token_provider(&self) -> Arc<dyn TokenProvider> {
+        Arc::clone(&self.tokens)
+    }
+
+    pub fn subscription_client(&self) -> GraphqlSubscriptionClient {
+        GraphqlSubscriptionClient::new(self.endpoint.clone(), Arc::clone(&self.tokens))
     }
 
     pub async fn viewer(&self) -> DomainResult<ViewerProfile> {

@@ -22,6 +22,67 @@ public enum SpaceWorkingScope: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Scoped search scope selector (`WP-M7-2b`).
+public enum SpaceSearchScope: String, CaseIterable, Identifiable, Sendable {
+    case currentSpace
+    case currentStage
+    case allAlkemio
+
+    public var id: String { rawValue }
+}
+
+/// Pure label/category helpers for `FfiPostDraftKind` (`WP-M7-2b`).
+public enum PostDraftKindPresentation {
+    public static let allCreatableKinds: [FfiPostDraftKind] = [
+        .text,
+        .link,
+        .memo,
+        .whiteboard,
+        .officeText,
+        .officeSheet,
+        .officeSlides,
+        .officeDrawing,
+    ]
+
+    public static func label(for kind: FfiPostDraftKind) -> String {
+        switch kind {
+        case .text: return ClarityStrings.spacesCreateTextPost
+        case .link: return ClarityStrings.spacesCreateLinkPost
+        case .memo: return ClarityStrings.spacesCreateMemo
+        case .whiteboard: return ClarityStrings.spacesCreateWhiteboard
+        case .officeText: return ClarityStrings.spacesCreateOfficeDoc
+        case .officeSheet: return ClarityStrings.spacesCreateOfficeSheet
+        case .officeSlides: return ClarityStrings.spacesCreateOfficeSlides
+        case .officeDrawing: return ClarityStrings.officeTypeDrawing
+        }
+    }
+
+    public static func icon(for kind: FfiPostDraftKind) -> ClarityIcon {
+        switch kind {
+        case .text: return .messageEdit
+        case .link: return .messageLink
+        case .memo: return .docMemo
+        case .whiteboard: return .docWhiteboard
+        case .officeText: return .docOfficeText
+        case .officeSheet: return .docOfficeSheet
+        case .officeSlides: return .docOfficeSlides
+        case .officeDrawing: return .docOfficeDrawing
+        }
+    }
+
+    public static func documentKind(for kind: FfiPostDraftKind) -> DocumentKind? {
+        switch kind {
+        case .text, .link: return nil
+        case .memo: return .memo
+        case .whiteboard: return .whiteboard
+        case .officeText: return .officeText
+        case .officeSheet: return .officeSheet
+        case .officeSlides: return .officeSlides
+        case .officeDrawing: return .officeDrawing
+        }
+    }
+}
+
 /// Queued replacement iOS `.fullScreenCover` target presented immediately upon the prior cover's
 /// `onDismiss` callback (event-driven, zero sleep/race).
 public enum PendingMobileDocumentCover: Equatable, Sendable {

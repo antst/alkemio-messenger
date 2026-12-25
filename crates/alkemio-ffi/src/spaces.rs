@@ -1,25 +1,35 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use alkemio_core::CoreEvent;
 use alkemio_domain::{
     ActivityBriefingGroup, ActivityBriefingSummary, ActivityGroupReasonKind, AlkemioLinkTarget,
-    AlkemioNotificationItem, CachedPdfDocument, ContinueWorkingItem, DockedMemoLayoutMode,
-    DocumentId, DocumentKind, EventContentView, GalleryImageView, InvitationAction,
-    JoiningSpacePreview, LinkContentView, MessageId, NotificationDocumentTarget,
+    AlkemioNotificationItem, AlkemioSearchBucket, AlkemioSearchHit, AlkemioSearchQuery,
+    AlkemioSearchResultType, CachedPdfDocument, ContinueWorkingItem,
+    CreateStandaloneDocumentRequest, CreatedPostResult, DockedMemoLayoutMode, DocumentId,
+    DocumentKind, EventContentView, ForumCategoryView, ForumView, GalleryImageView,
+    InvitationAction, JoiningSpacePreview, LinkContentView, MessageId, NotificationDocumentTarget,
     PollChoiceHintKind, PollContentView, PollOptionItem, PollResultsVisibility,
-    PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage,
-    PostRoomRef, PostStatus, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
-    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
-    SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceMemberItem, SpaceMemberPage,
-    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
-    WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
+    PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostDraftKind,
+    PostDraftPublishState, PostItem, PostOrder, PostPage, PostReactionSummary, PostRoomRef,
+    PostStatus, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
+    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceApplicationAnswer,
+    SpaceApplicationForm, SpaceApplicationQuestion, SpaceApplicationResult, SpaceAudience,
+    SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceLiveContext,
+    SpaceLiveEvent, SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus,
+    SpaceMembershipSummary, SpacePostDraft, SpaceStage, SpaceStatus, SpaceSummary,
+    UpdatePostRequest, WatchedSpaceRoom, WopiDocumentSession, WopiNavigationDecision,
+    WorkObjectKind,
     classify_activity_briefing_section as domain_classify_activity_briefing_section,
     compute_wopi_refresh_delay_ms as domain_compute_wopi_refresh_delay_ms,
     compute_wopi_retry_delay_ms as domain_compute_wopi_retry_delay_ms,
     evaluate_poll_selection as domain_evaluate_poll_selection,
     evaluate_wopi_navigation as domain_evaluate_wopi_navigation,
     group_activity_briefing_items as domain_group_activity_briefing_items,
+    is_personal_mention_notification as domain_is_personal_mention_notification,
+    post_needs_user_attention as domain_post_needs_user_attention,
     resolve_docked_memo_layout as domain_resolve_docked_memo_layout,
     safe_wopi_browser_url as domain_safe_wopi_browser_url,
     should_show_poll_results as domain_should_show_poll_results,
@@ -30,7 +40,7 @@ use uuid::Uuid;
 
 use crate::{
     AlkemioClient, FfiActivityBriefingSection, FfiAlkemioNotificationItem, FfiError, FfiRoomKind,
-    FfiTimelineItem, parse_uuid,
+    FfiSubscription, FfiTimelineItem, parse_uuid,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -267,7 +277,64 @@ impl From<SpaceSummary> for FfiSpaceSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiSpaceApplicationQuestion {
+    pub question: String,
+    pub required: bool,
+    pub max_length: u32,
+    pub sort_order: f64,
+    #[uniffi(default = None)]
+    pub explanation: Option<String>,
+}
+
+impl From<SpaceApplicationQuestion> for FfiSpaceApplicationQuestion {
+    fn from(q: SpaceApplicationQuestion) -> Self {
+        Self {
+            question: q.question,
+            required: q.required,
+            max_length: q.max_length,
+            sort_order: q.sort_order,
+            explanation: q.explanation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiSpaceApplicationForm {
+    pub message_max_length: u32,
+    pub questions: Vec<FfiSpaceApplicationQuestion>,
+    #[uniffi(default = None)]
+    pub description: Option<String>,
+}
+
+impl From<SpaceApplicationForm> for FfiSpaceApplicationForm {
+    fn from(f: SpaceApplicationForm) -> Self {
+        Self {
+            message_max_length: f.message_max_length,
+            questions: f.questions.into_iter().map(Into::into).collect(),
+            description: f.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiSpaceApplicationAnswer {
+    pub question: String,
+    pub value: String,
+    pub sort_order: f64,
+}
+
+impl From<FfiSpaceApplicationAnswer> for SpaceApplicationAnswer {
+    fn from(a: FfiSpaceApplicationAnswer) -> Self {
+        Self {
+            question: a.question,
+            value: a.value,
+            sort_order: a.sort_order,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiSpaceDetail {
     pub summary: FfiSpaceSummary,
     pub description: Option<String>,
@@ -281,6 +348,8 @@ pub struct FfiSpaceDetail {
     pub updates_room_id: Option<String>,
     pub membership: FfiSpaceMembershipSummary,
     pub can: FfiSpaceCan,
+    #[uniffi(default = None)]
+    pub application_form: Option<FfiSpaceApplicationForm>,
 }
 
 impl From<SpaceDetail> for FfiSpaceDetail {
@@ -298,6 +367,7 @@ impl From<SpaceDetail> for FfiSpaceDetail {
             updates_room_id: d.updates_room_id.map(|r| r.0.to_string()),
             membership: d.membership.into(),
             can: d.can.into(),
+            application_form: d.application_form.map(Into::into),
         }
     }
 }
@@ -657,6 +727,8 @@ pub struct FfiPostCan {
     pub comment: bool,
     pub react: bool,
     pub vote: bool,
+    #[uniffi(default = false)]
+    pub publish: bool,
 }
 
 impl From<PostCan> for FfiPostCan {
@@ -670,6 +742,7 @@ impl From<PostCan> for FfiPostCan {
             comment: c.comment,
             react: c.react,
             vote: c.vote,
+            publish: c.publish,
         }
     }
 }
@@ -708,6 +781,12 @@ pub struct FfiPostItem {
     pub gallery: Vec<FfiGalleryImageView>,
     pub curated_contributors: Vec<FfiSpaceActorSummary>,
     pub curated_spaces: Vec<FfiSpaceSummary>,
+    #[uniffi(default = [])]
+    pub reaction_emojis: Vec<String>,
+    #[uniffi(default = [])]
+    pub allowed_reaction_emojis: Vec<String>,
+    #[uniffi(default = [])]
+    pub available_events: Vec<String>,
 }
 
 impl From<PostItem> for FfiPostItem {
@@ -745,6 +824,9 @@ impl From<PostItem> for FfiPostItem {
             gallery: p.gallery.into_iter().map(Into::into).collect(),
             curated_contributors: p.curated_contributors.into_iter().map(Into::into).collect(),
             curated_spaces: p.curated_spaces.into_iter().map(Into::into).collect(),
+            reaction_emojis: p.reaction_emojis,
+            allowed_reaction_emojis: p.allowed_reaction_emojis,
+            available_events: p.available_events,
         }
     }
 }
@@ -1366,6 +1448,483 @@ pub fn safe_wopi_browser_url(
     domain_safe_wopi_browser_url(canonical_web_url.as_deref(), &editor_url)
 }
 
+#[uniffi::export]
+pub fn is_personal_mention_notification(kind: String) -> bool {
+    domain_is_personal_mention_notification(&kind)
+}
+
+#[uniffi::export]
+pub fn post_needs_user_attention(has_open_unvoted_poll: bool, can_vote: bool) -> bool {
+    let poll = has_open_unvoted_poll.then(|| PollContentView {
+        question: String::new(),
+        status: PollStatus::Open,
+        deadline_ms: None,
+        options: Vec::new(),
+        total_votes: None,
+        my_votes: Vec::new(),
+        allows_multiple: false,
+        min_choices: 1,
+        max_choices: 1,
+        results_visibility: PollResultsVisibility::Visible,
+    });
+    let synthetic = PostItem {
+        id: Uuid::nil(),
+        space_id: None,
+        space_title: None,
+        parent_post_id: None,
+        stage_id: None,
+        stage_name: None,
+        handle: String::new(),
+        url: None,
+        title: String::new(),
+        tagline: None,
+        description: None,
+        tags: Vec::new(),
+        sort_order: 0,
+        status: PostStatus::Published,
+        content_kind: PostContentKind::Text,
+        response_kind: None,
+        response_count: 0,
+        comments_enabled: false,
+        author: None,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        reaction_total: 0,
+        my_reaction_emoji: None,
+        reaction_emojis: Vec::new(),
+        allowed_reaction_emojis: Vec::new(),
+        available_events: Vec::new(),
+        room: None,
+        can: PostCan {
+            vote: can_vote,
+            ..PostCan::default()
+        },
+        document: None,
+        poll,
+        event: None,
+        link: None,
+        gallery: Vec::new(),
+        curated_contributors: Vec::new(),
+        curated_spaces: Vec::new(),
+    };
+    domain_post_needs_user_attention(&synthetic)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPostDraftKind {
+    Text,
+    Link,
+    Memo,
+    Whiteboard,
+    OfficeText,
+    OfficeSheet,
+    OfficeSlides,
+    OfficeDrawing,
+}
+
+impl From<PostDraftKind> for FfiPostDraftKind {
+    fn from(k: PostDraftKind) -> Self {
+        match k {
+            PostDraftKind::Text => Self::Text,
+            PostDraftKind::Link => Self::Link,
+            PostDraftKind::Memo => Self::Memo,
+            PostDraftKind::Whiteboard => Self::Whiteboard,
+            PostDraftKind::OfficeText => Self::OfficeText,
+            PostDraftKind::OfficeSheet => Self::OfficeSheet,
+            PostDraftKind::OfficeSlides => Self::OfficeSlides,
+            PostDraftKind::OfficeDrawing => Self::OfficeDrawing,
+        }
+    }
+}
+
+impl From<FfiPostDraftKind> for PostDraftKind {
+    fn from(k: FfiPostDraftKind) -> Self {
+        match k {
+            FfiPostDraftKind::Text => Self::Text,
+            FfiPostDraftKind::Link => Self::Link,
+            FfiPostDraftKind::Memo => Self::Memo,
+            FfiPostDraftKind::Whiteboard => Self::Whiteboard,
+            FfiPostDraftKind::OfficeText => Self::OfficeText,
+            FfiPostDraftKind::OfficeSheet => Self::OfficeSheet,
+            FfiPostDraftKind::OfficeSlides => Self::OfficeSlides,
+            FfiPostDraftKind::OfficeDrawing => Self::OfficeDrawing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPostDraftPublishState {
+    Draft,
+    Publishing,
+    Failed,
+}
+
+impl From<PostDraftPublishState> for FfiPostDraftPublishState {
+    fn from(s: PostDraftPublishState) -> Self {
+        match s {
+            PostDraftPublishState::Draft => Self::Draft,
+            PostDraftPublishState::Publishing => Self::Publishing,
+            PostDraftPublishState::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<FfiPostDraftPublishState> for PostDraftPublishState {
+    fn from(s: FfiPostDraftPublishState) -> Self {
+        match s {
+            FfiPostDraftPublishState::Draft => Self::Draft,
+            FfiPostDraftPublishState::Publishing => Self::Publishing,
+            FfiPostDraftPublishState::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSpacePostDraft {
+    pub id: String,
+    pub space_id: String,
+    pub parent_id: String,
+    pub parent_is_post: bool,
+    pub stage_id: Option<String>,
+    pub kind: FfiPostDraftKind,
+    pub title: String,
+    pub tagline: Option<String>,
+    pub description: Option<String>,
+    pub link_url: Option<String>,
+    pub initial_markdown: Option<String>,
+    pub tags: Vec<String>,
+    pub comments_enabled: bool,
+    pub publish_immediately: bool,
+    pub notify_members: bool,
+    pub publish_state: FfiPostDraftPublishState,
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl From<SpacePostDraft> for FfiSpacePostDraft {
+    fn from(d: SpacePostDraft) -> Self {
+        Self {
+            id: d.id.to_string(),
+            space_id: d.space_id.to_string(),
+            parent_id: d.parent_id.to_string(),
+            parent_is_post: d.parent_is_post,
+            stage_id: d.stage_id.map(|id| id.to_string()),
+            kind: d.kind.into(),
+            title: d.title,
+            tagline: d.tagline,
+            description: d.description,
+            link_url: d.link_url,
+            initial_markdown: d.initial_markdown,
+            tags: d.tags,
+            comments_enabled: d.comments_enabled,
+            publish_immediately: d.publish_immediately,
+            notify_members: d.notify_members,
+            publish_state: d.publish_state.into(),
+            last_error: d.last_error,
+            created_at_ms: d.created_at_ms,
+            updated_at_ms: d.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiUpdatePostRequest {
+    pub post_id: String,
+    pub display_name: Option<String>,
+    pub tagline: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub comments_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCreateStandaloneDocumentRequest {
+    pub parent_id: String,
+    pub display_name: String,
+    pub doc_type: DocumentKind,
+    pub initial_markdown: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCreatedPostResult {
+    pub post: FfiPostItem,
+    pub created_document_id: Option<String>,
+    pub omissions: Vec<String>,
+}
+
+impl From<CreatedPostResult> for FfiCreatedPostResult {
+    fn from(r: CreatedPostResult) -> Self {
+        Self {
+            post: r.post.into(),
+            created_document_id: r.created_document_id.map(|id| id.0.to_string()),
+            omissions: r.omissions,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPostReactionSummary {
+    pub post_id: String,
+    pub total: u32,
+    pub emojis: Vec<String>,
+    pub my_reaction_emoji: Option<String>,
+    pub allowed: Vec<String>,
+}
+
+impl From<PostReactionSummary> for FfiPostReactionSummary {
+    fn from(r: PostReactionSummary) -> Self {
+        Self {
+            post_id: r.post_id.to_string(),
+            total: r.total,
+            emojis: r.emojis,
+            my_reaction_emoji: r.my_reaction_emoji,
+            allowed: r.allowed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAlkemioSearchResultType {
+    Space,
+    Subspace,
+    Callout,
+    Post,
+    Whiteboard,
+    Memo,
+    CollaboraDocument,
+    User,
+    Organization,
+}
+
+impl From<FfiAlkemioSearchResultType> for AlkemioSearchResultType {
+    fn from(t: FfiAlkemioSearchResultType) -> Self {
+        match t {
+            FfiAlkemioSearchResultType::Space => Self::Space,
+            FfiAlkemioSearchResultType::Subspace => Self::Subspace,
+            FfiAlkemioSearchResultType::Callout => Self::Callout,
+            FfiAlkemioSearchResultType::Post => Self::Post,
+            FfiAlkemioSearchResultType::Whiteboard => Self::Whiteboard,
+            FfiAlkemioSearchResultType::Memo => Self::Memo,
+            FfiAlkemioSearchResultType::CollaboraDocument => Self::CollaboraDocument,
+            FfiAlkemioSearchResultType::User => Self::User,
+            FfiAlkemioSearchResultType::Organization => Self::Organization,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAlkemioSearchQuery {
+    pub terms: Vec<String>,
+    pub scope_id: Option<String>,
+    pub stage_id: Option<String>,
+    pub types: Vec<FfiAlkemioSearchResultType>,
+    pub size: u32,
+    pub cursors_json: Option<String>,
+    #[uniffi(default = [])]
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAlkemioSearchHit {
+    pub id: String,
+    pub entity_type: String,
+    pub title: String,
+    pub snippet: Option<String>,
+    pub url: Option<String>,
+    pub score_millis: u32,
+    pub matched_fields: Vec<String>,
+    pub space_id: Option<String>,
+    pub space_title: Option<String>,
+    pub parent_post_id: Option<String>,
+    pub parent_post_title: Option<String>,
+    pub document_kind: Option<DocumentKind>,
+    pub room_id: Option<String>,
+}
+
+impl From<AlkemioSearchHit> for FfiAlkemioSearchHit {
+    fn from(h: AlkemioSearchHit) -> Self {
+        Self {
+            id: h.id.to_string(),
+            entity_type: h.entity_type,
+            title: h.title,
+            snippet: h.snippet,
+            url: h.url,
+            score_millis: h.score_millis,
+            matched_fields: h.matched_fields,
+            space_id: h.space_id.map(|id| id.to_string()),
+            space_title: h.space_title,
+            parent_post_id: h.parent_post_id.map(|id| id.to_string()),
+            parent_post_title: h.parent_post_title,
+            document_kind: h.document_kind,
+            room_id: h.room_id.map(|r| r.0.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAlkemioSearchBucket {
+    pub category: String,
+    pub total: Option<u32>,
+    pub cursor: Option<String>,
+    pub hits: Vec<FfiAlkemioSearchHit>,
+}
+
+impl From<AlkemioSearchBucket> for FfiAlkemioSearchBucket {
+    fn from(b: AlkemioSearchBucket) -> Self {
+        Self {
+            category: b.category,
+            total: b.total,
+            cursor: b.cursor,
+            hits: b.hits.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiForumCategoryView {
+    pub id: String,
+    pub handle: String,
+    pub title: String,
+    pub archived: bool,
+    pub can_create_post: bool,
+    pub posts: Vec<FfiPostItem>,
+}
+
+impl From<ForumCategoryView> for FfiForumCategoryView {
+    fn from(c: ForumCategoryView) -> Self {
+        Self {
+            id: c.id.to_string(),
+            handle: c.handle,
+            title: c.title,
+            archived: c.archived,
+            can_create_post: c.can_create_post,
+            posts: c.posts.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiForumView {
+    pub id: String,
+    pub can_read: bool,
+    pub categories: Vec<FfiForumCategoryView>,
+}
+
+impl From<ForumView> for FfiForumView {
+    fn from(f: ForumView) -> Self {
+        Self {
+            id: f.id.to_string(),
+            can_read: f.can_read,
+            categories: f.categories.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSpaceApplicationResult {
+    pub space_id: String,
+    pub status: FfiSpaceMembershipStatus,
+    pub request_id: Option<String>,
+}
+
+impl From<SpaceApplicationResult> for FfiSpaceApplicationResult {
+    fn from(r: SpaceApplicationResult) -> Self {
+        Self {
+            space_id: r.space_id.to_string(),
+            status: r.status.into(),
+            request_id: r.request_id.map(|id| id.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWatchedSpaceRoom {
+    pub room_id: String,
+    pub space_id: String,
+    pub kind: FfiRoomKind,
+    pub title: String,
+    pub watched_at_ms: i64,
+}
+
+impl From<WatchedSpaceRoom> for FfiWatchedSpaceRoom {
+    fn from(w: WatchedSpaceRoom) -> Self {
+        Self {
+            room_id: w.room_id.0.to_string(),
+            space_id: w.space_id.to_string(),
+            kind: w.kind.into(),
+            title: w.title,
+            watched_at_ms: w.watched_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSpaceLiveContext {
+    pub space_id: Option<String>,
+    pub post_id: Option<String>,
+    pub forum_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[allow(clippy::large_enum_variant)]
+pub enum FfiSpaceLiveEvent {
+    NotificationsUnreadCountChanged {
+        count: u32,
+    },
+    SpaceActivityCreated {
+        space_id: String,
+        activity: FfiSpaceActivityItem,
+    },
+    PostChanged {
+        post: FfiPostItem,
+    },
+    ResponseCreated {
+        parent_post_id: String,
+        response: FfiPostItem,
+    },
+    ForumDiscussionCreated {
+        forum_id: String,
+        post: FfiPostItem,
+    },
+}
+
+impl From<SpaceLiveEvent> for FfiSpaceLiveEvent {
+    fn from(e: SpaceLiveEvent) -> Self {
+        match e {
+            SpaceLiveEvent::NotificationsUnreadCountChanged { count } => {
+                Self::NotificationsUnreadCountChanged { count }
+            }
+            SpaceLiveEvent::SpaceActivityCreated { space_id, activity } => {
+                Self::SpaceActivityCreated {
+                    space_id: space_id.to_string(),
+                    activity: activity.into(),
+                }
+            }
+            SpaceLiveEvent::PostChanged { post } => Self::PostChanged { post: post.into() },
+            SpaceLiveEvent::ResponseCreated {
+                parent_post_id,
+                response,
+            } => Self::ResponseCreated {
+                parent_post_id: parent_post_id.to_string(),
+                response: response.into(),
+            },
+            SpaceLiveEvent::ForumDiscussionCreated { forum_id, post } => {
+                Self::ForumDiscussionCreated {
+                    forum_id: forum_id.to_string(),
+                    post: post.into(),
+                }
+            }
+        }
+    }
+}
+
+#[uniffi::export(callback_interface)]
+pub trait FfiSpaceLiveEventListener: Send + Sync {
+    /// A `None` event indicates lagged delivery; the shell should refresh its active Space/Activity views.
+    fn on_space_live_event(&self, event: Option<FfiSpaceLiveEvent>);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiContinueWorkingItem {
     pub object_id: String,
@@ -1739,5 +2298,280 @@ impl AlkemioClient {
             rooms.push(RoomId(parse_uuid(&raw, "space_room_uuid")?));
         }
         Ok(self.engine.evict_space_local_state(sid, &rooms).await?)
+    }
+
+    pub fn save_post_draft(&self, draft: FfiSpacePostDraft) -> Result<FfiSpacePostDraft, FfiError> {
+        let id = if draft.id.trim().is_empty() {
+            Uuid::nil()
+        } else {
+            parse_uuid(&draft.id, "draft.id")?
+        };
+        let space_id = parse_uuid(&draft.space_id, "draft.space_id")?;
+        let parent_id = parse_uuid(&draft.parent_id, "draft.parent_id")?;
+        let stage_id = draft
+            .stage_id
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "draft.stage_id"))
+            .transpose()?;
+        let saved = self.engine.save_post_draft(SpacePostDraft {
+            id,
+            space_id,
+            parent_id,
+            parent_is_post: draft.parent_is_post,
+            stage_id,
+            kind: draft.kind.into(),
+            title: draft.title,
+            tagline: draft.tagline,
+            description: draft.description,
+            link_url: draft.link_url,
+            initial_markdown: draft.initial_markdown,
+            tags: draft.tags,
+            comments_enabled: draft.comments_enabled,
+            publish_immediately: draft.publish_immediately,
+            notify_members: draft.notify_members,
+            publish_state: draft.publish_state.into(),
+            last_error: draft.last_error,
+            created_at_ms: draft.created_at_ms,
+            updated_at_ms: draft.updated_at_ms,
+        })?;
+        Ok(saved.into())
+    }
+
+    pub fn list_post_drafts(
+        &self,
+        space_uuid: Option<String>,
+    ) -> Result<Vec<FfiSpacePostDraft>, FfiError> {
+        let sid = space_uuid
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "space_uuid"))
+            .transpose()?;
+        Ok(self
+            .engine
+            .list_post_drafts(sid)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn delete_post_draft(&self, draft_uuid: String) -> Result<bool, FfiError> {
+        let id = parse_uuid(&draft_uuid, "draft_uuid")?;
+        Ok(self.engine.delete_post_draft(id)?)
+    }
+
+    pub async fn publish_post_draft(
+        &self,
+        draft_uuid: String,
+    ) -> Result<FfiCreatedPostResult, FfiError> {
+        let id = parse_uuid(&draft_uuid, "draft_uuid")?;
+        Ok(self.engine.publish_post_draft(id).await?.into())
+    }
+
+    pub async fn create_standalone_document(
+        &self,
+        req: FfiCreateStandaloneDocumentRequest,
+    ) -> Result<FfiSpaceDocumentSummary, FfiError> {
+        let parent_id = parse_uuid(&req.parent_id, "parent_id")?;
+        Ok(self
+            .engine
+            .create_standalone_document(CreateStandaloneDocumentRequest {
+                parent_id,
+                display_name: req.display_name,
+                doc_type: req.doc_type,
+                initial_markdown: req.initial_markdown,
+            })
+            .await?
+            .into())
+    }
+
+    pub async fn update_post(&self, req: FfiUpdatePostRequest) -> Result<FfiPostItem, FfiError> {
+        let post_id = parse_uuid(&req.post_id, "post_id")?;
+        Ok(self
+            .engine
+            .update_post(UpdatePostRequest {
+                post_id,
+                display_name: req.display_name,
+                tagline: req.tagline,
+                description: req.description,
+                tags: req.tags,
+                comments_enabled: req.comments_enabled,
+            })
+            .await?
+            .into())
+    }
+
+    pub async fn delete_post(&self, post_uuid: String) -> Result<String, FfiError> {
+        let pid = parse_uuid(&post_uuid, "post_uuid")?;
+        Ok(self.engine.delete_post(pid).await?.to_string())
+    }
+
+    pub async fn set_post_status(
+        &self,
+        post_uuid: String,
+        event: String,
+        notify: Option<bool>,
+    ) -> Result<FfiPostItem, FfiError> {
+        let pid = parse_uuid(&post_uuid, "post_uuid")?;
+        Ok(self
+            .engine
+            .set_post_status(pid, &event, notify)
+            .await?
+            .into())
+    }
+
+    pub async fn react_to_post(
+        &self,
+        post_uuid: String,
+        emoji: Option<String>,
+    ) -> Result<FfiPostReactionSummary, FfiError> {
+        let pid = parse_uuid(&post_uuid, "post_uuid")?;
+        Ok(self
+            .engine
+            .react_to_post(pid, emoji.as_deref())
+            .await?
+            .into())
+    }
+
+    pub async fn search_alkemio(
+        &self,
+        query: FfiAlkemioSearchQuery,
+    ) -> Result<Vec<FfiAlkemioSearchBucket>, FfiError> {
+        let scope_id = query
+            .scope_id
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "scope_id"))
+            .transpose()?;
+        let stage_id = query
+            .stage_id
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "stage_id"))
+            .transpose()?;
+        Ok(self
+            .engine
+            .search_alkemio(AlkemioSearchQuery {
+                terms: query.terms,
+                scope_id,
+                stage_id,
+                categories: query.categories,
+                types: query.types.into_iter().map(Into::into).collect(),
+                size: query.size,
+                cursors_json: query.cursors_json,
+            })
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn apply_to_space(
+        &self,
+        space_uuid: String,
+        answers: Vec<FfiSpaceApplicationAnswer>,
+    ) -> Result<FfiSpaceApplicationResult, FfiError> {
+        let sid = parse_uuid(&space_uuid, "space_uuid")?;
+        let domain_answers: Vec<SpaceApplicationAnswer> =
+            answers.into_iter().map(Into::into).collect();
+        Ok(self
+            .engine
+            .apply_to_space(sid, domain_answers)
+            .await?
+            .into())
+    }
+
+    pub fn mark_activity_item_opened(
+        &self,
+        notification_uuid: String,
+        opened: bool,
+    ) -> Result<(), FfiError> {
+        let nid = parse_uuid(&notification_uuid, "notification_uuid")?;
+        Ok(self.engine.mark_activity_item_opened(nid, opened)?)
+    }
+
+    pub fn list_opened_activity_item_ids(&self) -> Result<Vec<String>, FfiError> {
+        Ok(self
+            .engine
+            .list_opened_activity_item_ids()?
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect())
+    }
+
+    pub async fn subscribe_space_live_events(
+        &self,
+        listener: Box<dyn FfiSpaceLiveEventListener>,
+    ) -> Result<Arc<FfiSubscription>, FfiError> {
+        self.subscribe_core_events(move |event| match event {
+            Some(CoreEvent::SpaceLiveUpdate(live)) => {
+                listener.on_space_live_event(Some((*live).into()));
+            }
+            None => listener.on_space_live_event(None),
+            _ => {}
+        })
+    }
+
+    pub async fn get_platform_forum(&self) -> Result<Option<FfiForumView>, FfiError> {
+        Ok(self.engine.get_platform_forum().await?.map(Into::into))
+    }
+
+    pub async fn set_room_watched(
+        &self,
+        room_uuid: String,
+        space_uuid: String,
+        kind: FfiRoomKind,
+        title: String,
+        watched: bool,
+    ) -> Result<(), FfiError> {
+        let rid = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let sid = parse_uuid(&space_uuid, "space_uuid")?;
+        Ok(self
+            .engine
+            .set_room_watched(rid, sid, ffi_room_kind_to_domain(kind), &title, watched)
+            .await?)
+    }
+
+    pub fn is_room_watched(&self, room_uuid: String) -> Result<bool, FfiError> {
+        let rid = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        Ok(self.engine.is_room_watched(rid)?)
+    }
+
+    pub fn list_watched_space_rooms(
+        &self,
+        space_uuid: Option<String>,
+    ) -> Result<Vec<FfiWatchedSpaceRoom>, FfiError> {
+        let sid = space_uuid
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "space_uuid"))
+            .transpose()?;
+        Ok(self
+            .engine
+            .list_watched_space_rooms(sid)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn set_live_context(&self, context: FfiSpaceLiveContext) -> Result<(), FfiError> {
+        let space_id = context
+            .space_id
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "space_id"))
+            .transpose()?;
+        let post_id = context
+            .post_id
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "post_id"))
+            .transpose()?;
+        let forum_id = context
+            .forum_id
+            .as_deref()
+            .map(|raw| parse_uuid(raw, "forum_id"))
+            .transpose()?;
+        Ok(self
+            .engine
+            .set_live_context(SpaceLiveContext {
+                space_id,
+                post_id,
+                forum_id,
+            })
+            .await?)
     }
 }

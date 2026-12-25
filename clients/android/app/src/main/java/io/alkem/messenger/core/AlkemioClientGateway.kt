@@ -21,6 +21,8 @@ import uniffi.alkemio_ffi.FfiActorPresence
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioLinkTarget
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
+import uniffi.alkemio_ffi.FfiAlkemioSearchBucket
+import uniffi.alkemio_ffi.FfiAlkemioSearchQuery
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
 import uniffi.alkemio_ffi.FfiBoardSession
@@ -29,10 +31,13 @@ import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiContinueWorkingItem
+import uniffi.alkemio_ffi.FfiCreateStandaloneDocumentRequest
+import uniffi.alkemio_ffi.FfiCreatedPostResult
 import uniffi.alkemio_ffi.FfiDocumentEventListener
 import uniffi.alkemio_ffi.FfiDocumentInfo
 import uniffi.alkemio_ffi.FfiEngineConfig
 import uniffi.alkemio_ffi.FfiEventListener
+import uniffi.alkemio_ffi.FfiForumView
 import uniffi.alkemio_ffi.FfiLinkSpan
 import uniffi.alkemio_ffi.FfiLiveKitJoin
 import uniffi.alkemio_ffi.FfiLoginRequest
@@ -43,6 +48,7 @@ import uniffi.alkemio_ffi.FfiOutboxReceipt
 import uniffi.alkemio_ffi.FfiPostItem
 import uniffi.alkemio_ffi.FfiPostOrder
 import uniffi.alkemio_ffi.FfiPostPage
+import uniffi.alkemio_ffi.FfiPostReactionSummary
 import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
@@ -59,16 +65,24 @@ import uniffi.alkemio_ffi.FfiSharedContentCounts
 import uniffi.alkemio_ffi.FfiSharedContentItem
 import uniffi.alkemio_ffi.FfiSharedContentKind
 import uniffi.alkemio_ffi.FfiSpaceActivityPage
+import uniffi.alkemio_ffi.FfiSpaceApplicationAnswer
+import uniffi.alkemio_ffi.FfiSpaceApplicationResult
 import uniffi.alkemio_ffi.FfiSpaceDetail
+import uniffi.alkemio_ffi.FfiSpaceDocumentSummary
 import uniffi.alkemio_ffi.FfiSpaceLensState
+import uniffi.alkemio_ffi.FfiSpaceLiveContext
+import uniffi.alkemio_ffi.FfiSpaceLiveEventListener
 import uniffi.alkemio_ffi.FfiSpaceMemberPage
+import uniffi.alkemio_ffi.FfiSpacePostDraft
 import uniffi.alkemio_ffi.FfiSpaceSummary
 import uniffi.alkemio_ffi.FfiSubscription
 import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiTimelinePage
 import uniffi.alkemio_ffi.FfiUpdateActorProfileInput
+import uniffi.alkemio_ffi.FfiUpdatePostRequest
 import uniffi.alkemio_ffi.FfiUrlPreview
 import uniffi.alkemio_ffi.FfiUserDirectoryEntry
+import uniffi.alkemio_ffi.FfiWatchedSpaceRoom
 import uniffi.alkemio_ffi.FfiWopiDocumentSession
 import uniffi.alkemio_ffi.MemoChanges
 import uniffi.alkemio_ffi.MemoCommand
@@ -431,6 +445,48 @@ interface AlkemioClientGateway {
         endToken = null,
     )
 
+    // Spaces Phase 2: Drafts, Contribute, React, Watch, Search, Apply, Forum & Live Updates (WP-M7-2)
+    fun savePostDraft(draft: FfiSpacePostDraft): FfiSpacePostDraft = draft
+    fun listPostDrafts(spaceUuid: String?): List<FfiSpacePostDraft> = emptyList()
+    fun deletePostDraft(draftUuid: String): Boolean = false
+    suspend fun publishPostDraft(draftUuid: String): FfiCreatedPostResult {
+        throw UnsupportedOperationException("publishPostDraft not implemented")
+    }
+    suspend fun createStandaloneDocument(req: FfiCreateStandaloneDocumentRequest): FfiSpaceDocumentSummary {
+        throw UnsupportedOperationException("createStandaloneDocument not implemented")
+    }
+    suspend fun updatePost(req: FfiUpdatePostRequest): FfiPostItem {
+        throw UnsupportedOperationException("updatePost not implemented")
+    }
+    suspend fun deletePost(postUuid: String): String = postUuid
+    suspend fun setPostStatus(postUuid: String, event: String, notify: Boolean?): FfiPostItem {
+        throw UnsupportedOperationException("setPostStatus not implemented")
+    }
+    suspend fun reactToPost(postUuid: String, emoji: String?): FfiPostReactionSummary {
+        throw UnsupportedOperationException("reactToPost not implemented")
+    }
+    suspend fun searchAlkemio(query: FfiAlkemioSearchQuery): List<FfiAlkemioSearchBucket> = emptyList()
+    suspend fun applyToSpace(
+        spaceUuid: String,
+        answers: List<FfiSpaceApplicationAnswer>,
+    ): FfiSpaceApplicationResult {
+        throw UnsupportedOperationException("applyToSpace not implemented")
+    }
+    fun markActivityItemOpened(notificationUuid: String, opened: Boolean) {}
+    fun listOpenedActivityItemIds(): List<String> = emptyList()
+    suspend fun subscribeSpaceLiveEvents(listener: FfiSpaceLiveEventListener): EventSubscriptionHandle? = null
+    suspend fun getPlatformForum(): FfiForumView? = null
+    suspend fun setRoomWatched(
+        roomUuid: String,
+        spaceUuid: String,
+        kind: FfiRoomKind,
+        title: String,
+        watched: Boolean,
+    ) {}
+    fun isRoomWatched(roomUuid: String): Boolean = false
+    fun listWatchedSpaceRooms(spaceUuid: String?): List<FfiWatchedSpaceRoom> = emptyList()
+    suspend fun setLiveContext(context: FfiSpaceLiveContext) {}
+
     fun close()
 }
 
@@ -767,6 +823,50 @@ class RealAlkemioClientGateway(
         eventUuid: String,
         limit: UInt,
     ): FfiRoomMessageContextPage = client.fetchRoomMessageContext(roomUuid, eventUuid, limit)
+
+    override fun savePostDraft(draft: FfiSpacePostDraft): FfiSpacePostDraft = client.savePostDraft(draft)
+    override fun listPostDrafts(spaceUuid: String?): List<FfiSpacePostDraft> = client.listPostDrafts(spaceUuid)
+    override fun deletePostDraft(draftUuid: String): Boolean = client.deletePostDraft(draftUuid)
+    override suspend fun publishPostDraft(draftUuid: String): FfiCreatedPostResult = client.publishPostDraft(draftUuid)
+    override suspend fun createStandaloneDocument(
+        req: FfiCreateStandaloneDocumentRequest,
+    ): FfiSpaceDocumentSummary = client.createStandaloneDocument(req)
+    override suspend fun updatePost(req: FfiUpdatePostRequest): FfiPostItem = client.updatePost(req)
+    override suspend fun deletePost(postUuid: String): String = client.deletePost(postUuid)
+    override suspend fun setPostStatus(postUuid: String, event: String, notify: Boolean?): FfiPostItem =
+        client.setPostStatus(postUuid, event, notify)
+    override suspend fun reactToPost(postUuid: String, emoji: String?): FfiPostReactionSummary =
+        client.reactToPost(postUuid, emoji)
+    override suspend fun searchAlkemio(query: FfiAlkemioSearchQuery): List<FfiAlkemioSearchBucket> =
+        client.searchAlkemio(query)
+    override suspend fun applyToSpace(
+        spaceUuid: String,
+        answers: List<FfiSpaceApplicationAnswer>,
+    ): FfiSpaceApplicationResult = client.applyToSpace(spaceUuid, answers)
+    override fun markActivityItemOpened(notificationUuid: String, opened: Boolean) =
+        client.markActivityItemOpened(notificationUuid, opened)
+    override fun listOpenedActivityItemIds(): List<String> = client.listOpenedActivityItemIds()
+    override suspend fun subscribeSpaceLiveEvents(listener: FfiSpaceLiveEventListener): EventSubscriptionHandle {
+        val sub: FfiSubscription = client.subscribeSpaceLiveEvents(listener)
+        return object : EventSubscriptionHandle {
+            override fun cancel() {
+                sub.cancel()
+                sub.close()
+            }
+        }
+    }
+    override suspend fun getPlatformForum(): FfiForumView? = client.getPlatformForum()
+    override suspend fun setRoomWatched(
+        roomUuid: String,
+        spaceUuid: String,
+        kind: FfiRoomKind,
+        title: String,
+        watched: Boolean,
+    ) = client.setRoomWatched(roomUuid, spaceUuid, kind, title, watched)
+    override fun isRoomWatched(roomUuid: String): Boolean = client.isRoomWatched(roomUuid)
+    override fun listWatchedSpaceRooms(spaceUuid: String?): List<FfiWatchedSpaceRoom> =
+        client.listWatchedSpaceRooms(spaceUuid)
+    override suspend fun setLiveContext(context: FfiSpaceLiveContext) = client.setLiveContext(context)
 
     override fun close() = client.close()
 

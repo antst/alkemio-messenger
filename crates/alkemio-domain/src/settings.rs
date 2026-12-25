@@ -298,11 +298,25 @@ pub fn resolve_invitation_verbs_from_events(
     Some((accept, reject))
 }
 
+/// Returns `true` for a personal `@mention` notification targeting the viewer directly
+/// (excluding organization-level and admin-group mention kinds).
+/// Shared across all clients so mention attention-clearing rules never drift (`WP-M7-2a`).
+pub fn is_personal_mention_notification(kind: &str) -> bool {
+    let kind_lc = kind.trim().to_ascii_lowercase();
+    kind_lc.contains("mention")
+        && !kind_lc.contains("organization")
+        && !kind_lc.contains("org_")
+        && !kind_lc.contains("adminmentioned")
+}
+
 /// Classifies an `AlkemioNotificationItem` into its finite Activity briefing section once in Rust.
-/// Matches shipped Activity Briefing semantics (`ADR-0018`):
+/// Matches shipped Activity Briefing semantics (`ADR-0018`, `docs/SPACES-UX-CONCEPT.md` §3.4):
 /// - Actionable = open `invitation_action` (not in `answered_request_ids`), OR mention / reply /
 ///   comment / callout / assign, OR open poll (excluding `poll_vote_cast_on_own_poll` / `poll_closed`
 ///   and posts in `voted_poll_post_ids`).
+/// - Bulk "Mark all as read" flips `is_read` ONLY without clearing attention (so unread mentions
+///   move to `StillOpen` until explicitly opened/completed via `completed_queue_item_ids`, which
+///   persists across restarts in `opened_activity_items`).
 /// - `!is_read && actionable && !completed` -> `NeedsYou`
 /// - `!is_read` -> `Moved`
 /// - `is_read && actionable && !completed` -> `StillOpen`
@@ -1055,6 +1069,30 @@ mod tests {
         voted.insert(poll_post);
         assert_eq!(
             classify_activity_briefing_section(&open_poll, &empty, &voted, &empty),
+            ActivityBriefingSection::Earlier
+        );
+
+        // Personal mention helper excludes org/admin mentions.
+        // Per ADR-0018 §1 & §3.4, bulk `is_read` alone keeps a mention in `StillOpen` until
+        // explicitly opened/completed via `completed_queue_item_ids` (persisted in SQLite).
+        assert!(is_personal_mention_notification("user_mentioned"));
+        assert!(!is_personal_mention_notification("organization_mention"));
+        assert!(!is_personal_mention_notification("org_mention"));
+        assert!(!is_personal_mention_notification("space_adminmentioned"));
+        let unread_mention = make_item("user_mentioned", false);
+        assert_eq!(
+            classify_activity_briefing_section(&unread_mention, &empty, &empty, &empty),
+            ActivityBriefingSection::NeedsYou
+        );
+        let read_mention = make_item("user_mentioned", true);
+        assert_eq!(
+            classify_activity_briefing_section(&read_mention, &empty, &empty, &empty),
+            ActivityBriefingSection::StillOpen
+        );
+        let mut opened = HashSet::new();
+        opened.insert(read_mention.id);
+        assert_eq!(
+            classify_activity_briefing_section(&read_mention, &empty, &empty, &opened),
             ActivityBriefingSection::Earlier
         );
 

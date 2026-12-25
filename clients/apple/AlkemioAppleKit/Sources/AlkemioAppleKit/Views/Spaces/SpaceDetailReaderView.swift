@@ -20,6 +20,8 @@ public struct SpaceDetailReaderView: View {
 
     @State private var pollSelectionsByPostId: [String: SpacePollSelectionState] = [:]
     @State private var showMobileDiscussionSheet: Bool = false
+    @State private var confirmDeletePostTarget: FfiPostItem? = nil
+    @State private var showReactionPickerForPostId: String? = nil
 
     public init(
         store: MessengerStore,
@@ -54,8 +56,15 @@ public struct SpaceDetailReaderView: View {
         return nil
     }
 
+    private var currentPrimaryPost: FfiPostItem? {
+        if store.isPlatformForumActive {
+            return store.selectedForumPost
+        }
+        return store.selectedSpacePost
+    }
+
     private func toggleActivePostDiscussion() {
-        let targetPost = (store.reviewModePostId != nil ? store.selectedReviewResponse : nil) ?? store.selectedSpacePost
+        let targetPost = (store.reviewModePostId != nil ? store.selectedReviewResponse : nil) ?? currentPrimaryPost
         guard let post = targetPost, let room = post.room, post.commentsEnabled else { return }
         if store.spaceDiscussion?.roomId == room.id {
             Task { await store.closeSpaceDiscussion() }
@@ -86,7 +95,7 @@ public struct SpaceDetailReaderView: View {
                     VStack(spacing: 0) {
                         if store.reviewModePostId != nil {
                             reviewModeCanvas
-                        } else if let post = store.selectedSpacePost {
+                        } else if let post = currentPrimaryPost {
                             postHeader(for: post)
                             Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
                             postReaderBody(for: post)
@@ -163,6 +172,25 @@ public struct SpaceDetailReaderView: View {
                     .presentationDragIndicator(.visible)
             }
         }
+        .alert(
+            ClarityStrings.spacesPostDelete,
+            isPresented: Binding(
+                get: { confirmDeletePostTarget != nil },
+                set: { if !$0 { confirmDeletePostTarget = nil } }
+            )
+        ) {
+            Button(ClarityStrings.spacesPostDelete, role: .destructive) {
+                if let target = confirmDeletePostTarget {
+                    confirmDeletePostTarget = nil
+                    Task { _ = await store.deleteSpacePost(postId: target.id) }
+                }
+            }
+            Button(ClarityStrings.signinCancel, role: .cancel) {
+                confirmDeletePostTarget = nil
+            }
+        } message: {
+            Text(ClarityStrings.spacesPostDeleteConfirm)
+        }
     }
 
     /// One-line reference strip above docked Memo at `<1340 pt` (`SPACES-UX-CONCEPT.md §2`).
@@ -235,7 +263,16 @@ public struct SpaceDetailReaderView: View {
                 .buttonStyle(.plain)
             }
 
-            if let stage = post.stageName, !stage.isEmpty {
+            if store.isPlatformForumActive {
+                if let categoryTitle = store.activeForumCategory?.title, !categoryTitle.isEmpty {
+                    Text(categoryTitle)
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(ClarityTokens.Colors.accent.opacity(0.12), in: Capsule(style: .circular))
+                }
+            } else if let stage = post.stageName, !stage.isEmpty {
                 Text(stage)
                     .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     .foregroundStyle(ClarityTokens.Colors.accent)
@@ -245,6 +282,32 @@ public struct SpaceDetailReaderView: View {
             }
 
             Spacer(minLength: 6)
+
+            if post.responseKind != nil && post.can.respond {
+                Button {
+                    store.beginNewPostDraft(
+                        spaceId: post.spaceId ?? store.activeSpaceLensId ?? "",
+                        parentId: post.id,
+                        parentIsPost: true,
+                        stageId: post.stageId,
+                        kind: .text
+                    )
+                } label: {
+                    HStack(spacing: 4) {
+                        ClarityIconView(.actionPlus, size: 12.5, lineWidth: 1.9)
+                        Text(ClarityStrings.spacesAddResponse)
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    }
+                    .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        ClarityTokens.Colors.accent,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
 
             if post.responseKind != nil {
                 Button {
@@ -315,9 +378,60 @@ public struct SpaceDetailReaderView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            // Post management overflow (`Edit`, `Publish now`/`Archive`, `Delete`, `WP-M7-2b`)
+            if post.can.update || post.can.delete || post.can.publish || !post.availableEvents.isEmpty {
+                Menu {
+                    if post.can.update {
+                        Button(ClarityStrings.spacesPostEdit) {
+                            store.beginEditPost(post)
+                        }
+                    }
+                    if post.can.publish || post.can.update {
+                        ForEach(post.availableEvents, id: \.self) { eventName in
+                            if let label = Self.localizedStatusEventLabel(eventName) {
+                                Button(label) {
+                                    Task { _ = await store.setSpacePostStatus(postId: post.id, event: eventName, notify: nil) }
+                                }
+                            }
+                        }
+                    }
+                    if post.can.delete {
+                        Divider()
+                        Button(ClarityStrings.spacesPostDelete, role: .destructive) {
+                            confirmDeletePostTarget = post
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("More actions")
+                .accessibilityLabel("More actions")
+            }
         }
         .padding(.horizontal, ClarityTokens.Space.s16)
         .frame(height: ClarityTokens.Layout.headerHeight)
+    }
+
+    /// Maps known post status workflow verbs to localized labels; hides unrecognized raw server verbs.
+    public static func localizedStatusEventLabel(_ eventName: String) -> String? {
+        switch eventName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "publish":
+            return ClarityStrings.spacesPostPublish
+        case "unpublish":
+            return "Unpublish"
+        case "archive":
+            return ClarityStrings.spacesPostArchive
+        default:
+            return nil
+        }
     }
 
     // MARK: - Post Reader Body
@@ -399,6 +513,11 @@ public struct SpaceDetailReaderView: View {
                     }
                 }
 
+                // Interactive Post Reactions pill strip & picker (`reactToPost`, `WP-M7-2b`)
+                if post.can.react || post.reactionTotal > 0 {
+                    postReactionsStrip(for: post)
+                }
+
                 HStack(spacing: 10) {
                     if post.room != nil && post.commentsEnabled {
                         Button {
@@ -459,6 +578,115 @@ public struct SpaceDetailReaderView: View {
             .padding(ClarityTokens.Space.s24)
             .frame(maxWidth: ClarityTokens.Layout.textMeasure, alignment: .leading)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    // MARK: - Interactive Post Reactions (`reactToPost`, `WP-M7-2b`)
+
+    private func postReactionsStrip(for post: FfiPostItem) -> some View {
+        let allowed = post.allowedReactionEmojis.isEmpty
+            ? ["👍", "❤️", "🎉", "💡", "🙏"]
+            : post.allowedReactionEmojis
+        let displayedEmojis: [String] = {
+            var ordered = post.reactionEmojis
+            if let mine = post.myReactionEmoji, !mine.isEmpty, !ordered.contains(mine) {
+                ordered.insert(mine, at: 0)
+            }
+            return ordered
+        }()
+
+        return HStack(spacing: 6) {
+            ForEach(displayedEmojis, id: \.self) { emoji in
+                let isMine = (post.myReactionEmoji == emoji)
+                Button {
+                    guard post.can.react else { return }
+                    Task {
+                        _ = await store.reactToSpacePost(postId: post.id, emoji: isMine ? nil : emoji)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(emoji)
+                            .font(.system(size: 13))
+                        if displayedEmojis.count == 1 && post.reactionTotal > 0 {
+                            Text("\(post.reactionTotal)")
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                .foregroundStyle(isMine ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textSecondary)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        isMine ? ClarityTokens.Colors.accent.opacity(0.14) : ClarityTokens.Colors.surfaceRaised,
+                        in: Capsule(style: .circular)
+                    )
+                    .overlay(
+                        Capsule(style: .circular)
+                            .strokeBorder(
+                                isMine ? ClarityTokens.Colors.accent.opacity(0.5) : ClarityTokens.Colors.separator,
+                                lineWidth: 1
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!post.can.react)
+            }
+
+            if post.reactionTotal > 0 {
+                Text(post.reactionTotal == 1 ? "1 reaction" : "\(post.reactionTotal) reactions")
+                    .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .padding(.horizontal, 4)
+            }
+
+            if post.can.react {
+                Button {
+                    showReactionPickerForPostId = (showReactionPickerForPostId == post.id) ? nil : post.id
+                } label: {
+                    HStack(spacing: 4) {
+                        ClarityIconView(.composerEmoji, size: 13, lineWidth: 1.75)
+                        Text(ClarityStrings.spacesPostReact)
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                    }
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(ClarityTokens.Colors.surfaceRaised, in: Capsule(style: .circular))
+                    .overlay(
+                        Capsule(style: .circular)
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .popover(
+                    isPresented: Binding(
+                        get: { showReactionPickerForPostId == post.id },
+                        set: { if !$0 { showReactionPickerForPostId = nil } }
+                    )
+                ) {
+                    HStack(spacing: 6) {
+                        ForEach(allowed, id: \.self) { emoji in
+                            let isMine = (post.myReactionEmoji == emoji)
+                            Button {
+                                showReactionPickerForPostId = nil
+                                Task {
+                                    _ = await store.reactToSpacePost(postId: post.id, emoji: isMine ? nil : emoji)
+                                }
+                            } label: {
+                                Text(emoji)
+                                    .font(.system(size: 20))
+                                    .frame(width: 32, height: 32)
+                                    .background(
+                                        isMine ? ClarityTokens.Colors.accent.opacity(0.16) : Color.clear,
+                                        in: Circle()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(8)
+                }
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -1005,6 +1233,42 @@ public struct SpaceDiscussionDrawerView: View {
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .lineLimit(1)
                 Spacer()
+                if let watchSpaceId = store.activeSpaceLensId ?? store.platformForum?.id {
+                    let isWatched = store.isSpaceRoomWatchedCached(discussion.roomId)
+                    let isInFlight = store.watchingRoomIdsInFlight.contains(discussion.roomId)
+                    Button {
+                        Task {
+                            await store.toggleWatchSpaceRoom(
+                                roomId: discussion.roomId,
+                                spaceId: watchSpaceId,
+                                kind: discussion.roomKind,
+                                title: discussion.title
+                            )
+                        }
+                    } label: {
+                        Text(isWatched ? ClarityStrings.spacesRoomWatching : ClarityStrings.spacesRoomWatch)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(isWatched ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                isWatched ? ClarityTokens.Colors.accent.opacity(0.12) : ClarityTokens.Colors.surfaceRaised,
+                                in: Capsule(style: .circular)
+                            )
+                            .overlay(
+                                Capsule(style: .circular)
+                                    .strokeBorder(
+                                        isWatched ? ClarityTokens.Colors.accent.opacity(0.4) : ClarityTokens.Colors.separator,
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isInFlight)
+                    .opacity(isInFlight ? 0.6 : 1.0)
+                    .accessibilityLabel(isWatched ? ClarityStrings.spacesRoomWatching : ClarityStrings.spacesRoomWatch)
+                    .accessibilityValue(isWatched ? "On" : "Off")
+                }
                 ClarityIconButton(
                     icon: .actionClose,
                     size: 13.5,
@@ -1107,7 +1371,7 @@ public struct SpaceDiscussionDrawerView: View {
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
                 HStack(spacing: 8) {
                     TextField(
-                        "Write a comment…",
+                        ClarityStrings.spacesWriteCommentPlaceholder,
                         text: Binding(
                             get: { currentDraftText },
                             set: { setDraftText($0) }

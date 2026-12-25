@@ -90,6 +90,8 @@ public:
     static std::int64_t computeWopiRefreshDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs);
     static std::int64_t computeWopiRetryDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs);
     static QString safeWopiBrowserUrl(const QString &canonicalWebUrl, const QString &editorUrl);
+    static bool isPersonalMentionNotification(const QString &kind);
+    static bool postNeedsUserAttentionJson(const QString &postJson);
 };
 
 } // namespace alkemio::bridge

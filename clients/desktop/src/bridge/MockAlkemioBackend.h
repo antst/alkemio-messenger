@@ -255,6 +255,68 @@ public:
                               std::function<void(BackendResult<Unit>)> cb) override;
     void seedActivityOfficeAndPdfForDemo() override;
     void seedGroupedActivityRepliesForDemo() override;
+    void seedDraftsForDemo() override;
+
+    // WP-M7-2: Spaces Phase 2 — Contribute, React, Watch, Search, Apply, Forum & Live Updates
+    void savePostDraftJson(const QString &draftJson,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void listPostDraftsJson(const QString &spaceId,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void deletePostDraft(const QString &draftId,
+                         std::function<void(BackendResult<bool>)> cb) override;
+    void publishPostDraftJson(const QString &draftId,
+                              std::function<void(BackendResult<QString>)> cb) override;
+    void createStandaloneDocumentJson(const QString &reqJson,
+                                      std::function<void(BackendResult<QString>)> cb) override;
+    void updatePostJson(const QString &reqJson,
+                        std::function<void(BackendResult<QString>)> cb) override;
+    void deletePost(const QString &postId,
+                    std::function<void(BackendResult<QString>)> cb) override;
+    void setPostStatusJson(const QString &postId,
+                           const QString &event,
+                           int notifyMode,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void reactToPostJson(const QString &postId,
+                         const QString &emoji,
+                         std::function<void(BackendResult<QString>)> cb) override;
+    void searchAlkemioJson(const QString &queryJson,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void applyToSpaceJson(const QString &spaceId,
+                          const QString &answersJson,
+                          std::function<void(BackendResult<QString>)> cb) override;
+    void markActivityItemOpened(const QString &notificationId,
+                                bool opened,
+                                std::function<void(BackendResult<Unit>)> cb) override;
+    void listOpenedActivityItemIdsJson(std::function<void(BackendResult<QString>)> cb) override;
+    void getPlatformForumJson(std::function<void(BackendResult<QString>)> cb) override;
+    void setRoomWatched(const QString &roomId,
+                        const QString &spaceId,
+                        RoomKind kind,
+                        const QString &title,
+                        bool watched,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void isRoomWatched(const QString &roomId,
+                       std::function<void(BackendResult<bool>)> cb) override;
+    void listWatchedSpaceRoomsJson(const QString &spaceId,
+                                   std::function<void(BackendResult<QString>)> cb) override;
+    void setLiveContext(const QString &spaceId,
+                        const QString &postId,
+                        const QString &forumId,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+
+    // WP-M7-2 test inspection helpers
+    QString lastSubmittedApplicationSpaceId() const { return m_lastApplicationSpaceId; }
+    QString lastSubmittedApplicationAnswersJson() const { return m_lastApplicationAnswersJson; }
+    QString lastLiveContextSpaceId() const { return m_lastLiveContextSpaceId; }
+    QString lastLiveContextPostId() const { return m_lastLiveContextPostId; }
+    QString lastLiveContextForumId() const { return m_lastLiveContextForumId; }
+    QString lastSearchQueryJson() const { return m_lastSearchQueryJson; }
+    QStringList openedActivityItemIdsForTest() const { return m_openedActivityItemIds; }
+    void setOpenedActivityItemIdsForTest(const QStringList &ids) { m_openedActivityItemIds = ids; }
+    void setFailNextDraftPublishForTest(const QString &errMsg) { m_failNextDraftPublishError = errMsg; }
+    void emitMockSpaceLiveEvent(const QString &eventJson, bool refreshAll = false) {
+        emit spaceLiveEventReceived(eventJson, refreshAll);
+    }
 
     // WP-M7 test inspection helpers
     int activeRoomInterestLeaseCount() const {
@@ -353,6 +415,22 @@ private:
     QStringList m_lastMarkedNotificationReadIds;
     int m_wopiOpenCallCount = 0;
     std::int64_t m_wopiExpiryOffsetMs = 3'600'000;
+
+    // WP-M7-2 mock state
+    QHash<QString, QVariantMap> m_postDrafts;
+    QStringList m_postDraftOrder;
+    QHash<QString, QVariantMap> m_watchedRooms;
+    QStringList m_openedActivityItemIds;
+    QVariantMap m_platformForum;
+    int m_nextCreatedPostSeq = 1;
+    int m_nextCreatedDocSeq = 1;
+    QString m_failNextDraftPublishError;
+    QString m_lastApplicationSpaceId;
+    QString m_lastApplicationAnswersJson;
+    QString m_lastLiveContextSpaceId;
+    QString m_lastLiveContextPostId;
+    QString m_lastLiveContextForumId;
+    QString m_lastSearchQueryJson;
 };
 
 } // namespace alkemio::bridge

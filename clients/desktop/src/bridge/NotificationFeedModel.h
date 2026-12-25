@@ -130,6 +130,7 @@ public:
     void markPollVotedLocally(const QString &postId);
     void markQueueItemCompletedLocally(const QString &notificationId);
     void clearQueueItemCompletedLocally(const QString &notificationId);
+    void mergeCompletedQueueItemIds(const QStringList &notificationIds);
     Q_INVOKABLE void toggleGroupExpanded(const QString &groupId);
     Q_INVOKABLE void setGroupExpanded(const QString &groupId, bool expanded);
     Q_INVOKABLE bool isGroupExpanded(const QString &groupId) const;

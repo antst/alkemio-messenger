@@ -43,7 +43,7 @@ public struct SpaceOutlineSheet: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
-                        // Membership / Join Space
+                        // Membership / Join Space / Apply to join (`WP-M7-2b`)
                         if detail.membership.status != .member && detail.can.join {
                             VStack(alignment: .leading, spacing: 8) {
                                 if !detail.membership.wouldJoin.isEmpty {
@@ -68,6 +68,41 @@ public struct SpaceOutlineSheet: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
+                            }
+                            .padding(12)
+                            .background(
+                                ClarityTokens.Colors.surfaceRaised,
+                                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                            )
+                        } else if detail.membership.status != .member && detail.can.apply {
+                            HStack(spacing: 10) {
+                                if store.appliedSpaceIds.contains(detail.summary.id)
+                                    || detail.membership.status == .applied
+                                {
+                                    Text(ClarityStrings.spacesApplyPending)
+                                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                        .foregroundStyle(ClarityTokens.Colors.accentText)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(ClarityTokens.Colors.accent.opacity(0.12), in: Capsule(style: .circular))
+                                } else {
+                                    Button {
+                                        dismiss()
+                                        store.showSpaceApplicationSheet = true
+                                    } label: {
+                                        Text(ClarityStrings.spacesApplyToJoin)
+                                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                            .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                ClarityTokens.Colors.accent,
+                                                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Spacer()
                             }
                             .padding(12)
                             .background(

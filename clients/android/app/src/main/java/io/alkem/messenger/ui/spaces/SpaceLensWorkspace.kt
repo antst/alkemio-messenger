@@ -92,11 +92,15 @@ import uniffi.alkemio_ffi.FfiPollContentView
 import uniffi.alkemio_ffi.FfiPollResultsVisibility
 import uniffi.alkemio_ffi.FfiPollStatus
 import uniffi.alkemio_ffi.FfiPostContentKind
+import uniffi.alkemio_ffi.FfiPostDraftKind
+import uniffi.alkemio_ffi.FfiPostDraftPublishState
 import uniffi.alkemio_ffi.FfiPostItem
+import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiSpaceDetail
 import uniffi.alkemio_ffi.FfiSpaceDocumentSummary
 import uniffi.alkemio_ffi.FfiSpaceMemberItem
 import uniffi.alkemio_ffi.FfiSpaceMembershipStatus
+import uniffi.alkemio_ffi.FfiSpacePostDraft
 import uniffi.alkemio_ffi.FfiSpaceStage
 import uniffi.alkemio_ffi.FfiTimelineItem
 
@@ -125,8 +129,21 @@ fun SpaceLensWorkspace(
     onOpenOutline: (Boolean) -> Unit,
     onDismissWelcome: () -> Unit,
     onJoinSpace: () -> Unit,
+    onOpenApplyForm: () -> Unit = {},
+    onOpenSearch: () -> Unit = {},
+    onCreatePost: (FfiPostDraftKind) -> Unit = {},
+    onCreateStandaloneDocument: (FfiPostDraftKind) -> Unit = {},
+    onOpenDraft: (FfiSpacePostDraft) -> Unit = {},
+    onPublishDraft: (String) -> Unit = {},
+    onDiscardDraft: (String) -> Unit = {},
     onOpenPost: (FfiPostItem, Boolean) -> Unit,
     onClosePost: () -> Unit,
+    onAddResponse: (FfiPostItem) -> Unit = {},
+    onEditPost: (FfiPostItem) -> Unit = {},
+    onSetPostStatus: (String, String) -> Unit = { _, _ -> },
+    onRequestDeletePost: (FfiPostItem) -> Unit = {},
+    onReactToPost: (String, String) -> Unit = { _, _ -> },
+    onToggleWatchRoom: (roomId: String, spaceId: String, kind: FfiRoomKind, title: String) -> Unit = { _, _, _, _ -> },
     onSetReviewMode: (Boolean) -> Unit,
     onSelectReviewResponse: (Int) -> Unit,
     onToggleReviewParentExpanded: (String) -> Unit = {},
@@ -198,8 +215,13 @@ fun SpaceLensWorkspace(
                     SpaceLensCompactHeader(
                         spaceSummary = spaceSummary,
                         showBack = true,
+                        canCreatePost = detail?.can?.createPost == true,
+                        canCreateDocument = detail?.can?.createDocument == true,
                         onBack = onClearLens,
                         onOpenOutline = { onOpenOutline(true) },
+                        onOpenSearch = onOpenSearch,
+                        onCreatePost = onCreatePost,
+                        onCreateStandaloneDocument = onCreateStandaloneDocument,
                     )
                     HorizontalDivider(color = colors.separator)
                     SpaceWorkingListColumn(
@@ -211,12 +233,16 @@ fun SpaceLensWorkspace(
                         onSelectScope = onSelectScope,
                         onSelectStage = onSelectStage,
                         onExpandNeedsYou = onExpandNeedsYou,
+                        onOpenDraft = onOpenDraft,
+                        onPublishDraft = onPublishDraft,
+                        onDiscardDraft = onDiscardDraft,
                         onOpenPost = { post -> onOpenPost(post, false) },
                         onOpenLink = onOpenLink,
                         onDiscussionComposerChanged = onDiscussionComposerChanged,
                         onClearDiscussionQuote = onClearDiscussionQuote,
                         onSendDiscussionMessage = onSendDiscussionMessage,
                         onToggleDiscussionReaction = onToggleDiscussionReaction,
+                        onToggleWatchRoom = onToggleWatchRoom,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
                 } else if (uiState.reviewModeActive) {
@@ -239,6 +265,10 @@ fun SpaceLensWorkspace(
                             val resp = uiState.reviewModeResponses.getOrNull(uiState.activeResponseIndex)
                             onQuoteInDiscussion(excerpt, resp ?: activePost)
                         },
+                        onReactToPost = onReactToPost,
+                        onEditPost = onEditPost,
+                        onSetPostStatus = onSetPostStatus,
+                        onRequestDeletePost = onRequestDeletePost,
                         onOpenLink = onOpenLink,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
@@ -252,10 +282,17 @@ fun SpaceLensWorkspace(
                         post = activePost,
                         uiState = uiState,
                         isCompact = isCompact,
+                        showBackHeader = false,
+                        onBack = onClosePost,
                         onEnterReviewMode = { respIndex ->
                             onOpenPost(activePost, true)
                             if (respIndex > 0) onSelectReviewResponse(respIndex)
                         },
+                        onAddResponse = { onAddResponse(activePost) },
+                        onEditPost = { onEditPost(activePost) },
+                        onSetPostStatus = { ev -> onSetPostStatus(activePost.id, ev) },
+                        onRequestDeletePost = { onRequestDeletePost(activePost) },
+                        onReactToPost = { emoji -> onReactToPost(activePost.id, emoji) },
                         onTogglePollOption = onTogglePollOption,
                         onSubmitPollVote = onSubmitPollVote,
                         onOpenDocument = { doc ->
@@ -328,8 +365,13 @@ fun SpaceLensWorkspace(
                                 SpaceLensCompactHeader(
                                     spaceSummary = spaceSummary,
                                     showBack = true,
+                                    canCreatePost = detail?.can?.createPost == true,
+                                    canCreateDocument = detail?.can?.createDocument == true,
                                     onBack = onClearLens,
                                     onOpenOutline = { onOpenOutline(true) },
+                                    onOpenSearch = onOpenSearch,
+                                    onCreatePost = onCreatePost,
+                                    onCreateStandaloneDocument = onCreateStandaloneDocument,
                                 )
                                 HorizontalDivider(color = colors.separator)
                                 SpaceWorkingListColumn(
@@ -341,12 +383,16 @@ fun SpaceLensWorkspace(
                                     onSelectScope = onSelectScope,
                                     onSelectStage = onSelectStage,
                                     onExpandNeedsYou = onExpandNeedsYou,
+                                    onOpenDraft = onOpenDraft,
+                                    onPublishDraft = onPublishDraft,
+                                    onDiscardDraft = onDiscardDraft,
                                     onOpenPost = { post -> onOpenPost(post, false) },
                                     onOpenLink = onOpenLink,
                                     onDiscussionComposerChanged = onDiscussionComposerChanged,
                                     onClearDiscussionQuote = onClearDiscussionQuote,
                                     onSendDiscussionMessage = onSendDiscussionMessage,
                                     onToggleDiscussionReaction = onToggleDiscussionReaction,
+                                    onToggleWatchRoom = onToggleWatchRoom,
                                     modifier = Modifier.weight(1f).fillMaxWidth(),
                                 )
                             }
@@ -367,11 +413,19 @@ fun SpaceLensWorkspace(
                             uiState.activeSpaceScope == SpaceScope.UPDATES && !uiState.reviewModeActive -> {
                                 val updatesDisc = uiState.activeDiscussion?.takeIf { it.ownerTag == "updates" }
                                 if (updatesDisc != null) {
+                                    val sid = uiState.activeSpaceLensId.orEmpty()
                                     DiscussionPanel(
                                         discussion = updatesDisc,
                                         mediaPathCache = uiState.mediaPathCache,
                                         showHeader = true,
                                         showCloseButton = false,
+                                        isWatched = updatesDisc.roomId in uiState.watchedRoomIds,
+                                        isTogglingWatch = updatesDisc.roomId in uiState.togglingWatchRoomIds,
+                                        onToggleWatch = if (sid.isNotBlank()) {
+                                            { onToggleWatchRoom(updatesDisc.roomId, sid, updatesDisc.kind, updatesDisc.title) }
+                                        } else {
+                                            null
+                                        },
                                         onClose = {},
                                         onOpenLink = onOpenLink,
                                         onComposerTextChanged = onDiscussionComposerChanged,
@@ -407,6 +461,10 @@ fun SpaceLensWorkspace(
                                         val resp = uiState.reviewModeResponses.getOrNull(uiState.activeResponseIndex)
                                         onQuoteInDiscussion(excerpt, resp ?: activePost)
                                     },
+                                    onReactToPost = onReactToPost,
+                                    onEditPost = onEditPost,
+                                    onSetPostStatus = onSetPostStatus,
+                                    onRequestDeletePost = onRequestDeletePost,
                                     onOpenLink = onOpenLink,
                                     modifier = Modifier.fillMaxSize(),
                                 )
@@ -416,10 +474,17 @@ fun SpaceLensWorkspace(
                                     post = displayPost,
                                     uiState = uiState,
                                     isCompact = false,
+                                    showBackHeader = activePost != null && uiState.spaceReturnTarget != null,
+                                    onBack = onClosePost,
                                     onEnterReviewMode = { respIndex ->
                                         onOpenPost(displayPost, true)
                                         if (respIndex > 0) onSelectReviewResponse(respIndex)
                                     },
+                                    onAddResponse = { onAddResponse(displayPost) },
+                                    onEditPost = { onEditPost(displayPost) },
+                                    onSetPostStatus = { ev -> onSetPostStatus(displayPost.id, ev) },
+                                    onRequestDeletePost = { onRequestDeletePost(displayPost) },
+                                    onReactToPost = { emoji -> onReactToPost(displayPost.id, emoji) },
                                     onTogglePollOption = onTogglePollOption,
                                     onSubmitPollVote = onSubmitPollVote,
                                     onOpenDocument = { doc ->
@@ -484,12 +549,20 @@ fun SpaceLensWorkspace(
                 // Attached Right-Hand Discussion Column (bound to object on its left; preserved across docking!)
                 if (showSideBySideDiscussion) {
                     val sideDisc = activeSideDiscussion!!
+                    val sid = uiState.activeSpaceLensId.orEmpty()
                     VerticalDivider(color = colors.separator)
                     DiscussionPanel(
                         discussion = sideDisc,
                         mediaPathCache = uiState.mediaPathCache,
                         showHeader = true,
                         showCloseButton = true,
+                        isWatched = sideDisc.roomId in uiState.watchedRoomIds,
+                        isTogglingWatch = sideDisc.roomId in uiState.togglingWatchRoomIds,
+                        onToggleWatch = if (sid.isNotBlank()) {
+                            { onToggleWatchRoom(sideDisc.roomId, sid, sideDisc.kind, sideDisc.title) }
+                        } else {
+                            null
+                        },
                         onClose = onCloseDiscussion,
                         onOpenLink = onOpenLink,
                         onComposerTextChanged = onDiscussionComposerChanged,
@@ -565,6 +638,10 @@ fun SpaceLensWorkspace(
                         },
                         onTogglePin = { onTogglePinSpace(detail.summary.id) },
                         onJoinSpace = onJoinSpace,
+                        onOpenApplyForm = {
+                            onOpenOutline(false)
+                            onOpenApplyForm()
+                        },
                         onOpenVideoMeeting = { url -> openExternalVideoMeeting(context, url) },
                         onOpenInBrowser = { url -> openSafeBrowserUrl(context, url) },
                         showCloseButton = false,
@@ -592,6 +669,10 @@ fun SpaceLensWorkspace(
                         },
                         onTogglePin = { onTogglePinSpace(detail.summary.id) },
                         onJoinSpace = onJoinSpace,
+                        onOpenApplyForm = {
+                            onOpenOutline(false)
+                            onOpenApplyForm()
+                        },
                         onOpenVideoMeeting = { url -> openExternalVideoMeeting(context, url) },
                         onOpenInBrowser = { url -> openSafeBrowserUrl(context, url) },
                         showCloseButton = true,
@@ -622,12 +703,20 @@ fun SpaceLensWorkspace(
 
         // Phone & Portrait Tablet Half / Full Comments ModalBottomSheet (Peek renders in-layout above without scrim!)
         if (sheetDiscussion != null && phoneDiscussionDetent > 0) {
+            val sid = uiState.activeSpaceLensId.orEmpty()
             PhoneDiscussionBottomSheet(
                 discussion = sheetDiscussion,
                 mediaPathCache = uiState.mediaPathCache,
                 initialDetentIndex = uiState.phoneDiscussionDetentIndex,
                 detentIndexOverride = phoneDiscussionDetent,
                 onDetentIndexChanged = { phoneDiscussionDetent = it },
+                isWatched = sheetDiscussion.roomId in uiState.watchedRoomIds,
+                isTogglingWatch = sheetDiscussion.roomId in uiState.togglingWatchRoomIds,
+                onToggleWatch = if (sid.isNotBlank()) {
+                    { onToggleWatchRoom(sheetDiscussion.roomId, sid, sheetDiscussion.kind, sheetDiscussion.title) }
+                } else {
+                    null
+                },
                 onDismiss = { onSetPhoneDiscussionSheetVisible(false) },
                 onOpenLink = onOpenLink,
                 onComposerTextChanged = onDiscussionComposerChanged,
@@ -643,14 +732,20 @@ fun SpaceLensWorkspace(
 private fun SpaceLensCompactHeader(
     spaceSummary: uniffi.alkemio_ffi.FfiSpaceSummary?,
     showBack: Boolean,
+    canCreatePost: Boolean = false,
+    canCreateDocument: Boolean = false,
     onBack: () -> Unit,
     onOpenOutline: () -> Unit,
+    onOpenSearch: () -> Unit = {},
+    onCreatePost: (FfiPostDraftKind) -> Unit = {},
+    onCreateStandaloneDocument: (FfiPostDraftKind) -> Unit = {},
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
+    var showCreateMenu by remember { mutableStateOf(false) }
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         modifier = Modifier
             .fillMaxWidth()
             .height(52.dp)
@@ -706,6 +801,79 @@ private fun SpaceLensCompactHeader(
                 tint = colors.textSecondary,
             )
         }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onOpenSearch)
+                .semantics { contentDescription = ClarityStrings.inspectorSearch },
+        ) {
+            ClarityIconView(
+                icon = ClarityIcon.ActionSearch,
+                size = 18.dp,
+                tint = colors.textSecondary,
+            )
+        }
+        if (canCreatePost || canCreateDocument) {
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { showCreateMenu = true }
+                        .semantics { contentDescription = ClarityStrings.spacesQuickCreate },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionPlus,
+                        size = 19.dp,
+                        tint = colors.accentText,
+                    )
+                }
+                DropdownMenu(
+                    expanded = showCreateMenu,
+                    onDismissRequest = { showCreateMenu = false },
+                    containerColor = colors.surfaceOverlay,
+                ) {
+                    if (canCreatePost) {
+                        listOf(
+                            FfiPostDraftKind.TEXT to ClarityStrings.spacesCreateTextPost,
+                            FfiPostDraftKind.LINK to ClarityStrings.spacesCreateLinkPost,
+                            FfiPostDraftKind.MEMO to ClarityStrings.spacesCreateMemo,
+                            FfiPostDraftKind.WHITEBOARD to ClarityStrings.spacesCreateWhiteboard,
+                            FfiPostDraftKind.OFFICE_TEXT to ClarityStrings.spacesCreateOfficeDoc,
+                            FfiPostDraftKind.OFFICE_SHEET to ClarityStrings.spacesCreateOfficeSheet,
+                            FfiPostDraftKind.OFFICE_SLIDES to ClarityStrings.spacesCreateOfficeSlides,
+                        ).forEach { (kind, label) ->
+                            DropdownMenuItem(
+                                text = { Text(label, style = type.bodySmall, color = colors.textPrimary) },
+                                onClick = {
+                                    showCreateMenu = false
+                                    onCreatePost(kind)
+                                },
+                            )
+                        }
+                    }
+                    if (canCreateDocument) {
+                        HorizontalDivider(color = colors.separator)
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "${ClarityStrings.spacesQuickCreate} ${ClarityStrings.spacesCreateMemo}",
+                                    style = type.bodySmall,
+                                    color = colors.accentText,
+                                )
+                            },
+                            onClick = {
+                                showCreateMenu = false
+                                onCreateStandaloneDocument(FfiPostDraftKind.MEMO)
+                            },
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -726,12 +894,16 @@ private fun SpaceWorkingListColumn(
     onSelectScope: (SpaceScope) -> Unit,
     onSelectStage: (String?) -> Unit,
     onExpandNeedsYou: (Boolean) -> Unit,
+    onOpenDraft: (FfiSpacePostDraft) -> Unit = {},
+    onPublishDraft: (String) -> Unit = {},
+    onDiscardDraft: (String) -> Unit = {},
     onOpenPost: (FfiPostItem) -> Unit,
     onOpenLink: (String) -> Unit,
     onDiscussionComposerChanged: (String) -> Unit,
     onClearDiscussionQuote: () -> Unit,
     onSendDiscussionMessage: () -> Unit,
     onToggleDiscussionReaction: (FfiTimelineItem, String) -> Unit,
+    onToggleWatchRoom: (roomId: String, spaceId: String, kind: FfiRoomKind, title: String) -> Unit = { _, _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -787,11 +959,19 @@ private fun SpaceWorkingListColumn(
             effectiveScope == SpaceScope.UPDATES && isCompact -> {
                 val updatesDiscussion = uiState.activeDiscussion?.takeIf { it.ownerTag == "updates" }
                 if (updatesDiscussion != null) {
+                    val sid = uiState.activeSpaceLensId.orEmpty()
                     DiscussionPanel(
                         discussion = updatesDiscussion,
                         mediaPathCache = uiState.mediaPathCache,
-                        showHeader = false,
+                        showHeader = true,
                         showCloseButton = false,
+                        isWatched = updatesDiscussion.roomId in uiState.watchedRoomIds,
+                        isTogglingWatch = updatesDiscussion.roomId in uiState.togglingWatchRoomIds,
+                        onToggleWatch = if (sid.isNotBlank()) {
+                            { onToggleWatchRoom(updatesDiscussion.roomId, sid, updatesDiscussion.kind, updatesDiscussion.title) }
+                        } else {
+                            null
+                        },
                         onClose = {},
                         onOpenLink = onOpenLink,
                         onComposerTextChanged = onDiscussionComposerChanged,
@@ -841,7 +1021,8 @@ private fun SpaceWorkingListColumn(
                 val activeStageName = visibleStages.firstOrNull { it.id == uiState.activeSpaceStageId }?.name
                     ?: ClarityStrings.spacesAllStages
 
-                if (allScopedPosts.isEmpty()) {
+                val activeDrafts = uiState.activeSpaceDrafts
+                if (allScopedPosts.isEmpty() && activeDrafts.isEmpty()) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier.weight(1f).fillMaxWidth().padding(ClaritySpace.s24.dp),
@@ -858,6 +1039,28 @@ private fun SpaceWorkingListColumn(
                         contentPadding = PaddingValues(vertical = 4.dp),
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     ) {
+                        // Local Drafts Band (WP-M7-2b: explicit Publish / Retry / Discard — NEVER auto-publish!)
+                        if (activeDrafts.isNotEmpty()) {
+                            item(key = "band-drafts-header") {
+                                Text(
+                                    text = ClarityStrings.spacesDraftsSection
+                                        .replace("{count}", activeDrafts.size.toString())
+                                        .uppercase(),
+                                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.padding(horizontal = ClaritySpace.s16.dp, vertical = 6.dp),
+                                )
+                            }
+                            items(items = activeDrafts, key = { "draft-${it.id}" }) { draft ->
+                                SpaceDraftRow(
+                                    draft = draft,
+                                    onOpen = { onOpenDraft(draft) },
+                                    onPublish = { onPublishDraft(draft.id) },
+                                    onDiscard = { onDiscardDraft(draft.id) },
+                                )
+                                HorizontalDivider(color = colors.separator)
+                            }
+                        }
                         // Deduplicated `Needs you (n)` band (up to 3 rows + `+N more`, omitted when 0)
                         if (needsYouPosts.isNotEmpty()) {
                             item(key = "band-needs-you-header") {
@@ -1150,8 +1353,227 @@ private fun SpaceWorkingListRow(
 
 internal fun postNeedsUserAttention(post: FfiPostItem): Boolean {
     val openUnvotedPoll = post.poll?.let { it.status == FfiPollStatus.OPEN && it.myVotes.isEmpty() } == true
+    val pollAttention = RustSpacesContractHelpers.postNeedsUserAttention(
+        hasOpenUnvotedPoll = openUnvotedPoll,
+        canVote = post.can.vote,
+    )
     val openCalloutWithResponses = post.contentKind == FfiPostContentKind.CTA && post.responseCount > 0u
-    return openUnvotedPoll || openCalloutWithResponses
+    return pollAttention || openCalloutWithResponses
+}
+
+@Composable
+private fun SpaceDraftRow(
+    draft: FfiSpacePostDraft,
+    onOpen: () -> Unit,
+    onPublish: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val isFailed = draft.publishState == FfiPostDraftPublishState.FAILED
+    val isPublishing = draft.publishState == FfiPostDraftPublishState.PUBLISHING
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !isPublishing, onClick = onOpen)
+            .padding(horizontal = ClaritySpace.s16.dp, vertical = 10.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = draft.title.ifBlank { ClarityStrings.spacesDraftBadge },
+                style = type.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = when (draft.publishState) {
+                    FfiPostDraftPublishState.PUBLISHING -> ClarityStrings.spacesDraftPublishing
+                    FfiPostDraftPublishState.FAILED -> ClarityStrings.spacesDraftBadge
+                    FfiPostDraftPublishState.DRAFT -> ClarityStrings.spacesDraftBadge
+                },
+                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                color = if (isFailed) colors.danger else colors.accentText,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (isFailed) colors.danger.copy(alpha = 0.12f) else colors.surfaceSelected)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+        val subtitle = draft.lastError?.takeIf { isFailed && it.isNotBlank() }
+            ?: draft.tagline?.takeIf { it.isNotBlank() }
+            ?: draft.description?.takeIf { it.isNotBlank() }
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                style = type.caption,
+                color = if (isFailed) colors.danger else colors.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable(enabled = !isPublishing, onClick = onPublish),
+            ) {
+                Text(
+                    text = if (isFailed) ClarityStrings.spacesDraftRetryPublish else ClarityStrings.spacesDraftPublish,
+                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textOnAccent,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.accent)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable(enabled = !isPublishing, onClick = onDiscard),
+            ) {
+                Text(
+                    text = ClarityStrings.spacesDraftDiscard,
+                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                    color = colors.danger,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PostReactionsBar(
+    post: FfiPostItem,
+    onReact: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    var pickerExpanded by remember(post.id) { mutableStateOf(false) }
+    val allowed = post.allowedReactionEmojis.ifEmpty { listOf("👍", "❤️", "🎉", "💡", "👏") }
+    val displayed = buildList {
+        addAll(post.reactionEmojis)
+        post.myReactionEmoji?.let { mine -> if (mine !in this) add(mine) }
+    }
+    if (displayed.isEmpty() && !post.can.react) return
+
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        displayed.forEach { emoji ->
+            val mine = post.myReactionEmoji == emoji
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable(enabled = post.can.react) { onReact(emoji) },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (mine) colors.surfaceSelected else colors.surfaceRaised)
+                        .border(1.dp, if (mine) colors.accent else colors.separator, CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(text = emoji, style = type.caption)
+                    if (displayed.size == 1 && post.reactionTotal > 0u) {
+                        Text(
+                            text = post.reactionTotal.toString(),
+                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (mine) colors.accentText else colors.textSecondary,
+                        )
+                    }
+                }
+            }
+        }
+        if (displayed.size > 1 && post.reactionTotal > 0u) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.heightIn(min = 48.dp).padding(horizontal = 4.dp),
+            ) {
+                Text(
+                    text = post.reactionTotal.toString(),
+                    style = type.caption,
+                    color = colors.textSecondary,
+                )
+            }
+        }
+        if (post.can.react) {
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable { pickerExpanded = true }
+                        .semantics { contentDescription = ClarityStrings.spacesPostReact },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surfaceCanvas)
+                            .border(1.dp, colors.separator, CircleShape)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.MessageReact, size = 14.dp, tint = colors.textSecondary)
+                        Text(
+                            text = ClarityStrings.spacesPostReact,
+                            style = type.caption,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = pickerExpanded,
+                    onDismissRequest = { pickerExpanded = false },
+                    containerColor = colors.surfaceOverlay,
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        allowed.forEach { emoji ->
+                            val selected = post.myReactionEmoji == emoji
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selected) colors.surfaceSelected else Color.Transparent)
+                                    .clickable {
+                                        pickerExpanded = false
+                                        onReact(emoji)
+                                    },
+                            ) {
+                                Text(text = emoji, style = type.body)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun spacePostTypeIcon(post: FfiPostItem): ClarityIcon = when {
@@ -1364,13 +1786,13 @@ fun PollCardModule(
     val hasUnsavedDraft = draftSelection != null && draftSelection != poll.myVotes.toSet()
 
     Column(
-        verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 8.dp),
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(ClarityRadius.r6.dp))
             .background(colors.surfaceCanvas)
             .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
-            .padding(if (compact) 10.dp else ClaritySpace.s12.dp),
+            .padding(if (compact) 12.dp else ClaritySpace.s12.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1632,7 +2054,14 @@ private fun PostReaderPane(
     post: FfiPostItem,
     uiState: AlkemioUiState,
     isCompact: Boolean,
+    showBackHeader: Boolean = false,
+    onBack: () -> Unit = {},
     onEnterReviewMode: (Int) -> Unit,
+    onAddResponse: () -> Unit = {},
+    onEditPost: () -> Unit = {},
+    onSetPostStatus: (String) -> Unit = {},
+    onRequestDeletePost: () -> Unit = {},
+    onReactToPost: (String) -> Unit = {},
     onTogglePollOption: (String, String) -> Unit,
     onSubmitPollVote: (String) -> Unit,
     onOpenDocument: (FfiSpaceDocumentSummary) -> Unit,
@@ -1647,8 +2076,20 @@ private fun PostReaderPane(
     val type = ClarityTheme.typography
     val responses = if (uiState.activeSpacePost?.id == post.id) uiState.reviewModeResponses else emptyList()
     val fullBody = post.description?.takeIf { it.isNotBlank() } ?: post.tagline.orEmpty()
+    val hasPostOverflow = post.can.update ||
+        post.can.delete ||
+        ((post.can.publish || post.can.update) && post.availableEvents.any { mapPostStatusEventLabel(it) != null })
+    var showPostMenu by remember(post.id) { mutableStateOf(false) }
+    val isCalloutActionable = post.can.respond &&
+        (post.responseKind != null || post.contentKind == FfiPostContentKind.CTA || post.contentKind == FfiPostContentKind.FORM)
 
     Column(modifier = modifier.fillMaxSize()) {
+        if (showBackHeader) {
+            ReturnStrip(
+                title = uiState.spaceReturnTarget?.title ?: uiState.activeSpaceSummary?.displayName ?: ClarityStrings.spacesTitle,
+                onClick = onBack,
+            )
+        }
         Box(
             contentAlignment = Alignment.TopCenter,
             modifier = Modifier
@@ -1663,11 +2104,73 @@ private fun PostReaderPane(
                     .widthIn(max = ClarityLayout.textMeasure.dp)
                     .fillMaxWidth(),
             ) {
-                Text(
-                    text = post.title,
-                    style = type.title,
-                    color = colors.textPrimary,
-                )
+                Row(
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = post.title,
+                        style = type.title,
+                        color = colors.textPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (hasPostOverflow) {
+                        Box {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .clickable { showPostMenu = true }
+                                    .semantics { contentDescription = ClarityStrings.timelineMoreActions },
+                            ) {
+                                ClarityIconView(
+                                    icon = ClarityIcon.ActionMore,
+                                    size = 18.dp,
+                                    tint = colors.textSecondary,
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showPostMenu,
+                                onDismissRequest = { showPostMenu = false },
+                                containerColor = colors.surfaceOverlay,
+                            ) {
+                                if (post.can.update) {
+                                    DropdownMenuItem(
+                                        text = { Text(ClarityStrings.spacesPostEdit, style = type.bodySmall, color = colors.textPrimary) },
+                                        onClick = {
+                                            showPostMenu = false
+                                            onEditPost()
+                                        },
+                                    )
+                                }
+                                if (post.can.publish || post.can.update) {
+                                    post.availableEvents.forEach { ev ->
+                                        val evLabel = mapPostStatusEventLabel(ev) ?: return@forEach
+                                        DropdownMenuItem(
+                                            text = { Text(evLabel, style = type.bodySmall, color = colors.textPrimary) },
+                                            onClick = {
+                                                showPostMenu = false
+                                                onSetPostStatus(ev)
+                                            },
+                                        )
+                                    }
+                                }
+                                if (post.can.delete) {
+                                    HorizontalDivider(color = colors.separator)
+                                    DropdownMenuItem(
+                                        text = { Text(ClarityStrings.spacesPostDelete, style = type.bodySmall, color = colors.danger) },
+                                        onClick = {
+                                            showPostMenu = false
+                                            onRequestDeletePost()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1768,11 +2271,18 @@ private fun PostReaderPane(
                     }
                 }
 
-                // Vertical Responses list (tapping any response opens Unified Review Mode!)
-                if (post.responseCount > 0u || responses.isNotEmpty()) {
+                // Interactive Post Reactions (`reactToPost`, WP-M7-2b)
+                PostReactionsBar(
+                    post = post,
+                    onReact = onReactToPost,
+                )
+
+                // Vertical Responses list + Add response CTA (tapping any response opens Unified Review Mode!)
+                if (post.responseCount > 0u || responses.isNotEmpty() || post.can.respond) {
                     HorizontalDivider(color = colors.separator)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
@@ -1783,12 +2293,31 @@ private fun PostReaderPane(
                             color = colors.textSecondary,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { onEnterReviewMode(0) }) {
-                            Text(
-                                text = ClarityStrings.spacesReviewMode,
-                                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.accentText,
-                            )
+                        if (post.can.respond && !isCalloutActionable) {
+                            TextButton(
+                                onClick = onAddResponse,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                ClarityIconView(icon = ClarityIcon.ActionPlus, size = 14.dp, tint = colors.accentText)
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = ClarityStrings.spacesAddResponse,
+                                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.accentText,
+                                )
+                            }
+                        }
+                        if (post.responseCount > 0u || responses.isNotEmpty()) {
+                            TextButton(
+                                onClick = { onEnterReviewMode(0) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(
+                                    text = ClarityStrings.spacesReviewMode,
+                                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.accentText,
+                                )
+                            }
                         }
                     }
                     responses.forEachIndexed { idx, resp ->
@@ -1834,8 +2363,9 @@ private fun PostReaderPane(
             }
         }
 
-        // Persistent bottom action bar for Post Reader (§3.1 #7)
-        if (post.room != null && post.commentsEnabled) {
+        // Persistent bottom action bar for Post Reader (§3.1 #7: `[ Add response ] · Comments (n)`)
+        val hasCommentsBar = post.room != null && post.commentsEnabled
+        if (isCalloutActionable || hasCommentsBar) {
             HorizontalDivider(color = colors.separator)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1843,21 +2373,32 @@ private fun PostReaderPane(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceCanvas)
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = ClaritySpace.s12.dp, vertical = 4.dp),
             ) {
-                val count = post.room!!.messageCount
-                ActionPill(
-                    icon = ClarityIcon.SpacesDiscussion,
-                    label = if (count > 0u) "${ClarityStrings.spacesComments} ($count)" else ClarityStrings.spacesComments,
-                    accent = true,
-                    onClick = onOpenComments,
-                )
-                ActionPill(
-                    icon = ClarityIcon.SpacesQuote,
-                    label = ClarityStrings.spacesQuoteInDiscussion,
-                    accent = false,
-                    onClick = { onQuoteInDiscussion(fullBody.ifBlank { post.title }) },
-                )
+                if (isCalloutActionable) {
+                    ActionPill(
+                        icon = ClarityIcon.ActionPlus,
+                        label = ClarityStrings.spacesAddResponse,
+                        accent = true,
+                        onClick = onAddResponse,
+                    )
+                }
+                if (hasCommentsBar) {
+                    val count = post.room!!.messageCount
+                    ActionPill(
+                        icon = ClarityIcon.SpacesDiscussion,
+                        label = if (count > 0u) "${ClarityStrings.spacesComments} ($count)" else ClarityStrings.spacesComments,
+                        accent = !isCalloutActionable,
+                        onClick = onOpenComments,
+                    )
+                    ActionPill(
+                        icon = ClarityIcon.SpacesQuote,
+                        label = ClarityStrings.spacesQuoteInDiscussion,
+                        accent = false,
+                        onClick = { onQuoteInDiscussion(fullBody.ifBlank { post.title }) },
+                    )
+                }
             }
         }
     }
@@ -2058,6 +2599,10 @@ private fun TabletResponseCanvas(
     onDockMemo: ((FfiSpaceDocumentSummary) -> Unit)?,
     onOpenComments: () -> Unit,
     onQuoteInDiscussion: (String) -> Unit,
+    onReactToPost: (String, String) -> Unit = { _, _ -> },
+    onEditPost: (FfiPostItem) -> Unit = {},
+    onSetPostStatus: (String, String) -> Unit = { _, _ -> },
+    onRequestDeletePost: (FfiPostItem) -> Unit = {},
     onOpenLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2081,6 +2626,10 @@ private fun TabletResponseCanvas(
                 onDockMemo = onDockMemo,
                 onOpenComments = onOpenComments,
                 onQuoteInDiscussion = onQuoteInDiscussion,
+                onReactToPost = onReactToPost,
+                onEditPost = onEditPost,
+                onSetPostStatus = onSetPostStatus,
+                onRequestDeletePost = onRequestDeletePost,
                 onOpenLink = onOpenLink,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
@@ -2105,6 +2654,10 @@ private fun PortraitResponseReaderScreen(
     onDockMemo: ((FfiSpaceDocumentSummary) -> Unit)?,
     onOpenComments: () -> Unit,
     onQuoteInDiscussion: (String) -> Unit,
+    onReactToPost: (String, String) -> Unit = { _, _ -> },
+    onEditPost: (FfiPostItem) -> Unit = {},
+    onSetPostStatus: (String, String) -> Unit = { _, _ -> },
+    onRequestDeletePost: (FfiPostItem) -> Unit = {},
     onOpenLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2136,6 +2689,10 @@ private fun PortraitResponseReaderScreen(
                 onDockMemo = onDockMemo,
                 onOpenComments = onOpenComments,
                 onQuoteInDiscussion = onQuoteInDiscussion,
+                onReactToPost = onReactToPost,
+                onEditPost = onEditPost,
+                onSetPostStatus = onSetPostStatus,
+                onRequestDeletePost = onRequestDeletePost,
                 onOpenLink = onOpenLink,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
@@ -2224,6 +2781,10 @@ private fun ResponseContentBody(
     onDockMemo: ((FfiSpaceDocumentSummary) -> Unit)?,
     onOpenComments: () -> Unit,
     onQuoteInDiscussion: (String) -> Unit,
+    onReactToPost: (String, String) -> Unit = { _, _ -> },
+    onEditPost: (FfiPostItem) -> Unit = {},
+    onSetPostStatus: (String, String) -> Unit = { _, _ -> },
+    onRequestDeletePost: (FfiPostItem) -> Unit = {},
     onOpenLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2242,6 +2803,10 @@ private fun ResponseContentBody(
     }
 
     val body = response.description?.takeIf { it.isNotBlank() } ?: response.tagline.orEmpty()
+    val hasRespOverflow = response.can.update ||
+        response.can.delete ||
+        ((response.can.publish || response.can.update) && response.availableEvents.any { mapPostStatusEventLabel(it) != null })
+    var showRespMenu by remember(response.id) { mutableStateOf(false) }
     Box(
         contentAlignment = Alignment.TopCenter,
         modifier = modifier
@@ -2254,11 +2819,69 @@ private fun ResponseContentBody(
                 .widthIn(max = ClarityLayout.textMeasure.dp)
                 .fillMaxWidth(),
         ) {
-            Text(
-                text = response.title,
-                style = type.title,
-                color = colors.textPrimary,
-            )
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = response.title,
+                    style = type.title,
+                    color = colors.textPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (hasRespOverflow) {
+                    Box {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { showRespMenu = true }
+                                .semantics { contentDescription = ClarityStrings.timelineMoreActions },
+                        ) {
+                            ClarityIconView(icon = ClarityIcon.ActionMore, size = 18.dp, tint = colors.textSecondary)
+                        }
+                        DropdownMenu(
+                            expanded = showRespMenu,
+                            onDismissRequest = { showRespMenu = false },
+                            containerColor = colors.surfaceOverlay,
+                        ) {
+                            if (response.can.update) {
+                                DropdownMenuItem(
+                                    text = { Text(ClarityStrings.spacesPostEdit, style = type.bodySmall, color = colors.textPrimary) },
+                                    onClick = {
+                                        showRespMenu = false
+                                        onEditPost(response)
+                                    },
+                                )
+                            }
+                            if (response.can.publish || response.can.update) {
+                                response.availableEvents.forEach { ev ->
+                                    val evLabel = mapPostStatusEventLabel(ev) ?: return@forEach
+                                    DropdownMenuItem(
+                                        text = { Text(evLabel, style = type.bodySmall, color = colors.textPrimary) },
+                                        onClick = {
+                                            showRespMenu = false
+                                            onSetPostStatus(response.id, ev)
+                                        },
+                                    )
+                                }
+                            }
+                            if (response.can.delete) {
+                                HorizontalDivider(color = colors.separator)
+                                DropdownMenuItem(
+                                    text = { Text(ClarityStrings.spacesPostDelete, style = type.bodySmall, color = colors.danger) },
+                                    onClick = {
+                                        showRespMenu = false
+                                        onRequestDeletePost(response)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             response.author?.let { author ->
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2297,6 +2920,10 @@ private fun ResponseContentBody(
                     },
                 )
             }
+            PostReactionsBar(
+                post = response,
+                onReact = { emoji -> onReactToPost(response.id, emoji) },
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ActionPill(
                     icon = ClarityIcon.SpacesQuote,
@@ -2332,6 +2959,7 @@ private fun SpaceOutlineContent(
     onSelectStage: (String?) -> Unit,
     onTogglePin: () -> Unit,
     onJoinSpace: () -> Unit,
+    onOpenApplyForm: () -> Unit = {},
     onOpenVideoMeeting: (String) -> Unit,
     onOpenInBrowser: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -2390,9 +3018,29 @@ private fun SpaceOutlineContent(
             Text(text = desc, style = type.bodySmall, color = colors.textPrimary)
         }
 
-        // Non-member Join action + `wouldJoin` preview notice
+        // Non-member Join / Apply action + `wouldJoin` preview notice + Application pending state
         val isMember = detail.membership.status == FfiSpaceMembershipStatus.MEMBER
-        if (!isMember && (detail.can.join || detail.can.apply)) {
+        val isApplied = detail.membership.status == FfiSpaceMembershipStatus.APPLIED
+        val isInvited = detail.membership.status == FfiSpaceMembershipStatus.INVITED
+        if (isApplied) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(ClarityRadius.r10.dp))
+                    .background(colors.surfaceSelected)
+                    .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(ClarityRadius.r10.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                ClarityIconView(icon = ClarityIcon.ActionCheck, size = 15.dp, tint = colors.accentText)
+                Text(
+                    text = ClarityStrings.spacesApplyPending,
+                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.accentText,
+                )
+            }
+        } else if (!isMember && !isInvited && (detail.can.join || detail.can.apply)) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
@@ -2410,18 +3058,29 @@ private fun SpaceOutlineContent(
                         color = colors.textSecondary,
                     )
                 }
-                Button(
-                    onClick = onJoinSpace,
-                    enabled = !isJoining,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accent,
-                        contentColor = colors.textOnAccent,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = if (detail.can.join) ClarityStrings.spacesJoinSpace else ClarityStrings.spacesApplySpace,
-                    )
+                if (detail.can.join) {
+                    Button(
+                        onClick = onJoinSpace,
+                        enabled = !isJoining,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.textOnAccent,
+                        ),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text(text = ClarityStrings.spacesJoinSpace)
+                    }
+                } else if (detail.can.apply) {
+                    Button(
+                        onClick = onOpenApplyForm,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.textOnAccent,
+                        ),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text(text = ClarityStrings.spacesApplyToJoin)
+                    }
                 }
             }
         }
@@ -2683,6 +3342,12 @@ private fun SpaceWelcomeSheetContent(
         }
         Spacer(Modifier.height(12.dp))
     }
+}
+
+private fun mapPostStatusEventLabel(event: String): String? = when (event.lowercase(java.util.Locale.ROOT)) {
+    "publish" -> ClarityStrings.spacesPostPublish
+    "archive" -> ClarityStrings.spacesPostArchive
+    else -> null
 }
 
 @Composable

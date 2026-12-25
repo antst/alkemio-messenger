@@ -214,6 +214,7 @@ public struct TelegramLongPressOverlay: View {
     }
 
     public var body: some View {
+        let liveItem = store.timeline.first(where: { $0.id == item.id }) ?? item
         ZStack {
             Rectangle()
                 .fill(.ultraThinMaterial)
@@ -221,269 +222,278 @@ public struct TelegramLongPressOverlay: View {
                 .ignoresSafeArea(edges: .vertical)
                 .onTapGesture { onDismiss() }
 
-            VStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
-                // 1. Top 6-emoji quick reaction pill bar + "+" full Rust picker
-                HStack(spacing: 6) {
-                    ForEach(quickEmojis, id: \.self) { emoji in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
+                    // 1. Top 6-emoji quick reaction pill bar + "+" full Rust picker
+                    HStack(spacing: 6) {
+                        ForEach(quickEmojis, id: \.self) { emoji in
+                            Button {
+                                MobileHaptics.light()
+                                onDismiss()
+                                Task { await store.toggleReaction(on: liveItem, emoji: emoji) }
+                            } label: {
+                                Text(emoji)
+                                    .font(.system(size: 24))
+                                    .frame(width: 38, height: 38)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("React with \(emoji)")
+                        }
+
                         Button {
-                            MobileHaptics.light()
                             onDismiss()
-                            Task { await store.toggleReaction(on: item, emoji: emoji) }
+                            onOpenEmojiPicker()
                         } label: {
-                            Text(emoji)
-                                .font(.system(size: 24))
-                                .frame(width: 38, height: 38)
+                            Image(systemName: "plus")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .frame(width: 34, height: 34)
+                                .background(ClarityTokens.Colors.surfaceRaised, in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("React with \(emoji)")
+                        .accessibilityLabel(ClarityStrings.a11yChooseEmoji)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        ClarityTokens.Colors.surfaceOverlay,
+                        in: Capsule(style: .circular)
+                    )
+                    .overlay(
+                        Capsule(style: .circular)
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                    .shadow(
+                        color: ClarityTokens.Elevation.e2.color,
+                        radius: ClarityTokens.Elevation.e2.radius,
+                        x: ClarityTokens.Elevation.e2.x,
+                        y: ClarityTokens.Elevation.e2.y
+                    )
 
-                    Button {
-                        onDismiss()
-                        onOpenEmojiPicker()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                            .frame(width: 34, height: 34)
-                            .background(ClarityTokens.Colors.surfaceRaised, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(ClarityStrings.a11yChooseEmoji)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    ClarityTokens.Colors.surfaceOverlay,
-                    in: Capsule(style: .circular)
-                )
-                .overlay(
-                    Capsule(style: .circular)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                )
-                .shadow(
-                    color: ClarityTokens.Elevation.e2.color,
-                    radius: ClarityTokens.Elevation.e2.radius,
-                    x: ClarityTokens.Elevation.e2.x,
-                    y: ClarityTokens.Elevation.e2.y
-                )
-
-                // 2. Lifted message preview card
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        AvatarView(
-                            monogram: item.senderAvatarMonogram,
-                            colorIndex: item.senderAvatarColorIndex,
-                            avatarMxc: item.senderAvatarMxc,
-                            size: 26,
-                            store: store
-                        )
-                        Text(store.displayName(for: item.senderId, fallback: item.senderName))
-                            .font(ClarityTokens.Typography.rowTitle.font)
-                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        Spacer()
-                        Text(formatMessageTime(item.timestampMs))
-                            .font(ClarityTokens.Typography.badge.font)
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    }
-                    if item.replyToId != nil {
-                        let quoteExcerpt = item.replyQuoteExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let isQuoteReply = quoteExcerpt.map { !$0.isEmpty } ?? false
-                        let resolvedSender = item.replySenderName ?? ClarityStrings.timelineReply
-                        let resolvedPreview: String = {
-                            if let quoteExcerpt, !quoteExcerpt.isEmpty {
-                                return quoteExcerpt
-                            }
-                            return item.replyPreviewSnippet ?? ""
-                        }()
-                        HStack(alignment: .top, spacing: 8) {
-                            Capsule()
-                                .fill(ClarityTokens.Colors.accent)
-                                .frame(width: 2.5)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(resolvedSender)
-                                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                                        .foregroundStyle(ClarityTokens.Colors.accent)
-                                        .lineLimit(1)
-                                    if isQuoteReply {
-                                        Spacer(minLength: 4)
-                                        Text("❞")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(ClarityTokens.Colors.accent.opacity(0.75))
+                    // 2. Lifted message preview card (height-bounded so action rows are always reachable)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            AvatarView(
+                                monogram: liveItem.senderAvatarMonogram,
+                                colorIndex: liveItem.senderAvatarColorIndex,
+                                avatarMxc: liveItem.senderAvatarMxc,
+                                size: 26,
+                                store: store
+                            )
+                            Text(store.displayName(for: liveItem.senderId, fallback: liveItem.senderName))
+                                .font(ClarityTokens.Typography.rowTitle.font)
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            Spacer()
+                            Text(formatMessageTime(liveItem.timestampMs))
+                                .font(ClarityTokens.Typography.badge.font)
+                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                        }
+                        if liveItem.replyToId != nil {
+                            let quoteExcerpt = liveItem.replyQuoteExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let isQuoteReply = quoteExcerpt.map { !$0.isEmpty } ?? false
+                            let resolvedSender = liveItem.replySenderName ?? ClarityStrings.timelineReply
+                            let resolvedPreview: String = {
+                                if let quoteExcerpt, !quoteExcerpt.isEmpty {
+                                    return quoteExcerpt
+                                }
+                                return liveItem.replyPreviewSnippet ?? ""
+                            }()
+                            HStack(alignment: .top, spacing: 8) {
+                                Capsule()
+                                    .fill(ClarityTokens.Colors.accent)
+                                    .frame(width: 2.5)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(resolvedSender)
+                                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                            .foregroundStyle(ClarityTokens.Colors.accent)
+                                            .lineLimit(1)
+                                        if isQuoteReply {
+                                            Spacer(minLength: 4)
+                                            Text("❞")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(ClarityTokens.Colors.accent.opacity(0.75))
+                                        }
+                                    }
+                                    if !resolvedPreview.isEmpty {
+                                        Text(resolvedPreview)
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                            .lineLimit(isQuoteReply ? 3 : 1)
+                                            .multilineTextAlignment(.leading)
                                     }
                                 }
-                                if !resolvedPreview.isEmpty {
-                                    Text(resolvedPreview)
-                                        .font(ClarityTokens.Typography.caption.font)
-                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                        .lineLimit(isQuoteReply ? 3 : 1)
-                                        .multilineTextAlignment(.leading)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 5)
+                            .padding(.horizontal, 8)
+                            .background(
+                                ClarityTokens.Colors.accent.opacity(0.08),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                        }
+                        #if os(iOS)
+                        let displayBody = liveItem.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !displayBody.isEmpty {
+                            MobileSelectableMessageTextView(
+                                text: liveItem.bodyPlain,
+                                fontSize: ClarityTokens.Typography.body.size,
+                                selectedText: $selectedExcerpt
+                            )
+                        } else {
+                            let effectiveDisplayBlocks = liveItem.displayRichBlocks.isEmpty ? liveItem.richBlocks : liveItem.displayRichBlocks
+                            RichMessageView(
+                                blocks: effectiveDisplayBlocks,
+                                fallbackPlain: liveItem.bodyPlain,
+                                fontSize: ClarityTokens.Typography.body.size
+                            )
+                        }
+                        #else
+                        let effectiveDisplayBlocks = liveItem.displayRichBlocks.isEmpty ? liveItem.richBlocks : liveItem.displayRichBlocks
+                        RichMessageView(
+                            blocks: effectiveDisplayBlocks,
+                            fallbackPlain: liveItem.bodyPlain,
+                            fontSize: ClarityTokens.Typography.body.size
+                        )
+                        #endif
+                    }
+                    .padding(ClarityTokens.Space.s12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        ClarityTokens.Colors.surfaceCanvas,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                            .strokeBorder(ClarityTokens.Colors.accent.opacity(0.35), lineWidth: 1)
+                    )
+                    .shadow(
+                        color: ClarityTokens.Elevation.e2.color,
+                        radius: ClarityTokens.Elevation.e2.radius,
+                        x: ClarityTokens.Elevation.e2.x,
+                        y: ClarityTokens.Elevation.e2.y
+                    )
+
+                    // 3. Action list card below
+                    let seenReaders = store.messageReaders(for: liveItem)
+                    VStack(spacing: 0) {
+                        if !seenReaders.isEmpty {
+                            Button {
+                                MobileHaptics.light()
+                                onDismiss()
+                                onOpenReadBySheet?(seenReaders)
+                            } label: {
+                                SeenBySummaryRowView(readers: seenReaders, store: store)
+                                    .padding(.horizontal, ClarityTokens.Space.s16)
+                                    .frame(height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            actionDivider
+                        }
+                        actionRow(icon: .messageReply, title: ClarityStrings.timelineReply) {
+                            store.beginReply(to: liveItem)
+                            onDismiss()
+                        }
+                        if !liveItem.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let quotePayload = selectedExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let hasSelection = quotePayload.map { !$0.isEmpty } ?? false
+                            actionDivider
+                            actionRow(
+                                icon: .messageReply,
+                                title: hasSelection ? "Quote Selection" : "Quote"
+                            ) {
+                                store.beginQuotedReply(
+                                    to: liveItem,
+                                    quote: hasSelection ? quotePayload! : liveItem.bodyPlain
+                                )
+                                onDismiss()
+                            }
+                        }
+                        actionDivider
+                        actionRow(icon: .messageThread, title: ClarityStrings.composerPlaceholderThread) {
+                            store.openThread(rootMessageId: liveItem.threadRootId ?? liveItem.id)
+                            onDismiss()
+                        }
+                        actionDivider
+                        let copyPayload = selectedExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasCopySelection = copyPayload.map { !$0.isEmpty } ?? false
+                        actionRow(
+                            icon: .messageCopy,
+                            title: hasCopySelection ? "Copy Selection" : ClarityStrings.timelineCopyMessage
+                        ) {
+                            let textToCopy = hasCopySelection ? copyPayload! : liveItem.bodyPlain
+                            #if os(iOS)
+                            UIPasteboard.general.string = textToCopy
+                            #elseif os(macOS)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(textToCopy, forType: .string)
+                            #endif
+                            onDismiss()
+                        }
+                        if liveItem.sendState == .sent {
+                            actionDivider
+                            actionRow(icon: .messageForward, title: ClarityStrings.timelineForwardMessage) {
+                                store.forwardMessageTarget = liveItem
+                                onDismiss()
+                            }
+                        }
+                        if !liveItem.reactions.isEmpty {
+                            actionDivider
+                            actionRow(icon: .composerEmoji, title: ClarityStrings.timelineViewReactions) {
+                                onDismiss()
+                                onOpenReactionsSheet()
+                            }
+                        }
+                        if MessengerStore.canEditMessage(liveItem, myActorId: store.myActorId) {
+                            actionDivider
+                            actionRow(icon: .messageEdit, title: ClarityStrings.timelineEditMessage) {
+                                store.beginEdit(item: liveItem)
+                                onDismiss()
+                            }
+                        }
+                        if MessengerStore.canDeleteMessage(liveItem, myActorId: store.myActorId) {
+                            actionDivider
+                            actionRow(
+                                icon: .messageDelete,
+                                title: ClarityStrings.timelineDeleteMessage,
+                                isDestructive: true
+                            ) {
+                                onDismiss()
+                                if let onRequestDelete {
+                                    onRequestDelete(liveItem)
+                                } else {
+                                    Task { await store.redact(item: liveItem) }
                                 }
                             }
                         }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.vertical, 5)
-                        .padding(.horizontal, 8)
-                        .background(
-                            ClarityTokens.Colors.accent.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
                     }
-                    #if os(iOS)
-                    let displayBody = item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !displayBody.isEmpty {
-                        MobileSelectableMessageTextView(
-                            text: item.bodyPlain,
-                            fontSize: ClarityTokens.Typography.body.size,
-                            selectedText: $selectedExcerpt
-                        )
-                    } else {
-                        let effectiveDisplayBlocks = item.displayRichBlocks.isEmpty ? item.richBlocks : item.displayRichBlocks
-                        RichMessageView(
-                            blocks: effectiveDisplayBlocks,
-                            fallbackPlain: item.bodyPlain,
-                            fontSize: ClarityTokens.Typography.body.size
-                        )
-                    }
-                    #else
-                    let effectiveDisplayBlocks = item.displayRichBlocks.isEmpty ? item.richBlocks : item.displayRichBlocks
-                    RichMessageView(
-                        blocks: effectiveDisplayBlocks,
-                        fallbackPlain: item.bodyPlain,
-                        fontSize: ClarityTokens.Typography.body.size
+                    .frame(width: 248)
+                    .background(
+                        ClarityTokens.Colors.surfaceOverlay,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
                     )
-                    #endif
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                    .shadow(
+                        color: ClarityTokens.Elevation.e2.color,
+                        radius: ClarityTokens.Elevation.e2.radius,
+                        x: ClarityTokens.Elevation.e2.x,
+                        y: ClarityTokens.Elevation.e2.y
+                    )
                 }
-                .padding(ClarityTokens.Space.s12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: 560, alignment: .leading)
+                .padding(.horizontal, ClarityTokens.Space.s16)
+                .padding(.vertical, ClarityTokens.Space.s24)
+                .frame(maxWidth: .infinity)
                 .background(
-                    ClarityTokens.Colors.surfaceCanvas,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.accent.opacity(0.35), lineWidth: 1)
-                )
-                .shadow(
-                    color: ClarityTokens.Elevation.e2.color,
-                    radius: ClarityTokens.Elevation.e2.radius,
-                    x: ClarityTokens.Elevation.e2.x,
-                    y: ClarityTokens.Elevation.e2.y
-                )
-
-                // 3. Action list card below
-                let seenReaders = store.messageReaders(for: item)
-                VStack(spacing: 0) {
-                    if !seenReaders.isEmpty {
-                        Button {
-                            MobileHaptics.light()
-                            onDismiss()
-                            onOpenReadBySheet?(seenReaders)
-                        } label: {
-                            SeenBySummaryRowView(readers: seenReaders, store: store)
-                                .padding(.horizontal, ClarityTokens.Space.s16)
-                                .frame(height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        actionDivider
-                    }
-                    actionRow(icon: .messageReply, title: ClarityStrings.timelineReply) {
-                        store.beginReply(to: item)
-                        onDismiss()
-                    }
-                    if !item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        let quotePayload = selectedExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let hasSelection = quotePayload.map { !$0.isEmpty } ?? false
-                        actionDivider
-                        actionRow(
-                            icon: .messageReply,
-                            title: hasSelection ? "Quote Selection" : "Quote"
-                        ) {
-                            store.beginQuotedReply(
-                                to: item,
-                                quote: hasSelection ? quotePayload! : item.bodyPlain
-                            )
-                            onDismiss()
-                        }
-                    }
-                    actionDivider
-                    actionRow(icon: .messageThread, title: ClarityStrings.composerPlaceholderThread) {
-                        store.openThread(rootMessageId: item.threadRootId ?? item.id)
-                        onDismiss()
-                    }
-                    actionDivider
-                    let copyPayload = selectedExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let hasCopySelection = copyPayload.map { !$0.isEmpty } ?? false
-                    actionRow(
-                        icon: .messageCopy,
-                        title: hasCopySelection ? "Copy Selection" : ClarityStrings.timelineCopyMessage
-                    ) {
-                        let textToCopy = hasCopySelection ? copyPayload! : item.bodyPlain
-                        #if os(iOS)
-                        UIPasteboard.general.string = textToCopy
-                        #elseif os(macOS)
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(textToCopy, forType: .string)
-                        #endif
-                        onDismiss()
-                    }
-                    if item.sendState == .sent {
-                        actionDivider
-                        actionRow(icon: .messageForward, title: ClarityStrings.timelineForwardMessage) {
-                            store.forwardMessageTarget = item
-                            onDismiss()
-                        }
-                    }
-                    if !item.reactions.isEmpty {
-                        actionDivider
-                        actionRow(icon: .composerEmoji, title: ClarityStrings.timelineViewReactions) {
-                            onDismiss()
-                            onOpenReactionsSheet()
-                        }
-                    }
-                    if MessengerStore.canEditMessage(item, myActorId: store.myActorId) {
-                        actionDivider
-                        actionRow(icon: .messageEdit, title: ClarityStrings.timelineEditMessage) {
-                            store.beginEdit(item: item)
-                            onDismiss()
-                        }
-                    }
-                    if MessengerStore.canDeleteMessage(item, myActorId: store.myActorId) {
-                        actionDivider
-                        actionRow(
-                            icon: .messageDelete,
-                            title: ClarityStrings.timelineDeleteMessage,
-                            isDestructive: true
-                        ) {
-                            onDismiss()
-                            if let onRequestDelete {
-                                onRequestDelete(item)
-                            } else {
-                                Task { await store.redact(item: item) }
-                            }
-                        }
-                    }
-                }
-                .frame(width: 248)
-                .background(
-                    ClarityTokens.Colors.surfaceOverlay,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                )
-                .shadow(
-                    color: ClarityTokens.Elevation.e2.color,
-                    radius: ClarityTokens.Elevation.e2.radius,
-                    x: ClarityTokens.Elevation.e2.x,
-                    y: ClarityTokens.Elevation.e2.y
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { onDismiss() }
                 )
             }
-            .frame(maxWidth: 560, alignment: .leading)
-            .padding(.horizontal, ClarityTokens.Space.s16)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(ClarityStrings.a11yMessageActions)

@@ -23,6 +23,9 @@ Rectangle {
     property var onCloseRequested: null
     property var signalOwner: null
     property bool acceptMainWorkbenchQuotes: false
+    property bool watchVisible: false
+    property bool isWatched: false
+    property var onToggleWatch: null
     signal linkClicked(string url)
 
     // Parse leading `> ...` quote lines into structured PlainText quote + body (zero HTML injection!)
@@ -171,6 +174,17 @@ Rectangle {
                     font.pixelSize: ClarityTokens.fontSize_rowTitle
                     font.weight: ClarityTokens.fontWeight_rowTitle
                     elide: Text.ElideRight
+                }
+
+                ClarityButton {
+                    objectName: "spaceDiscussionWatchBtn"
+                    visible: root.watchVisible && root.roomId.length > 0
+                    variant: "secondary"
+                    active: root.isWatched
+                    implicitHeight: 28
+                    iconSource: ClarityIcons.navActivity
+                    text: root.isWatched ? ClarityStrings.spacesRoomWatching : ClarityStrings.spacesRoomWatch
+                    onClicked: if (typeof root.onToggleWatch === "function") root.onToggleWatch()
                 }
 
                 ClarityButton {
@@ -443,7 +457,7 @@ Rectangle {
                     objectName: "spaceDiscussionInput"
                     Layout.fillWidth: true
                     Layout.preferredHeight: 36
-                    placeholderText: ClarityStrings.spacesComments + "…"
+                    placeholderText: ClarityStrings.spacesWriteCommentPlaceholder
                     color: ClarityTokens.textPrimary
                     placeholderTextColor: ClarityTokens.textSecondary
                     font.pixelSize: ClarityTokens.fontSize_bodySmall

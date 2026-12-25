@@ -215,6 +215,45 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QObject *dockedMemoController READ dockedMemoController NOTIFY dockedMemoChanged)
     Q_PROPERTY(bool hasDockedMemo READ hasDockedMemo NOTIFY dockedMemoChanged)
 
+    // WP-M7-2: Drafts, Composer, Watch, Search, Apply, Forum & Live Updates
+    Q_PROPERTY(QVariantList spaceDrafts READ spaceDrafts NOTIFY spaceDraftsChanged)
+    Q_PROPERTY(bool postComposerOpen READ postComposerOpen NOTIFY postComposerChanged)
+    Q_PROPERTY(QVariantMap postComposerDraft READ postComposerDraft NOTIFY postComposerChanged)
+    Q_PROPERTY(bool postComposerIsEdit READ postComposerIsEdit NOTIFY postComposerChanged)
+    Q_PROPERTY(bool postComposerPublishing READ postComposerPublishing NOTIFY postComposerChanged)
+    Q_PROPERTY(QString postComposerError READ postComposerError NOTIFY postComposerChanged)
+    Q_PROPERTY(bool postComposerDraftSaved READ postComposerDraftSaved NOTIFY postComposerChanged)
+
+    Q_PROPERTY(bool spaceUpdatesRoomWatched READ spaceUpdatesRoomWatched NOTIFY watchedRoomsChanged)
+    Q_PROPERTY(bool spaceDiscussionRoomWatched READ spaceDiscussionRoomWatched NOTIFY watchedRoomsChanged)
+
+    Q_PROPERTY(bool spaceSearchOpen READ spaceSearchOpen NOTIFY spaceSearchChanged)
+    Q_PROPERTY(QString spaceSearchQuery READ spaceSearchQuery NOTIFY spaceSearchChanged)
+    Q_PROPERTY(QString spaceSearchScope READ spaceSearchScope NOTIFY spaceSearchChanged)
+    Q_PROPERTY(QString spaceSearchCategory READ spaceSearchCategory NOTIFY spaceSearchChanged)
+    Q_PROPERTY(QVariantList spaceSearchBuckets READ spaceSearchBuckets NOTIFY spaceSearchChanged)
+    Q_PROPERTY(bool spaceSearchLoading READ spaceSearchLoading NOTIFY spaceSearchChanged)
+    Q_PROPERTY(bool spaceSearchHasMore READ spaceSearchHasMore NOTIFY spaceSearchChanged)
+    Q_PROPERTY(bool spaceSearchHasSearched READ spaceSearchHasSearched NOTIFY spaceSearchChanged)
+    Q_PROPERTY(QString spaceSearchError READ spaceSearchError NOTIFY spaceSearchChanged)
+
+    Q_PROPERTY(bool spaceApplyDialogOpen READ spaceApplyDialogOpen NOTIFY spaceApplyChanged)
+    Q_PROPERTY(QString spaceApplySpaceId READ spaceApplySpaceId NOTIFY spaceApplyChanged)
+    Q_PROPERTY(QString spaceApplySpaceName READ spaceApplySpaceName NOTIFY spaceApplyChanged)
+    Q_PROPERTY(QVariantMap spaceApplyForm READ spaceApplyForm NOTIFY spaceApplyChanged)
+    Q_PROPERTY(bool spaceApplySubmitting READ spaceApplySubmitting NOTIFY spaceApplyChanged)
+    Q_PROPERTY(QString spaceApplyError READ spaceApplyError NOTIFY spaceApplyChanged)
+
+    Q_PROPERTY(bool forumAvailable READ forumAvailable NOTIFY forumChanged)
+    Q_PROPERTY(bool forumActive READ forumActive NOTIFY forumChanged)
+    Q_PROPERTY(QString forumId READ forumId NOTIFY forumChanged)
+    Q_PROPERTY(QVariantList forumCategories READ forumCategories NOTIFY forumChanged)
+    Q_PROPERTY(QString activeForumCategoryId READ activeForumCategoryId NOTIFY forumChanged)
+    Q_PROPERTY(QVariantMap activeForumCategory READ activeForumCategory NOTIFY forumChanged)
+    Q_PROPERTY(QVariantList activeForumPosts READ activeForumPosts NOTIFY forumChanged)
+
+    Q_PROPERTY(bool spaceLiveUpdatedVisible READ spaceLiveUpdatedVisible NOTIFY spaceLiveUpdatedChanged)
+
 public:
     static constexpr auto kDefaultServerUrl = "https://alkem.io";
     // Bounded avatar upload cap (20 MiB) checked off the GUI thread before reading file bytes.
@@ -700,6 +739,95 @@ public:
     Q_INVOKABLE void seedActivityStillOpenForDemo();
     Q_INVOKABLE void seedActivityOfficeAndPdfForDemo();
     Q_INVOKABLE void seedGroupedActivityRepliesForDemo();
+    Q_INVOKABLE void seedDraftsForDemo();
+
+    // WP-M7-2 getters & Q_INVOKABLEs
+    QVariantList spaceDrafts() const { return m_spaceDrafts; }
+    bool postComposerOpen() const { return m_postComposerOpen; }
+    QVariantMap postComposerDraft() const { return m_postComposerDraft; }
+    bool postComposerIsEdit() const { return m_postComposerIsEdit; }
+    bool postComposerPublishing() const { return m_postComposerPublishing; }
+    QString postComposerError() const { return m_postComposerError; }
+    bool postComposerDraftSaved() const { return m_postComposerDraftSaved; }
+
+    bool spaceUpdatesRoomWatched() const;
+    bool spaceDiscussionRoomWatched() const;
+
+    bool spaceSearchOpen() const { return m_spaceSearchOpen; }
+    QString spaceSearchQuery() const { return m_spaceSearchQuery; }
+    QString spaceSearchScope() const { return m_spaceSearchScope; }
+    QString spaceSearchCategory() const { return m_spaceSearchCategory; }
+    QVariantList spaceSearchBuckets() const { return m_spaceSearchBuckets; }
+    bool spaceSearchLoading() const { return m_spaceSearchLoading; }
+    bool spaceSearchHasMore() const { return m_spaceSearchHasMore; }
+    bool spaceSearchHasSearched() const { return m_spaceSearchHasSearched; }
+    QString spaceSearchError() const { return m_spaceSearchError; }
+
+    bool spaceApplyDialogOpen() const { return m_spaceApplyDialogOpen; }
+    QString spaceApplySpaceId() const { return m_spaceApplySpaceId; }
+    QString spaceApplySpaceName() const { return m_spaceApplySpaceName; }
+    QVariantMap spaceApplyForm() const { return m_spaceApplyForm; }
+    bool spaceApplySubmitting() const { return m_spaceApplySubmitting; }
+    QString spaceApplyError() const { return m_spaceApplyError; }
+
+    bool forumAvailable() const { return m_forumAvailable; }
+    bool forumActive() const { return m_forumActive; }
+    QString forumId() const { return m_forumId; }
+    QVariantList forumCategories() const { return m_forumCategories; }
+    QString activeForumCategoryId() const { return m_activeForumCategoryId; }
+    QVariantMap activeForumCategory() const;
+    QVariantList activeForumPosts() const;
+
+    bool spaceLiveUpdatedVisible() const { return m_spaceLiveUpdatedVisible; }
+
+    Q_INVOKABLE void refreshSpaceDrafts(const QString &spaceId = QString());
+    Q_INVOKABLE void openNewPostComposer(const QString &kind = QStringLiteral("text"),
+                                         const QString &spaceId = QString(),
+                                         const QString &stageId = QString());
+    Q_INVOKABLE void openNewResponseComposer(const QString &parentPostId,
+                                             const QString &kind = QStringLiteral("text"));
+    Q_INVOKABLE void openNewForumDiscussionComposer(const QString &categoryId = QString());
+    Q_INVOKABLE void openDraftInComposer(const QString &draftId);
+    Q_INVOKABLE void openEditPostComposer(const QString &postId);
+    Q_INVOKABLE void closePostComposer();
+    Q_INVOKABLE void savePostComposerDraft(const QVariantMap &fields);
+    Q_INVOKABLE void publishPostComposerDraft(const QVariantMap &fields);
+    Q_INVOKABLE void publishSavedDraft(const QString &draftId);
+    Q_INVOKABLE void discardPostDraft(const QString &draftId);
+    Q_INVOKABLE void createStandaloneDocument(const QString &docType,
+                                              const QString &title,
+                                              const QString &parentId = QString());
+    Q_INVOKABLE void submitEditPost(const QVariantMap &fields);
+    Q_INVOKABLE void setPostStatus(const QString &postId,
+                                   const QString &event,
+                                   int notifyMode = -1);
+    Q_INVOKABLE void deletePost(const QString &postId);
+
+    Q_INVOKABLE void reactToPost(const QString &postId, const QString &emoji);
+
+    Q_INVOKABLE bool isRoomWatched(const QString &roomId) const;
+    Q_INVOKABLE void toggleRoomWatched(const QString &roomId,
+                                       const QString &spaceId,
+                                       const QString &roomKind,
+                                       const QString &title);
+
+    Q_INVOKABLE void openSpaceSearch(const QString &initialScope = QString());
+    Q_INVOKABLE void closeSpaceSearch();
+    Q_INVOKABLE void runSpaceSearch(const QString &terms,
+                                    const QString &scope = QString(),
+                                    const QString &category = QString(),
+                                    bool loadMore = false);
+    Q_INVOKABLE void openSpaceSearchHit(const QVariantMap &hit);
+
+    Q_INVOKABLE void openSpaceApplyDialog(const QString &spaceId = QString());
+    Q_INVOKABLE void closeSpaceApplyDialog();
+    Q_INVOKABLE void submitSpaceApplication(const QString &spaceId, const QVariantList &answers);
+
+    Q_INVOKABLE void refreshPlatformForum();
+    Q_INVOKABLE void openPlatformForum(const QString &categoryId = QString());
+    Q_INVOKABLE void selectForumCategory(const QString &categoryId);
+    Q_INVOKABLE void closePlatformForum();
+    Q_INVOKABLE bool postNeedsUserAttention(const QVariantMap &post) const;
 
 signals:
     void authStateChanged();
@@ -762,6 +890,15 @@ signals:
     void activityOpenPollsChanged();
     void dockedMemoChanged();
 
+    // WP-M7-2 signals
+    void spaceDraftsChanged();
+    void postComposerChanged();
+    void watchedRoomsChanged();
+    void spaceSearchChanged();
+    void spaceApplyChanged();
+    void forumChanged();
+    void spaceLiveUpdatedChanged();
+
 private:
     void setAuthState(const QString &state);
     void maybeMarkActiveRoomRead();
@@ -788,6 +925,13 @@ private:
     void loadCachedSpaces();
     void rebuildPinnedSpaces();
     void rebuildSpaceNeedsYouAndWorkingList();
+    void hydrateOpenedActivityItemIds();
+    void hydrateRoomWatchedState(const QString &roomId);
+    void refreshWatchedSpaceRooms(const QString &spaceId);
+    void syncSpaceLiveContext();
+    void handleSpaceLiveEvent(const QString &eventJson, bool refreshAll);
+    void applyUpdatedPostLocally(const QVariantMap &updatedPost);
+    void flashSpaceLiveUpdatedBanner();
     void syncSpaceNameLookupToNotifications();
     void refreshContinueWorking();
     void fetchActiveSpaceDetail(const QString &spaceId);
@@ -1013,6 +1157,59 @@ private:
     QString m_dockedMemoOwnerTitle;
     int m_dockedMemoDiscussionCount = 0;
     MemoDocumentController *m_dockedMemoController = nullptr;
+
+    // WP-M7-2 state
+    QVariantList m_spaceDrafts;
+    bool m_postComposerOpen = false;
+    QVariantMap m_postComposerDraft;
+    bool m_postComposerIsEdit = false;
+    QString m_postComposerEditPostId;
+    bool m_postComposerPublishing = false;
+    QString m_postComposerError;
+    bool m_postComposerDraftSaved = false;
+
+    QSet<QString> m_watchedRoomIds;
+
+    bool m_spaceSearchOpen = false;
+    QString m_spaceSearchQuery;
+    QString m_spaceSearchScope = QStringLiteral("space");
+    QString m_spaceSearchCategory;
+    QVariantList m_spaceSearchBuckets;
+    QVariantMap m_spaceSearchCursors;
+    bool m_spaceSearchLoading = false;
+    bool m_spaceSearchHasMore = false;
+    bool m_spaceSearchHasSearched = false;
+    QString m_spaceSearchError;
+    QStringList m_spaceSearchSnapTerms;
+    QString m_spaceSearchSnapScopeId;
+    QString m_spaceSearchSnapStageId;
+    QString m_spaceSearchSnapCategory;
+    std::uint64_t m_spaceSearchGen = 0;
+
+    bool m_spaceApplyDialogOpen = false;
+    QString m_spaceApplySpaceId;
+    QString m_spaceApplySpaceName;
+    QVariantMap m_spaceApplyForm;
+    bool m_spaceApplySubmitting = false;
+    QString m_spaceApplyError;
+
+    bool m_forumAvailable = false;
+    bool m_forumActive = false;
+    QString m_forumId;
+    QVariantList m_forumCategories;
+    QString m_activeForumCategoryId;
+    QString m_savedSpacePostIdBeforeForum;
+    QVariantMap m_savedSpacePostDetailBeforeForum;
+    bool m_savedSpaceReviewModeBeforeForum = false;
+    QString m_savedSpaceResponseIdBeforeForum;
+    QVariantMap m_savedSpaceResponseDetailBeforeForum;
+    QVariantList m_savedSpacePostResponsesBeforeForum;
+
+    bool m_spaceLiveUpdatedVisible = false;
+    QTimer m_spaceLiveUpdatedTimer;
+    QString m_lastLiveSpaceId;
+    QString m_lastLivePostId;
+    QString m_lastLiveForumId;
 };
 
 } // namespace alkemio::bridge

@@ -21,9 +21,19 @@ Rectangle {
 
     readonly property string activeLensId: (appController && appController.activeSpaceLensId) ? appController.activeSpaceLensId : ""
     readonly property bool hasActiveLens: activeLensId.length > 0
-    readonly property bool showSwitcher: !hasActiveLens || Boolean(appController && appController.spacesSwitcherOpen)
+    readonly property bool isForumActive: Boolean(appController && appController.forumActive)
+    readonly property bool forumAvailable: Boolean(appController && appController.forumAvailable)
+    readonly property bool showSwitcher: !isForumActive && (!hasActiveLens || Boolean(appController && appController.spacesSwitcherOpen))
     readonly property var detail: (appController && appController.activeSpaceDetail) ? appController.activeSpaceDetail : ({})
     readonly property var summary: (detail && detail.summary) ? detail.summary : ({})
+    readonly property var spaceCan: (detail && detail.can) ? detail.can : ({})
+    readonly property bool canCreatePost: Boolean(spaceCan && spaceCan.create_post)
+    readonly property bool canCreateDocument: Boolean(spaceCan && spaceCan.create_document)
+    readonly property var spaceDrafts: (appController && appController.spaceDrafts) ? appController.spaceDrafts : []
+    readonly property var forumCategories: (appController && appController.forumCategories) ? appController.forumCategories : []
+    readonly property string activeForumCategoryId: (appController && appController.activeForumCategoryId) ? String(appController.activeForumCategoryId) : ""
+    readonly property var activeForumCategory: (appController && appController.activeForumCategory) ? appController.activeForumCategory : ({})
+    readonly property var activeForumPosts: (appController && appController.activeForumPosts) ? appController.activeForumPosts : []
     readonly property string activeSpaceName: summary.display_name ? String(summary.display_name) : ""
     readonly property string currentScope: (appController && appController.spaceScope) ? appController.spaceScope : "all"
     readonly property string activeStageId: (appController && appController.activeSpaceStageId) ? appController.activeSpaceStageId : ""
@@ -257,6 +267,7 @@ Rectangle {
             Layout.preferredHeight: ClarityTokens.layout_headerHeight
 
             // Switcher Header (cold launch OR sidebar-only Switcher toggled while a Space is active)
+            // Switcher Header (`Spaces` + Search + Close)
             RowLayout {
                 visible: root.showSwitcher
                 anchors.fill: parent
@@ -274,6 +285,18 @@ Rectangle {
                     elide: Text.ElideRight
                 }
 
+                ClarityButton {
+                    objectName: "spacesSwitcherSearchBtn"
+                    variant: "icon"
+                    implicitWidth: 28
+                    implicitHeight: 28
+                    iconSource: ClarityIcons.actionSearch
+                    accessibleLabel: ClarityStrings.chatlistSearchPlaceholder
+                    ToolTip.visible: hovered
+                    ToolTip.text: ClarityStrings.spacesSearchAllPlaceholder
+                    onClicked: if (root.appController) root.appController.openSpaceSearch("all")
+                }
+
                 // When toggled over an active Space, allow returning cleanly to the Space's working list
                 ClarityButton {
                     objectName: "spacesCloseSwitcherBtn"
@@ -283,27 +306,88 @@ Rectangle {
                     implicitHeight: 28
                     iconSource: ClarityIcons.actionClose
                     accessibleLabel: ClarityStrings.inspectorClose
-                    ToolTip.visible: hovered
-                    ToolTip.text: root.activeSpaceName
                     onClicked: if (root.appController && typeof root.appController.closeSpacesSidebarSwitcher === "function") {
                         root.appController.closeSpacesSidebarSwitcher()
+                    }
+
+                    ToolTip {
+                        id: closeSwitcherToolTip
+                        objectName: "spacesCloseSwitcherToolTip"
+                        visible: parent.hovered && text.length > 0
+                        text: root.activeSpaceName
+                        padding: ClarityTokens.space_s8
+                        contentItem: Text {
+                            textFormat: Text.PlainText
+                            text: closeSwitcherToolTip.text
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                        }
+                        background: Rectangle {
+                            radius: ClarityTokens.radius_r6
+                            color: ClarityTokens.surfaceRaised
+                            border.width: 1
+                            border.color: ClarityTokens.separator
+                        }
                     }
                 }
             }
 
-            // Active Space Lens Header (`‹` opens sidebar-only Switcher; `<Space Name> ⌄` opens Outline)
+            // Platform Forum Header (`‹ Forum` + `+ New discussion`)
             RowLayout {
-                visible: !root.showSwitcher
+                visible: root.isForumActive
                 anchors.fill: parent
                 anchors.leftMargin: ClarityTokens.space_s8
                 anchors.rightMargin: ClarityTokens.space_s8
                 spacing: ClarityTokens.space_s4
 
                 ClarityButton {
-                    objectName: "spacesClearLensBtn"
+                    objectName: "spacesForumBackBtn"
                     variant: "icon"
                     implicitWidth: 30
                     implicitHeight: 30
+                    iconSource: ClarityIcons.actionChevronLeft
+                    accessibleLabel: ClarityStrings.spacesTitle
+                    onClicked: if (root.appController) root.appController.closePlatformForum()
+                }
+
+                Text {
+                    objectName: "spacesForumHeaderTitle"
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.spacesForumTitle
+                    color: ClarityTokens.textPrimary
+                    font.pixelSize: ClarityTokens.fontSize_rowTitle
+                    font.weight: ClarityTokens.fontWeight_title
+                    elide: Text.ElideRight
+                }
+
+                ClarityButton {
+                    objectName: "spacesForumNewDiscussionBtn"
+                    visible: Boolean(root.activeForumCategory && root.activeForumCategory.can_create_post)
+                    variant: "icon"
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    iconSource: ClarityIcons.actionPlus
+                    accessibleLabel: ClarityStrings.spacesForumNewDiscussion
+                    ToolTip.visible: hovered
+                    ToolTip.text: ClarityStrings.spacesForumNewDiscussion
+                    onClicked: if (root.appController) root.appController.openNewForumDiscussionComposer(root.activeForumCategoryId)
+                }
+            }
+
+            // Active Space Lens Header (`‹` Switcher; `<Space Name> ⌄` Outline; `+` Create; Search; Outline)
+            RowLayout {
+                visible: !root.showSwitcher && !root.isForumActive
+                anchors.fill: parent
+                anchors.leftMargin: ClarityTokens.space_s8
+                anchors.rightMargin: ClarityTokens.space_s8
+                spacing: ClarityTokens.space_s2
+
+                ClarityButton {
+                    objectName: "spacesClearLensBtn"
+                    variant: "icon"
+                    implicitWidth: 28
+                    implicitHeight: 28
                     iconSource: ClarityIcons.actionChevronLeft
                     accessibleLabel: ClarityStrings.spacesTitle
                     ToolTip.visible: hovered
@@ -331,7 +415,7 @@ Rectangle {
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: ClarityTokens.space_s8
-                        anchors.rightMargin: ClarityTokens.space_s8
+                        anchors.rightMargin: ClarityTokens.space_s4
                         spacing: ClarityTokens.space_s4
 
                         Text {
@@ -358,11 +442,124 @@ Rectangle {
                     }
                 }
 
+                // `+` Quick-create menu (`WP-M7-2`)
+                ClarityButton {
+                    id: quickCreateBtn
+                    objectName: "spacesQuickCreateBtn"
+                    visible: root.canCreatePost || root.canCreateDocument
+                    variant: "icon"
+                    implicitWidth: 28
+                    implicitHeight: 28
+                    iconSource: ClarityIcons.actionPlus
+                    accessibleLabel: ClarityStrings.spacesQuickCreate
+                    ToolTip.visible: hovered
+                    ToolTip.text: ClarityStrings.spacesQuickCreate
+                    onClicked: quickCreateMenu.open()
+
+                    Menu {
+                        id: quickCreateMenu
+                        objectName: "spacesQuickCreateMenu"
+                        y: quickCreateBtn.height + 4
+
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateTextPost
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("text")
+                        }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateLinkPost
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("link")
+                        }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateMemo
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("memo")
+                        }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateWhiteboard
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("whiteboard")
+                        }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateOfficeDoc
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("office_text")
+                        }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateOfficeSheet
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("office_sheet")
+                        }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateOfficeSlides
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("office_slides")
+                        }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.officeTypeDrawing
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("office_drawing")
+                        }
+                        MenuItem {
+                            visible: root.canCreateDocument && !root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateMemo
+                            onTriggered: if (root.appController) root.appController.createStandaloneDocument("memo", ClarityStrings.spacesCreateMemo)
+                        }
+                        MenuItem {
+                            visible: root.canCreateDocument && !root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateWhiteboard
+                            onTriggered: if (root.appController) root.appController.createStandaloneDocument("whiteboard", ClarityStrings.spacesCreateWhiteboard)
+                        }
+                    }
+                }
+
+                // Scoped Space search trigger (`WP-M7-2`)
+                ClarityButton {
+                    objectName: "spacesLensSearchBtn"
+                    variant: "icon"
+                    implicitWidth: 28
+                    implicitHeight: 28
+                    iconSource: ClarityIcons.actionSearch
+                    accessibleLabel: ClarityStrings.chatlistSearchPlaceholder
+                    onClicked: if (root.appController) root.appController.openSpaceSearch("space")
+
+                    ToolTip {
+                        id: lensSearchToolTip
+                        objectName: "spacesLensSearchToolTip"
+                        visible: parent.hovered && text.length > 0
+                        text: ClarityStrings.format(ClarityStrings.spacesSearchPlaceholder, { space: root.activeSpaceName })
+                        padding: ClarityTokens.space_s8
+                        contentItem: Text {
+                            textFormat: Text.PlainText
+                            text: lensSearchToolTip.text
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                        }
+                        background: Rectangle {
+                            radius: ClarityTokens.radius_r6
+                            color: ClarityTokens.surfaceRaised
+                            border.width: 1
+                            border.color: ClarityTokens.separator
+                        }
+                    }
+                }
+
                 ClarityButton {
                     objectName: "spacesHeaderOutlineBtn"
                     variant: "icon"
-                    implicitWidth: 30
-                    implicitHeight: 30
+                    implicitWidth: 28
+                    implicitHeight: 28
                     active: Boolean(root.appController && root.appController.spaceOutlineVisible)
                     iconSource: ClarityIcons.spacesOutline
                     accessibleLabel: ClarityStrings.spacesOutline
@@ -449,14 +646,45 @@ Rectangle {
                                     Layout.fillWidth: true
                                     spacing: 1
 
-                                    Text {
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: modelData.title ? String(modelData.title) : ""
-                                        color: ClarityTokens.textPrimary
-                                        font.pixelSize: ClarityTokens.fontSize_secondary
-                                        font.weight: Font.Medium
-                                        elide: Text.ElideRight
+                                        spacing: ClarityTokens.space_s4
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: modelData.title ? String(modelData.title) : ""
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_secondary
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Rectangle {
+                                            visible: Boolean(modelData.is_local_draft)
+                                            radius: ClarityTokens.radius_capsule
+                                            color: modelData.publish_state === "failed"
+                                                   ? ClarityTokens.surfaceRaised
+                                                   : ClarityTokens.surfaceSelected
+                                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                            border.color: modelData.publish_state === "failed"
+                                                          ? ClarityTokens.danger
+                                                          : ClarityTokens.accent
+                                            implicitHeight: 16
+                                            implicitWidth: cwDraftTxt.implicitWidth + ClarityTokens.space_s8
+
+                                            Text {
+                                                id: cwDraftTxt
+                                                anchors.centerIn: parent
+                                                textFormat: Text.PlainText
+                                                text: ClarityStrings.spacesDraftBadge
+                                                color: modelData.publish_state === "failed"
+                                                       ? ClarityTokens.danger
+                                                       : ClarityTokens.accentText
+                                                font.pixelSize: 10
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
                                     }
 
                                     Text {
@@ -708,12 +936,215 @@ Rectangle {
                         font.pixelSize: ClarityTokens.fontSize_secondary
                     }
                 }
+
+                // 4. Quiet Platform Forum entry (`WP-M7-2`, visible when readable)
+                ColumnLayout {
+                    visible: root.forumAvailable
+                    Layout.fillWidth: true
+                    spacing: ClarityTokens.space_s4
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                        color: ClarityTokens.separator
+                    }
+
+                    Rectangle {
+                        objectName: "spacesForumEntryRow"
+                        Accessible.role: Accessible.Button
+                        Accessible.name: ClarityStrings.spacesForumTitle
+                        Layout.fillWidth: true
+                        implicitHeight: forumEntryRow.implicitHeight + ClarityTokens.space_s16
+                        radius: ClarityTokens.radius_r6
+                        color: forumEntryHover.hovered ? ClarityTokens.surfaceHover : "transparent"
+
+                        HoverHandler { id: forumEntryHover }
+
+                        RowLayout {
+                            id: forumEntryRow
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: ClarityTokens.space_s8
+                            spacing: ClarityTokens.space_s8
+
+                            ClarityIcon {
+                                iconUrl: ClarityIcons.spacesDiscussion
+                                size: 16
+                                color: ClarityTokens.accentText
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: ClarityStrings.spacesForumTitle
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.DemiBold
+                            }
+
+                            ClarityIcon {
+                                iconUrl: ClarityIcons.actionChevronRight
+                                size: 14
+                                color: ClarityTokens.textSecondary
+                            }
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: if (root.appController) root.appController.openPlatformForum()
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- MODE C: PLATFORM FORUM (Categories + Calm Working List) ----
+        ColumnLayout {
+            visible: root.isForumActive
+            objectName: "spacesForumSidebar"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            Flickable {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 44
+                clip: true
+                contentWidth: forumCatRow.implicitWidth + ClarityTokens.space_s24
+                contentHeight: height
+                boundsBehavior: Flickable.StopAtBounds
+
+                RowLayout {
+                    id: forumCatRow
+                    x: ClarityTokens.space_s12
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: ClarityTokens.space_s4
+
+                    Repeater {
+                        model: root.forumCategories
+
+                        ClarityPill {
+                            required property var modelData
+                            readonly property string cid: modelData && modelData.id ? String(modelData.id) : ""
+                            objectName: "forumCategoryPill_" + cid
+                            text: modelData && modelData.title ? String(modelData.title) : ""
+                            selected: cid === root.activeForumCategoryId
+                            onClicked: if (root.appController && cid.length > 0) {
+                                root.appController.selectForumCategory(cid)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                color: ClarityTokens.separator
+            }
+
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: width
+                contentHeight: forumListCol.implicitHeight + ClarityTokens.space_s24
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                ColumnLayout {
+                    id: forumListCol
+                    x: 0
+                    y: ClarityTokens.space_s8
+                    width: parent.width
+                    spacing: ClarityTokens.space_s4
+
+                    Repeater {
+                        model: root.activeForumPosts
+
+                        Item {
+                            required property var modelData
+                            readonly property string pid: modelData && modelData.id ? String(modelData.id) : ""
+                            readonly property bool selected: Boolean(root.appController && root.appController.activePostId === pid)
+                            Layout.fillWidth: true
+                            implicitHeight: fRowRect.implicitHeight
+
+                            Rectangle {
+                                id: fRowRect
+                                objectName: "forumPostRow_" + pid
+                                Accessible.role: Accessible.ListItem
+                                Accessible.name: modelData && modelData.title ? String(modelData.title) : ""
+                                Accessible.selected: selected
+                                x: ClarityTokens.space_s8
+                                width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                                implicitHeight: fRowInner.implicitHeight + ClarityTokens.space_s16
+                                radius: ClarityTokens.radius_r10
+                                color: selected ? ClarityTokens.surfaceSelected
+                                                : (fHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                                HoverHandler { id: fHover }
+
+                                ColumnLayout {
+                                    id: fRowInner
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: ClarityTokens.space_s8
+                                    spacing: 2
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: modelData && modelData.title ? String(modelData.title) : ""
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_secondary
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        visible: Boolean(modelData && modelData.author && modelData.author.display_name)
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: (modelData && modelData.author && modelData.author.display_name)
+                                              ? String(modelData.author.display_name) : ""
+                                        color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (root.appController && pid.length > 0) {
+                                        root.appController.selectSpacePost(pid)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        objectName: "spacesForumEmptyText"
+                        visible: root.activeForumPosts.length === 0
+                        Layout.fillWidth: true
+                        Layout.margins: ClarityTokens.space_s16
+                        horizontalAlignment: Text.AlignHCenter
+                        textFormat: Text.PlainText
+                        text: ClarityStrings.spacesForumEmpty
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                    }
+                }
             }
         }
 
         // ---- MODE B: ACTIVE SPACE LENS (Scoped Working List + Review Mode) ----
         ColumnLayout {
-            visible: !root.showSwitcher
+            visible: !root.showSwitcher && !root.isForumActive
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
@@ -935,6 +1366,174 @@ Rectangle {
                     y: ClarityTokens.space_s8
                     width: workingListFlick.width
                     spacing: ClarityTokens.space_s4
+
+                    // 0. Local Unfinished Drafts band (`WP-M7-2`: explicit Publish / Retry / Discard, NEVER auto-published!)
+                    ColumnLayout {
+                        visible: root.spaceDrafts.length > 0
+                        objectName: "spacesDraftsBand"
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s4
+
+                        Text {
+                            objectName: "spacesDraftsBandHeader"
+                            Layout.leftMargin: ClarityTokens.space_s16
+                            Layout.rightMargin: ClarityTokens.space_s16
+                            textFormat: Text.PlainText
+                            text: ClarityStrings.format(ClarityStrings.spacesDraftsSection, {
+                                count: root.spaceDrafts.length
+                            }).toUpperCase()
+                            color: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 0.6
+                        }
+
+                        Repeater {
+                            model: root.spaceDrafts
+
+                            Item {
+                                required property var modelData
+                                readonly property string did: modelData && modelData.id ? String(modelData.id) : ""
+                                readonly property bool failed: Boolean(modelData && modelData.publish_state === "failed")
+                                readonly property bool publishing: Boolean(modelData && modelData.publish_state === "publishing")
+
+                                Layout.fillWidth: true
+                                implicitHeight: draftCard.implicitHeight
+
+                                Rectangle {
+                                    id: draftCard
+                                    objectName: "spaceDraftRow_" + did
+                                    x: ClarityTokens.space_s8
+                                    width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                                    implicitHeight: draftCol.implicitHeight + ClarityTokens.space_s16
+                                    radius: ClarityTokens.radius_r10
+                                    color: draftHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
+                                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                    border.color: failed ? ClarityTokens.danger : ClarityTokens.separator
+
+                                    HoverHandler { id: draftHover }
+
+                                    ColumnLayout {
+                                        id: draftCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.margins: ClarityTokens.space_s8
+                                        spacing: ClarityTokens.space_s4
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: ClarityTokens.space_s4
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                text: (modelData && modelData.title && String(modelData.title).trim().length > 0)
+                                                      ? String(modelData.title)
+                                                      : ClarityStrings.spacesNewPost
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                                font.weight: Font.DemiBold
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Rectangle {
+                                                radius: ClarityTokens.radius_capsule
+                                                color: failed ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceSelected
+                                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                                border.color: failed ? ClarityTokens.danger : ClarityTokens.accent
+                                                implicitHeight: 16
+                                                implicitWidth: dBadgeTxt.implicitWidth + ClarityTokens.space_s8
+
+                                                Text {
+                                                    id: dBadgeTxt
+                                                    anchors.centerIn: parent
+                                                    textFormat: Text.PlainText
+                                                    text: publishing ? ClarityStrings.spacesDraftPublishing : ClarityStrings.spacesDraftBadge
+                                                    color: failed ? ClarityTokens.danger : ClarityTokens.accentText
+                                                    font.pixelSize: 10
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            visible: failed
+                                            Layout.fillWidth: true
+                                            spacing: ClarityTokens.space_s4
+
+                                            ClarityIcon {
+                                                iconUrl: ClarityIcons.statusAlert
+                                                size: 13
+                                                color: ClarityTokens.danger
+                                                Layout.alignment: Qt.AlignTop
+                                                Layout.topMargin: 2
+                                            }
+
+                                            Text {
+                                                objectName: "spaceDraftErrorText_" + did
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                text: (modelData && modelData.last_error && String(modelData.last_error).length > 0)
+                                                      ? String(modelData.last_error)
+                                                      : ClarityStrings.spacesDraftPublishFailed
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: 2
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: ClarityTokens.space_s4
+
+                                            ClarityButton {
+                                                objectName: "spaceDraftPublishBtn_" + did
+                                                variant: "secondary"
+                                                active: true
+                                                implicitHeight: 24
+                                                enabled: !publishing
+                                                text: failed ? ClarityStrings.spacesDraftRetryPublish : ClarityStrings.spacesDraftPublish
+                                                onClicked: if (root.appController) root.appController.publishSavedDraft(did)
+                                            }
+
+                                            ClarityButton {
+                                                objectName: "spaceDraftDiscardBtn_" + did
+                                                variant: "secondary"
+                                                implicitHeight: 24
+                                                enabled: !publishing
+                                                text: ClarityStrings.spacesDraftDiscard
+                                                onClicked: if (root.appController) root.appController.discardPostDraft(did)
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        height: draftCard.height - 32
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: if (root.appController) root.appController.openDraftInComposer(did)
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: ClarityTokens.space_s12
+                            Layout.rightMargin: ClarityTokens.space_s12
+                            Layout.topMargin: ClarityTokens.space_s4
+                            Layout.bottomMargin: ClarityTokens.space_s4
+                            Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+                    }
 
                     // 1. Deduplicated `Needs you (n)` band (up to 3 rows + `+N more`, omitted when 0!)
                     ColumnLayout {
@@ -1295,8 +1894,9 @@ Rectangle {
                 }
 
                 Text {
-                    visible: root.needsYouItems.length === 0 && root.workingPosts.length === 0
-                    anchors.centerIn: parent
+                    visible: root.needsYouItems.length === 0 && root.workingPosts.length === 0 && root.spaceDrafts.length === 0
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    y: workingListCol.y + workingListCol.implicitHeight + ClarityTokens.space_s24
                     width: Math.min(220, parent.width - ClarityTokens.space_s32)
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap

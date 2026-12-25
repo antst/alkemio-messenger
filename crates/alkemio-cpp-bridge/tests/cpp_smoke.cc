@@ -205,14 +205,41 @@ int main() {
         "00000000-0000-0000-0000-000000000055", emptySlice);
     assert(!evictOk.error.has_error);
 
+    // WP-M7-2: Phase 2 Contribute, Watch, Search, Forum, Live Context & mention helper smoke
+    assert(alkemio::cpp_bridge::is_personal_mention_notification("user_mentioned"));
+    assert(!alkemio::cpp_bridge::is_personal_mention_notification("organization_mention"));
+    auto liveCtxOk = client->set_live_context("", "", "");
+    assert(!liveCtxOk.error.has_error);
+    auto spaceLiveEvents = client->subscribe_space_live_events();
+    assert(!spaceLiveEvents.error.has_error);
+    auto livePoll = client->wait_space_live_event(*spaceLiveEvents.events, 0);
+    assert(!livePoll.event_json.has_value && !livePoll.refresh_all && !livePoll.closed);
+    auto forumUnauth = client->get_platform_forum_json();
+    assert(forumUnauth.error.has_error);
+    assert(forumUnauth.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    auto reactUnauth = client->react_to_post_json("00000000-0000-0000-0000-000000000001", "👍");
+    assert(reactUnauth.error.has_error);
+    assert(reactUnauth.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    auto applyUnauth = client->apply_to_space_json("00000000-0000-0000-0000-000000000001", "[]");
+    assert(applyUnauth.error.has_error);
+    assert(applyUnauth.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    auto openedUnauth = client->list_opened_activity_item_ids_json();
+    assert(openedUnauth.error.has_error);
+    assert(openedUnauth.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+
     client->cancel_login();
     auto wait = std::async(std::launch::async, [&] {
         return client->wait_document_change(*documentEvents.events, 5000);
+    });
+    auto waitLive = std::async(std::launch::async, [&] {
+        return client->wait_space_live_event(*spaceLiveEvents.events, 5000);
     });
     auto shut = client->shutdown();
     assert(!shut.error.has_error);
     assert(wait.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
     assert(wait.get().closed);
+    assert(waitLive.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    assert(waitLive.get().closed);
 
     auto evs = client->wait_next_events(2500);
     assert(evs.empty());

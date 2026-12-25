@@ -107,6 +107,7 @@ pub enum CoreEvent {
         total_bytes: Option<u64>,
         done: bool,
     },
+    SpaceLiveUpdate(Box<alkemio_domain::SpaceLiveEvent>),
     Error {
         message: String,
     },
@@ -1142,6 +1143,13 @@ struct ActiveRuntime {
     /// Named `RoomInterest` lease slots (`slot_key -> (room_id, lease_id)`) so UI surfaces
     /// (`main`, `wopi:<docId>`, `memo:<docId>`, etc.) atomically replace/release leases without leaks.
     room_interest_slots: Arc<StdMutex<HashMap<String, (RoomId, u64)>>>,
+    /// Single-flight guard preventing concurrent duplicate publishes of the same local post draft.
+    publishing_draft_ids: Arc<StdMutex<HashSet<Uuid>>>,
+    /// Tombstones of draft IDs already confirmed published in this session so a late autosave
+    /// arriving after `publish_post_draft` completes can NEVER resurrect the draft and duplicate it.
+    published_draft_ids: Arc<StdMutex<HashSet<Uuid>>>,
+    /// Live visible-context channel driving targeted `graphql-transport-ws` subscriptions.
+    live_context_tx: watch::Sender<alkemio_domain::SpaceLiveContext>,
     #[cfg(test)]
     archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
@@ -2738,6 +2746,7 @@ impl MessengerEngine {
         let active_store = self.active_store.clone();
         let active_session_epoch = self.active_session_epoch.clone();
         let next_session_epoch = self.next_session_epoch.clone();
+        let next_room_interest_lease = self.next_room_interest_lease.clone();
         let lifecycle_seq = self.lifecycle_seq.clone();
         let active_calls = self.active_calls.clone();
         let active_push_subscriptions = self.active_push_subscriptions.clone();
@@ -2946,6 +2955,9 @@ impl MessengerEngine {
                 unresolvable_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 room_interest_leases: Arc::new(StdMutex::new(HashMap::new())),
                 room_interest_slots: Arc::new(StdMutex::new(HashMap::new())),
+                publishing_draft_ids: Arc::new(StdMutex::new(HashSet::new())),
+                published_draft_ids: Arc::new(StdMutex::new(HashSet::new())),
+                live_context_tx: watch::channel(alkemio_domain::SpaceLiveContext::default()).0,
                 #[cfg(test)]
                 archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
@@ -3130,6 +3142,7 @@ impl MessengerEngine {
                 }
             }
             collab::start_journal_drain(&rt, graphql_url.clone(), events.clone());
+            spaces::restore_local_space_state(&rt, &next_room_interest_lease);
             if !spawn_outbox_worker(
                 &outbox_worker,
                 &outbox_notify,
@@ -3216,6 +3229,7 @@ impl MessengerEngine {
             // Run room reconciliation in a dedicated child worker woken by `Notify` so
             // Sliding Sync ticks NEVER block waiting on `/messages` or `/event` HTTP calls.
             let (child_stop_tx, child_stop_rx) = watch::channel(false);
+            spaces::start_live_subscriptions(&rt_sync, child_stop_tx.subscribe(), events.clone());
             let recheck_notify = Arc::new(Notify::new());
             let reconcile_notify_bg = reconcile_notify.clone();
             let recheck_notify_from_rec = recheck_notify.clone();

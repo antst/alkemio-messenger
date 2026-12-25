@@ -346,6 +346,31 @@ CREATE TABLE IF NOT EXISTS space_rooms (
     room_id TEXT NOT NULL,
     PRIMARY KEY (space_id, room_id)
 );
+
+CREATE TABLE IF NOT EXISTS space_post_drafts (
+    draft_id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    draft_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_space_post_drafts_space
+    ON space_post_drafts (space_id, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS watched_space_rooms (
+    room_id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    watched_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watched_space_rooms_space
+    ON watched_space_rooms (space_id);
+
+CREATE TABLE IF NOT EXISTS opened_activity_items (
+    notification_id TEXT PRIMARY KEY,
+    opened_at_ms INTEGER NOT NULL
+);
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests

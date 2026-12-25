@@ -5,6 +5,9 @@
 #endif
 
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcessEnvironment>
 #include <QUuid>
 
@@ -802,6 +805,116 @@ QString RustCoreHelpers::safeWopiBrowserUrl(const QString &canonicalWebUrl, cons
     Q_UNUSED(canonicalWebUrl);
     Q_UNUSED(editorUrl);
     return {};
+#endif
+}
+
+bool RustCoreHelpers::isPersonalMentionNotification(const QString &kind) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    return cb::is_personal_mention_notification(kind.toStdString());
+#else
+    const QString k = kind.trimmed().toLower();
+    return k == QLatin1String("mentioned_in_comment") ||
+           k == QLatin1String("mentioned_in_post") ||
+           k == QLatin1String("mentioned_in_document") ||
+           k == QLatin1String("mentioned") ||
+           k == QLatin1String("user_mentioned");
+#endif
+}
+
+bool RustCoreHelpers::postNeedsUserAttentionJson(const QString &postJson) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    const QJsonDocument doc = QJsonDocument::fromJson(postJson.toUtf8());
+    if (!doc.isObject()) {
+        return false;
+    }
+    QJsonObject obj = doc.object();
+    auto normUuidField = [](QJsonObject &o, const QString &key, bool required) {
+        const QString raw = o.value(key).toString().trimmed();
+        if (!raw.isEmpty()) {
+            o.insert(key, QString::fromStdString(normalizeUuidForRust(raw)));
+        } else if (required) {
+            o.insert(key, QStringLiteral("00000000-0000-0000-0000-000000000000"));
+        } else {
+            o.insert(key, QJsonValue::Null);
+        }
+    };
+    normUuidField(obj, QStringLiteral("id"), true);
+    normUuidField(obj, QStringLiteral("space_id"), false);
+    normUuidField(obj, QStringLiteral("parent_post_id"), false);
+    normUuidField(obj, QStringLiteral("stage_id"), false);
+    if (!obj.contains(QStringLiteral("handle"))) obj.insert(QStringLiteral("handle"), QString());
+    if (!obj.contains(QStringLiteral("title"))) obj.insert(QStringLiteral("title"), QString());
+    if (!obj.contains(QStringLiteral("tags"))) obj.insert(QStringLiteral("tags"), QJsonArray{});
+    if (!obj.contains(QStringLiteral("sort_order"))) obj.insert(QStringLiteral("sort_order"), 0);
+    if (!obj.contains(QStringLiteral("status"))) obj.insert(QStringLiteral("status"), QStringLiteral("published"));
+    if (!obj.contains(QStringLiteral("content_kind"))) obj.insert(QStringLiteral("content_kind"), QStringLiteral("text"));
+    if (!obj.contains(QStringLiteral("response_count"))) obj.insert(QStringLiteral("response_count"), 0);
+    if (!obj.contains(QStringLiteral("comments_enabled"))) obj.insert(QStringLiteral("comments_enabled"), true);
+    if (!obj.contains(QStringLiteral("created_at_ms"))) obj.insert(QStringLiteral("created_at_ms"), 0);
+    if (!obj.contains(QStringLiteral("updated_at_ms"))) obj.insert(QStringLiteral("updated_at_ms"), 0);
+    if (!obj.contains(QStringLiteral("reaction_total"))) obj.insert(QStringLiteral("reaction_total"), 0);
+    if (!obj.contains(QStringLiteral("gallery"))) obj.insert(QStringLiteral("gallery"), QJsonArray{});
+    if (!obj.contains(QStringLiteral("curated_contributors"))) obj.insert(QStringLiteral("curated_contributors"), QJsonArray{});
+    if (!obj.contains(QStringLiteral("curated_spaces"))) obj.insert(QStringLiteral("curated_spaces"), QJsonArray{});
+    // Strip optional sub-objects unrelated to `post_needs_user_attention` so partial/synthetic JSON
+    // never trips unrelated field validation while keeping `can` and `poll` 100% authoritative!
+    obj.insert(QStringLiteral("author"), QJsonValue::Null);
+    obj.insert(QStringLiteral("room"), QJsonValue::Null);
+    obj.insert(QStringLiteral("document"), QJsonValue::Null);
+    obj.insert(QStringLiteral("event"), QJsonValue::Null);
+    obj.insert(QStringLiteral("link"), QJsonValue::Null);
+    obj.insert(QStringLiteral("gallery"), QJsonArray{});
+    obj.insert(QStringLiteral("curated_contributors"), QJsonArray{});
+    obj.insert(QStringLiteral("curated_spaces"), QJsonArray{});
+
+    QJsonObject can = obj.value(QStringLiteral("can")).toObject();
+    auto defBool = [](QJsonObject &o, const QString &k, bool v) {
+        if (!o.contains(k)) o.insert(k, v);
+    };
+    defBool(can, QStringLiteral("read"), true);
+    defBool(can, QStringLiteral("update"), false);
+    defBool(can, QStringLiteral("delete"), false);
+    defBool(can, QStringLiteral("respond"), false);
+    defBool(can, QStringLiteral("read_all_responses"), false);
+    defBool(can, QStringLiteral("comment"), false);
+    defBool(can, QStringLiteral("react"), false);
+    defBool(can, QStringLiteral("vote"), false);
+    defBool(can, QStringLiteral("publish"), false);
+    obj.insert(QStringLiteral("can"), can);
+
+    if (obj.value(QStringLiteral("poll")).isObject()) {
+        QJsonObject poll = obj.value(QStringLiteral("poll")).toObject();
+        if (!poll.contains(QStringLiteral("question"))) poll.insert(QStringLiteral("question"), QString());
+        if (!poll.contains(QStringLiteral("status"))) poll.insert(QStringLiteral("status"), QStringLiteral("open"));
+        if (!poll.contains(QStringLiteral("allows_multiple"))) poll.insert(QStringLiteral("allows_multiple"), false);
+        if (!poll.contains(QStringLiteral("min_choices"))) poll.insert(QStringLiteral("min_choices"), 1);
+        if (!poll.contains(QStringLiteral("max_choices"))) poll.insert(QStringLiteral("max_choices"), 1);
+        if (!poll.contains(QStringLiteral("results_visibility"))) poll.insert(QStringLiteral("results_visibility"), QStringLiteral("visible"));
+        QJsonArray normOpts;
+        for (const QJsonValue &ov : poll.value(QStringLiteral("options")).toArray()) {
+            QJsonObject om = ov.toObject();
+            normUuidField(om, QStringLiteral("id"), true);
+            if (!om.contains(QStringLiteral("value"))) om.insert(QStringLiteral("value"), QString());
+            if (!om.contains(QStringLiteral("sort_order"))) om.insert(QStringLiteral("sort_order"), 0);
+            if (!om.contains(QStringLiteral("mine"))) om.insert(QStringLiteral("mine"), false);
+            normOpts.append(om);
+        }
+        poll.insert(QStringLiteral("options"), normOpts);
+        QJsonArray normVotes;
+        for (const QJsonValue &vv : poll.value(QStringLiteral("my_votes")).toArray()) {
+            const QString raw = vv.toString().trimmed();
+            if (!raw.isEmpty()) {
+                normVotes.append(QString::fromStdString(normalizeUuidForRust(raw)));
+            }
+        }
+        poll.insert(QStringLiteral("my_votes"), normVotes);
+        obj.insert(QStringLiteral("poll"), poll);
+    }
+    const QByteArray normalized = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+    return cb::post_needs_user_attention_json(normalized.toStdString());
+#else
+    Q_UNUSED(postJson);
+    return false;
 #endif
 }
 

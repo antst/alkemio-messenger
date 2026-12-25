@@ -347,6 +347,9 @@ qt_add_qml_module(alkemio_app_qml
         qml/Spaces/SpaceDiscussionDrawer.qml
         qml/Spaces/SpaceOutlineDrawer.qml
         qml/Spaces/SpaceWelcomeDialog.qml
+        qml/Spaces/SpacePostComposerDialog.qml
+        qml/Spaces/SpaceSearchDialog.qml
+        qml/Spaces/SpaceApplyDialog.qml
         qml/Documents/DocumentWindow.qml
         qml/Documents/MemoEditorView.qml
         qml/Documents/WhiteboardWindow.qml

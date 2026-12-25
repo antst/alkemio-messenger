@@ -2007,9 +2007,11 @@ public struct InspectorView: View {
                     #if os(macOS)
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(item.bodyPlain, forType: .string)
+                    #elseif canImport(UIKit)
+                    UIPasteboard.general.string = item.bodyPlain
                     #endif
                 }
-                if !isRoot && item.senderId == store.myActorId {
+                if !isRoot && MessengerStore.canDeleteMessage(item, myActorId: store.myActorId) {
                     Divider()
                     Button(ClarityStrings.timelineDeleteMessage, role: .destructive) {
                         Task { await store.redact(item: item) }
