@@ -3,10 +3,14 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
 
-// ADR-0016 Activity Detail Canvas (Column 3 when Activity is active):
-// Centered 680 px reading surface showing either a calm empty state (no selection)
-// or a typed Clarity detail card with Memo pop-out / Whiteboard / Chat / Browser CTAs,
-// read/unread toggle, and Copy link. Never embeds a Memo editor inline.
+// WP-M7-1e Activity Detail Canvas (`docs/SPACES-UX-CONCEPT.md` §3.4):
+// - Queue Reader header: `Needs you · 2 / 3` + ONE button (`Next` -> becomes `Done` on last item).
+// - Live Poll ballot rendered ONLY here when an Activity Poll row is selected (results strictly gated
+//   by Rust `shouldShowPollResults` / `shouldShowPollTotal`).
+// - Detail CTA order: Item action (`Accept`/`Decline`/`Submit`/doc/chat) -> `Open in <Space>`
+//   (filled if no item action, tonal/secondary otherwise; `Open in Space` only if name unknown)
+//   -> `Open in browser ↗` inside `⋯` overflow menu (NEVER filled!).
+// - Explicit `textFormat: Text.PlainText` on ALL user-derived strings (except XSS-safe `ClarityLinkText`).
 Rectangle {
     id: root
     objectName: "activityDetailPane"
@@ -15,39 +19,169 @@ Rectangle {
 
     readonly property var feedModel: appController ? appController.notifications : null
     readonly property string selectedId: appController ? appController.selectedNotificationId : ""
-    readonly property var item: (appController && appController.selectedNotification) ? appController.selectedNotification : ({})
-    readonly property bool hasSelection: selectedId.length > 0 && item && item.notificationId === selectedId
+    readonly property bool isPollSelection: selectedId.startsWith("poll:")
+    readonly property var selectedPollPost: (isPollSelection && appController && appController.selectedActivityPoll)
+                                            ? appController.selectedActivityPoll : ({})
+    readonly property var pollObj: (selectedPollPost && selectedPollPost.poll) ? selectedPollPost.poll : null
+    readonly property string selectedPollPostId: (selectedPollPost && selectedPollPost.id) ? String(selectedPollPost.id) : ""
+    readonly property bool hasPollSelection: Boolean(isPollSelection && pollObj !== null && selectedPollPostId.length > 0)
+
+    readonly property var item: (!isPollSelection && appController && appController.selectedNotification)
+                                ? appController.selectedNotification : ({})
+    readonly property bool hasNotifSelection: !isPollSelection && selectedId.length > 0 && item && item.notificationId === selectedId
+    readonly property bool hasSelection: hasNotifSelection || hasPollSelection
+
     readonly property int unreadCount: feedModel ? feedModel.unreadCount : 0
-    readonly property string targetType: hasSelection && item.targetType ? item.targetType : "none"
-    readonly property string effectiveUrl: hasSelection && item.effectiveUrl ? item.effectiveUrl : ""
+    readonly property string targetType: hasNotifSelection && item.targetType ? String(item.targetType) : "none"
+    readonly property string effectiveUrl: hasNotifSelection && item.effectiveUrl ? String(item.effectiveUrl) : ""
     readonly property bool hasValidHttpUrl: Boolean(effectiveUrl && /^https?:\/\/[^\/\s]+/i.test(effectiveUrl))
-    readonly property bool isRead: hasSelection ? Boolean(item.isRead) : false
+    readonly property bool isRead: hasNotifSelection ? Boolean(item.isRead) : false
     readonly property bool isOfficeTarget: targetType === "office_text" || targetType === "office_sheet" ||
                                            targetType === "office_slides" || targetType === "office_drawing"
     readonly property bool isPdfTarget: targetType === "pdf"
-    readonly property string targetRoomId: (hasSelection && item.targetRoomId) ? String(item.targetRoomId) : ""
-    readonly property string targetMessageId: (hasSelection && item.targetMessageId) ? String(item.targetMessageId) : ""
-    readonly property string targetSpaceId: (hasSelection && item.invitationSpaceId && String(item.invitationSpaceId).length > 0)
-                                            ? String(item.invitationSpaceId)
-                                            : ((hasSelection && item.targetSpaceId) ? String(item.targetSpaceId) : "")
-    readonly property string targetPostId: (hasSelection && item.targetPostId) ? String(item.targetPostId) : ""
-    readonly property string targetRequestId: (hasSelection && item.invitationRequestId && String(item.invitationRequestId).length > 0)
+    readonly property string targetRoomId: (hasNotifSelection && item.targetRoomId) ? String(item.targetRoomId) : ""
+    readonly property string targetMessageId: (hasNotifSelection && item.targetMessageId) ? String(item.targetMessageId) : ""
+    readonly property string targetSpaceId: {
+        if (hasPollSelection && selectedPollPost.space_id) return String(selectedPollPost.space_id)
+        if (hasNotifSelection && item.invitationSpaceId && String(item.invitationSpaceId).length > 0) {
+            return String(item.invitationSpaceId)
+        }
+        return (hasNotifSelection && item.targetSpaceId) ? String(item.targetSpaceId) : ""
+    }
+    readonly property string targetSpaceName: {
+        let raw = ""
+        if (hasPollSelection && selectedPollPost.space_title) {
+            raw = String(selectedPollPost.space_title).trim()
+        } else if (hasNotifSelection && item.targetSpaceName) {
+            raw = String(item.targetSpaceName).trim()
+        }
+        return (raw.length > 0 && raw.toLowerCase() !== "spaces") ? raw : ""
+    }
+    readonly property string targetPostId: {
+        if (hasPollSelection) return selectedPollPostId
+        return (hasNotifSelection && item.targetPostId) ? String(item.targetPostId) : ""
+    }
+    readonly property string targetRequestId: (hasNotifSelection && item.invitationRequestId && String(item.invitationRequestId).length > 0)
                                               ? String(item.invitationRequestId)
-                                              : ((hasSelection && item.targetRequestId) ? String(item.targetRequestId) : "")
-    // WP-M7-1c DRY: strictly driven by Rust's authoritative `hasInvitationAction` / `invitation_*` fields!
-    readonly property bool isSpaceInvitation: Boolean(hasSelection && item.hasInvitationAction)
-    readonly property bool hasSpaceTarget:
-        Boolean(hasSelection && targetSpaceId.length > 0 && !item.hasDocumentTarget && !isSpaceInvitation)
-    readonly property string acceptEventVerb: (hasSelection && item.invitationAcceptEvent && String(item.invitationAcceptEvent).length > 0)
+                                              : ((hasNotifSelection && item.targetRequestId) ? String(item.targetRequestId) : "")
+    readonly property bool isSpaceInvitation: Boolean(hasNotifSelection && item.hasInvitationAction)
+    readonly property bool hasNativeItemAction:
+        Boolean(isSpaceInvitation ||
+                targetType === "memo" || targetType === "whiteboard" ||
+                isOfficeTarget || isPdfTarget || targetType === "chat")
+    readonly property bool hasSpaceTarget: Boolean(hasSelection && targetSpaceId.length > 0)
+    readonly property string openInSpaceLabel: targetSpaceName.length > 0
+        ? ClarityStrings.format(ClarityStrings.activityOpenInNamedSpace, { space: targetSpaceName })
+        : ClarityStrings.spacesOpenInSpace
+
+    readonly property string acceptEventVerb: (hasNotifSelection && item.invitationAcceptEvent && String(item.invitationAcceptEvent).length > 0)
                                               ? String(item.invitationAcceptEvent) : "ACCEPT"
-    readonly property string declineEventVerb: (hasSelection && item.invitationRejectEvent && String(item.invitationRejectEvent).length > 0)
+    readonly property string declineEventVerb: (hasNotifSelection && item.invitationRejectEvent && String(item.invitationRejectEvent).length > 0)
                                                ? String(item.invitationRejectEvent) : "REJECT"
     readonly property bool hasCommentDeepLink: targetRoomId.length > 0 && targetMessageId.length > 0
     readonly property int queueIndex: (appController && appController.activityQueueIndex !== undefined) ? appController.activityQueueIndex : -1
     readonly property int queueTotal: (appController && appController.activityQueueTotal !== undefined) ? appController.activityQueueTotal : 0
+    readonly property bool queueAtLastItem: queueTotal > 0 && queueIndex >= 0 && (queueIndex + 1 >= queueTotal)
+
+    // Poll ballot state (live ballot rendered ONLY here in detail pane!)
+    property var selectedPollOptionIds: []
+    property bool pollSubmitting: false
+
+    function syncPollSelection() {
+        pollSubmitting = false
+        if (pollObj && pollObj.my_votes && pollObj.my_votes.length > 0) {
+            const copy = []
+            for (let i = 0; i < pollObj.my_votes.length; ++i) copy.push(String(pollObj.my_votes[i]))
+            selectedPollOptionIds = copy
+        } else {
+            selectedPollOptionIds = []
+        }
+    }
+
+    onSelectedIdChanged: syncPollSelection()
+    onSelectedPollPostChanged: syncPollSelection()
+
+    readonly property var pollEval: {
+        if (!pollObj || pollObj.status === "closed") {
+            return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" }
+        }
+        const minC = pollObj.min_choices !== undefined ? Number(pollObj.min_choices) : 1
+        const maxC = pollObj.max_choices !== undefined ? Number(pollObj.max_choices) : 0
+        const allowsMulti = Boolean(pollObj.allows_multiple)
+        if (root.appController && typeof root.appController.evaluatePollSelection === "function") {
+            return root.appController.evaluatePollSelection(minC, maxC, allowsMulti, selectedPollOptionIds.length)
+        }
+        return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" }
+    }
+
+    readonly property bool pollHasVoted: Boolean(pollObj && pollObj.my_votes && pollObj.my_votes.length > 0)
+    readonly property string pollResultsVisibility: (pollObj && pollObj.results_visibility)
+                                                    ? String(pollObj.results_visibility) : "visible"
+    readonly property bool pollHasAnyOptionCounts: {
+        if (!pollObj || !pollObj.options) return false
+        for (let i = 0; i < pollObj.options.length; ++i) {
+            if (pollObj.options[i] && pollObj.options[i].votes !== undefined) return true
+        }
+        return false
+    }
+    readonly property bool pollShowResults:
+        Boolean(pollObj && root.appController && typeof root.appController.shouldShowPollResults === "function"
+                ? root.appController.shouldShowPollResults(pollHasVoted, pollResultsVisibility, pollHasAnyOptionCounts)
+                : (pollHasAnyOptionCounts && (pollHasVoted || pollResultsVisibility === "visible")))
+    readonly property bool pollShowTotal:
+        Boolean(pollObj && root.appController && typeof root.appController.shouldShowPollTotal === "function"
+                ? root.appController.shouldShowPollTotal(pollHasVoted, pollResultsVisibility, pollObj.total_votes !== undefined)
+                : (pollObj && pollObj.total_votes !== undefined && (pollHasVoted || pollResultsVisibility !== "hidden")))
+    readonly property bool pollCanSubmit:
+        Boolean(pollObj && pollObj.status !== "closed" && !pollSubmitting && pollEval.canSubmit)
+
+    readonly property string pollChoicesHint: {
+        if (!pollObj || pollObj.status === "closed") return ""
+        if (pollEval.hintKind === "exact_one") return ClarityStrings.spacesPollChooseOne
+        if (pollEval.hintKind === "exact_count") {
+            return ClarityStrings.format(ClarityStrings.spacesPollChooseExact, { count: pollEval.effectiveMin })
+        }
+        if (pollEval.hintKind === "range") {
+            return ClarityStrings.format(ClarityStrings.spacesPollChooseRange, {
+                min: pollEval.effectiveMin, max: pollEval.effectiveMax
+            })
+        }
+        return ClarityStrings.format(ClarityStrings.spacesPollChooseAtLeast, { min: pollEval.effectiveMin })
+    }
+
+    function togglePollOption(oid) {
+        if (!pollObj || pollObj.status === "closed") return
+        const idStr = String(oid)
+        const effMax = pollEval.effectiveMax
+        const next = selectedPollOptionIds.slice()
+        const idx = next.indexOf(idStr)
+        if (idx >= 0) {
+            next.splice(idx, 1)
+            selectedPollOptionIds = next
+            return
+        }
+        if (effMax === 1) {
+            selectedPollOptionIds = [idStr]
+            return
+        }
+        if (effMax > 0 && next.length >= effMax) return
+        next.push(idStr)
+        selectedPollOptionIds = next
+    }
+
+    Connections {
+        target: root.appController
+        ignoreUnknownSignals: true
+        function onPollVoteFinished(pid, ok) {
+            if (pid === root.selectedPollPostId) {
+                root.pollSubmitting = false
+            }
+        }
+    }
 
     readonly property string kindBadgeLabel: {
         if (!hasSelection) return ""
+        if (hasPollSelection) return qsTr("Poll")
         if (targetType === "memo") return ClarityStrings.feedKindMemo
         if (targetType === "whiteboard") return ClarityStrings.feedKindWhiteboard
         if (targetType === "office_sheet") return ClarityStrings.officeTypeSheet
@@ -58,10 +192,11 @@ Rectangle {
         if (item.isInvitation) return ClarityStrings.feedKindInvitation
         if (item.isMention) return ClarityStrings.feedKindMention
         if (item.isSpaceUpdate) return ClarityStrings.feedKindSpace
-        return item.category && item.category.length > 0 ? item.category : ClarityStrings.feedKindUpdate
+        return item.category && item.category.length > 0 ? String(item.category) : ClarityStrings.feedKindUpdate
     }
 
     readonly property string kindBadgeIcon: {
+        if (hasPollSelection) return ClarityIcons.spacesPoll
         if (targetType === "memo") return ClarityIcons.docMemo
         if (targetType === "whiteboard") return ClarityIcons.docWhiteboard
         if (targetType === "office_sheet") return ClarityIcons.docOfficeSheet
@@ -75,28 +210,22 @@ Rectangle {
         return ClarityIcons.navActivity
     }
 
-    readonly property string primaryActionLabel: {
+    readonly property string nativeItemActionLabel: {
         if (targetType === "memo") return ClarityStrings.feedOpenMemo
         if (targetType === "whiteboard") return ClarityStrings.feedOpenWhiteboard
         if (isOfficeTarget) return ClarityStrings.officeOpenDocument
         if (isPdfTarget) return ClarityStrings.pdfOpenDocument
         if (targetType === "chat") return ClarityStrings.feedOpenChat
-        return ClarityStrings.feedOpenInBrowserAction
+        return ""
     }
 
-    readonly property string primaryActionIcon: {
+    readonly property string nativeItemActionIcon: {
         if (targetType === "memo") return ClarityIcons.docMemo
         if (targetType === "whiteboard") return ClarityIcons.docWhiteboard
         if (isOfficeTarget) return kindBadgeIcon
         if (isPdfTarget) return ClarityIcons.composerFile
         if (targetType === "chat") return ClarityIcons.navChats
-        return ClarityIcons.messageExternalLink
-    }
-
-    readonly property string urlHost: {
-        if (!effectiveUrl || effectiveUrl.length === 0) return ""
-        const match = effectiveUrl.match(/^https?:\/\/([^\/?#]+)/i)
-        return match ? match[1] : ""
+        return ""
     }
 
     readonly property string unreadSummaryText: {
@@ -111,7 +240,7 @@ Rectangle {
         anchors.fill: parent
         spacing: 0
 
-        // 52 px Header bar aligned cleanly with Column 2's header
+        // 52 px Header Bar: Kind Pill + Queue Reader (`Needs you · 2 / 3` + single `Next`/`Done` button) + `⋯` menu
         Item {
             Layout.fillWidth: true
             Layout.preferredHeight: ClarityTokens.layout_headerHeight
@@ -119,7 +248,7 @@ Rectangle {
             RowLayout {
                 anchors.fill: parent
                 anchors.leftMargin: ClarityTokens.space_s24
-                anchors.rightMargin: ClarityTokens.space_s20
+                anchors.rightMargin: ClarityTokens.space_s16
                 spacing: ClarityTokens.space_s12
 
                 Rectangle {
@@ -144,6 +273,7 @@ Rectangle {
                         Text {
                             objectName: "activityDetailKindBadge"
                             anchors.verticalCenter: parent.verticalCenter
+                            textFormat: Text.PlainText
                             text: root.kindBadgeLabel
                             color: ClarityTokens.accentText
                             font.pixelSize: ClarityTokens.fontSize_caption
@@ -154,7 +284,7 @@ Rectangle {
 
                 Item { Layout.fillWidth: true }
 
-                // Queue Reader stepper (`1 / N` + Next + Done) for Needs You items
+                // Calm Queue Reader: `Needs you · 2 / 3` + ONE button (`Next`, becomes `Done` on last item)
                 RowLayout {
                     visible: root.queueTotal > 0
                     objectName: "activityQueueReaderBar"
@@ -164,7 +294,10 @@ Rectangle {
                         objectName: "activityQueueCounterText"
                         textFormat: Text.PlainText
                         text: root.queueIndex >= 0
-                              ? ((root.queueIndex + 1) + " / " + root.queueTotal)
+                              ? ClarityStrings.format(ClarityStrings.activityQueueHeader, {
+                                    current: root.queueIndex + 1,
+                                    total: root.queueTotal
+                                })
                               : (ClarityStrings.activityNeedsYou + " (" + root.queueTotal + ")")
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_caption
@@ -173,36 +306,65 @@ Rectangle {
 
                     ClarityButton {
                         objectName: "activityQueueNextBtn"
-                        variant: "secondary"
+                        variant: root.queueAtLastItem ? "primary" : "secondary"
                         implicitHeight: 28
-                        enabled: root.queueIndex < 0 || (root.queueIndex + 1 < root.queueTotal)
-                        text: ClarityStrings.activityQueueNext
-                        onClicked: if (root.appController && typeof root.appController.activityQueueNext === "function") {
-                            root.appController.activityQueueNext()
-                        }
-                    }
-
-                    ClarityButton {
-                        objectName: "activityQueueDoneBtn"
-                        visible: root.hasSelection && root.queueIndex >= 0
-                        variant: "primary"
-                        implicitHeight: 28
-                        text: ClarityStrings.activityQueueDone
-                        onClicked: if (root.appController && typeof root.appController.activityQueueDone === "function") {
-                            root.appController.activityQueueDone()
+                        text: root.queueAtLastItem
+                              ? ClarityStrings.activityQueueDone
+                              : ClarityStrings.activityQueueNext
+                        onClicked: {
+                            if (!root.appController) return
+                            if (root.queueAtLastItem) {
+                                if (typeof root.appController.activityQueueDone === "function") {
+                                    root.appController.activityQueueDone()
+                                }
+                            } else if (typeof root.appController.activityQueueNext === "function") {
+                                root.appController.activityQueueNext()
+                            }
                         }
                     }
                 }
 
+                // Overflow menu (`Open in browser ↗` NEVER filled, Copy link, Mark read/unread)
                 ClarityButton {
-                    objectName: "activityHeaderClearSelectionBtn"
-                    visible: root.hasSelection
+                    id: detailOverflowBtn
+                    objectName: "activityDetailMoreBtn"
+                    visible: root.hasNotifSelection
                     variant: "icon"
-                    iconSource: ClarityIcons.actionClose
-                    accessibleLabel: ClarityStrings.feedActivityClear
-                    ToolTip.visible: hovered
-                    ToolTip.text: ClarityStrings.feedActivityClear
-                    onClicked: if (root.appController) root.appController.clearNotificationSelection()
+                    iconSource: ClarityIcons.actionMore
+                    accessibleLabel: ClarityStrings.activityFilterShow
+                    onClicked: detailOverflowMenu.popup(0, height + 2)
+
+                    Menu {
+                        id: detailOverflowMenu
+                        objectName: "activityDetailOverflowMenu"
+
+                        MenuItem {
+                            objectName: "activityDetailBrowserMenuItem"
+                            visible: root.hasValidHttpUrl
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.feedOpenInBrowserAction + " ↗"
+                            onTriggered: if (root.appController) root.appController.openSelectedNotification(true)
+                        }
+
+                        MenuItem {
+                            objectName: "activityDetailCopyLinkMenuItem"
+                            visible: root.hasValidHttpUrl
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.feedCopyLink
+                            onTriggered: if (root.appController) root.appController.copyNotificationLink(root.effectiveUrl)
+                        }
+
+                        MenuSeparator {
+                            visible: root.hasValidHttpUrl
+                            height: visible ? implicitHeight : 0
+                        }
+
+                        MenuItem {
+                            objectName: "activityDetailToggleReadMenuItem"
+                            text: root.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead
+                            onTriggered: if (root.appController) root.appController.toggleSelectedNotificationRead()
+                        }
+                    }
                 }
             }
 
@@ -215,12 +377,12 @@ Rectangle {
             }
         }
 
-        // Body Canvas: Empty state or centered 680 px reading card
+        // Body Canvas: Empty state OR Live Poll Card OR Notification Detail Card
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-            // State A: Calm empty state (no notification selected)
+            // State A: Calm empty state (no selection)
             ColumnLayout {
                 id: emptyStateBox
                 objectName: "activityDetailEmptyState"
@@ -250,6 +412,7 @@ Rectangle {
                     objectName: "activityEmptyTitle"
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
                     text: (root.feedModel && root.feedModel.count === 0)
                           ? ClarityStrings.feedEmptyTitle
                           : ClarityStrings.feedSelectTitle
@@ -262,6 +425,7 @@ Rectangle {
                 Text {
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
                     text: (root.feedModel && root.feedModel.count === 0)
                           ? ClarityStrings.feedEmptyBody
                           : ClarityStrings.feedSelectBody
@@ -284,30 +448,225 @@ Rectangle {
                         id: unreadSummaryTxt
                         objectName: "activityEmptyUnreadCount"
                         anchors.centerIn: parent
+                        textFormat: Text.PlainText
                         text: root.unreadSummaryText
                         color: ClarityTokens.accent
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.DemiBold
                     }
                 }
+            }
 
-                ClarityButton {
-                    objectName: "activityEmptyMarkAllReadBtn"
-                    visible: root.unreadCount > 0
-                    Layout.alignment: Qt.AlignHCenter
-                    Layout.topMargin: ClarityTokens.space_s4
-                    variant: "secondary"
-                    implicitHeight: 34
-                    iconSource: ClarityIcons.actionCheckDouble
-                    text: ClarityStrings.feedMarkAllRead
-                    onClicked: if (root.appController) root.appController.markAllNotificationsRead()
+            // State B: Selected Activity Poll Ballot Card (live ballot ONLY here, NEVER in sidebar!)
+            Flickable {
+                visible: root.hasPollSelection
+                objectName: "activityDetailPollScroll"
+                anchors.fill: parent
+                clip: true
+                contentWidth: width
+                contentHeight: pollDetailCenter.implicitHeight + ClarityTokens.space_s32 * 2
+                boundsBehavior: Flickable.StopAtBounds
+
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                Item {
+                    id: pollDetailCenter
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    y: ClarityTokens.space_s32
+                    width: Math.min(680, Math.max(280, parent.width - ClarityTokens.space_s32 * 2))
+                    implicitHeight: pollDetailCard.implicitHeight
+                    height: implicitHeight
+
+                    Rectangle {
+                        id: pollDetailCard
+                        objectName: "activityDetailPollCard"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        implicitHeight: pollDetailInner.implicitHeight + ClarityTokens.space_s24 * 2
+                        height: implicitHeight
+                        radius: ClarityTokens.radius_r10
+                        color: ClarityTokens.surfaceRaised
+                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                        border.color: ClarityTokens.separator
+
+                        ColumnLayout {
+                            id: pollDetailInner
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: ClarityTokens.space_s24
+                            spacing: ClarityTokens.space_s16
+
+                            Text {
+                                visible: root.targetSpaceName.length > 0
+                                textFormat: Text.PlainText
+                                text: root.targetSpaceName
+                                color: ClarityTokens.accent
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.DemiBold
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: (root.pollObj && root.pollObj.question)
+                                      ? String(root.pollObj.question)
+                                      : ((root.selectedPollPost && root.selectedPollPost.title) ? String(root.selectedPollPost.title) : "")
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_title
+                                font.weight: ClarityTokens.fontWeight_title
+                                wrapMode: Text.Wrap
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Repeater {
+                                    model: (root.pollObj && root.pollObj.options) ? root.pollObj.options : []
+
+                                    Rectangle {
+                                        required property var modelData
+                                        readonly property string optId: modelData.id ? String(modelData.id) : ""
+                                        readonly property bool isChosen: root.selectedPollOptionIds.indexOf(optId) >= 0
+                                        readonly property int pct: modelData.percentage !== undefined ? Number(modelData.percentage) : 0
+
+                                        objectName: "activityDetailPollOpt_" + optId
+                                        Layout.fillWidth: true
+                                        implicitHeight: 44
+                                        radius: ClarityTokens.radius_r6
+                                        color: isChosen ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceCanvas
+                                        border.width: isChosen ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
+                                        border.color: isChosen ? ClarityTokens.accent : ClarityTokens.separator
+                                        clip: true
+
+                                        Rectangle {
+                                            visible: root.pollShowResults && pct > 0
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            width: parent.width * Math.min(100, Math.max(0, pct)) / 100.0
+                                            color: Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b, 0.12)
+                                        }
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: ClarityTokens.space_s12
+                                            anchors.rightMargin: ClarityTokens.space_s12
+                                            spacing: ClarityTokens.space_s8
+
+                                            Rectangle {
+                                                width: 16
+                                                height: 16
+                                                radius: (root.pollObj && root.pollObj.allows_multiple) ? 4 : 8
+                                                color: isChosen ? ClarityTokens.accent : "transparent"
+                                                border.width: 1.5
+                                                border.color: isChosen ? ClarityTokens.accent : ClarityTokens.textTertiary
+
+                                                ClarityIcon {
+                                                    visible: isChosen
+                                                    anchors.centerIn: parent
+                                                    iconUrl: ClarityIcons.actionCheck
+                                                    size: 10
+                                                    color: ClarityTokens.textOnAccent
+                                                }
+                                            }
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                text: modelData.value ? String(modelData.value) : ""
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                                font.weight: isChosen ? Font.DemiBold : Font.Normal
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Text {
+                                                visible: root.pollShowResults && modelData.votes !== undefined
+                                                textFormat: Text.PlainText
+                                                text: String(pct) + "% (" + String(modelData.votes) + ")"
+                                                color: isChosen ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: isChosen ? Font.Medium : Font.Normal
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.togglePollOption(optId)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                objectName: "activityDetailPollMeta"
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: {
+                                    if (!root.pollObj) return ""
+                                    if (root.pollObj.status === "closed") return ClarityStrings.spacesPollClosed
+                                    const parts = []
+                                    if (root.pollChoicesHint.length > 0) parts.push(root.pollChoicesHint)
+                                    if (root.pollHasVoted) parts.push(ClarityStrings.spacesPollVoted)
+                                    if (!root.pollShowResults && !root.pollHasVoted) {
+                                        parts.push(ClarityStrings.spacesPollResultsHidden)
+                                    }
+                                    if (root.pollShowTotal && root.pollObj.total_votes !== undefined) {
+                                        const vc = Number(root.pollObj.total_votes)
+                                        parts.push(vc === 1
+                                                   ? ClarityStrings.spacesPollVotesOne
+                                                   : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: vc }))
+                                    }
+                                    return parts.join(" · ")
+                                }
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                wrapMode: Text.Wrap
+                            }
+
+                            // CTA order: Submit (Item action, filled) -> Open in <Space> (secondary)
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                ClarityButton {
+                                    objectName: "activityDetailPollSubmitBtn"
+                                    visible: root.pollObj && root.pollObj.status !== "closed"
+                                    variant: "primary"
+                                    implicitHeight: 38
+                                    enabled: root.pollCanSubmit
+                                    text: ClarityStrings.spacesPollSubmit
+                                    onClicked: if (root.appController && root.pollCanSubmit) {
+                                        root.pollSubmitting = true
+                                        root.appController.submitPollVote(root.selectedPollPostId, root.selectedPollOptionIds)
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "activityDetailPollOpenSpaceBtn"
+                                    visible: root.hasSpaceTarget
+                                    variant: "secondary"
+                                    implicitHeight: 38
+                                    iconSource: ClarityIcons.navSpaces
+                                    text: root.openInSpaceLabel
+                                    onClicked: if (root.appController && typeof root.appController.openSpaceFromNotification === "function") {
+                                        root.appController.openSpaceFromNotification(
+                                            root.targetSpaceId, root.targetPostId, root.selectedId)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            // State B: Selected notification detail card (centered 680 px max measure)
+            // State C: Selected notification detail card (centered 680 px max measure)
             Flickable {
                 id: detailScroll
-                visible: root.hasSelection
+                visible: root.hasNotifSelection
                 anchors.fill: parent
                 clip: true
                 contentWidth: width
@@ -328,7 +687,7 @@ Rectangle {
                         id: detailCard
                         objectName: "activityDetailCard"
                         Accessible.role: Accessible.Pane
-                        Accessible.name: root.item.title ? root.item.title : ClarityStrings.feedTitle
+                        Accessible.name: root.item.title ? String(root.item.title) : ClarityStrings.feedTitle
                         anchors.left: parent.left
                         anchors.right: parent.right
                         implicitHeight: cardInner.implicitHeight + ClarityTokens.space_s24 * 2
@@ -346,16 +705,16 @@ Rectangle {
                             anchors.margins: ClarityTokens.space_s24
                             spacing: ClarityTokens.space_s16
 
-                            // Card Header: Actor avatar, name, timestamp, and Read/Unread badge
+                            // Card Header: Actor avatar, name, Space context, timestamp
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: ClarityTokens.space_s12
 
                                 ClarityAvatar {
                                     Layout.alignment: Qt.AlignVCenter
-                                    mxcUri: root.item.actorAvatarMxc ? root.item.actorAvatarMxc : ""
-                                    monogram: (root.item.actorAvatarMonogram && root.item.actorAvatarMonogram.length > 0)
-                                              ? root.item.actorAvatarMonogram : "AL"
+                                    mxcUri: root.item.actorAvatarMxc ? String(root.item.actorAvatarMxc) : ""
+                                    monogram: (root.item.actorAvatarMonogram && String(root.item.actorAvatarMonogram).length > 0)
+                                              ? String(root.item.actorAvatarMonogram) : "AL"
                                     colorIndex: root.item.actorAvatarColorIndex !== undefined
                                                 ? root.item.actorAvatarColorIndex : 0
                                     size: ClarityTokens.avatar_list
@@ -370,8 +729,8 @@ Rectangle {
                                         objectName: "activityDetailActorName"
                                         Layout.fillWidth: true
                                         textFormat: Text.PlainText
-                                        text: (root.item.actorName && root.item.actorName.length > 0)
-                                              ? root.item.actorName
+                                        text: (root.item.actorName && String(root.item.actorName).length > 0)
+                                              ? String(root.item.actorName)
                                               : root.kindBadgeLabel
                                         color: ClarityTokens.textPrimary
                                         font.pixelSize: ClarityTokens.fontSize_rowTitle
@@ -382,9 +741,15 @@ Rectangle {
                                     Text {
                                         Layout.fillWidth: true
                                         textFormat: Text.PlainText
-                                        text: root.item.fullTimestampText && root.item.fullTimestampText.length > 0
-                                              ? root.item.fullTimestampText
-                                              : (root.item.timestampText ? root.item.timestampText : "")
+                                        text: {
+                                            const parts = []
+                                            if (root.targetSpaceName.length > 0) parts.push(root.targetSpaceName)
+                                            const ts = root.item.fullTimestampText && String(root.item.fullTimestampText).length > 0
+                                                       ? String(root.item.fullTimestampText)
+                                                       : (root.item.timestampText ? String(root.item.timestampText) : "")
+                                            if (ts.length > 0) parts.push(ts)
+                                            return parts.join(" · ")
+                                        }
                                         color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                         elide: Text.ElideRight
@@ -419,6 +784,7 @@ Rectangle {
                                         Text {
                                             objectName: "activityDetailReadStatusText"
                                             anchors.verticalCenter: parent.verticalCenter
+                                            textFormat: Text.PlainText
                                             text: root.isRead ? ClarityStrings.feedStatusRead : ClarityStrings.feedStatusUnread
                                             color: root.isRead
                                                    ? ClarityTokens.textSecondary
@@ -430,7 +796,6 @@ Rectangle {
                                 }
                             }
 
-                            // Hairline separator
                             Rectangle {
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
@@ -442,7 +807,7 @@ Rectangle {
                                 objectName: "activityDetailTitle"
                                 Layout.fillWidth: true
                                 textFormat: Text.PlainText
-                                text: root.item.title ? root.item.title : ""
+                                text: root.item.title ? String(root.item.title) : ""
                                 color: ClarityTokens.textPrimary
                                 font.pixelSize: ClarityTokens.fontSize_title
                                 font.weight: ClarityTokens.fontWeight_title
@@ -453,9 +818,9 @@ Rectangle {
                             // Notification Body (clickable autolinks via XSS-safe ClarityLinkText)
                             ClarityLinkText {
                                 objectName: "activityDetailBody"
-                                visible: Boolean(root.item.body && root.item.body.length > 0)
+                                visible: Boolean(root.item.body && String(root.item.body).length > 0)
                                 Layout.fillWidth: true
-                                plainText: root.item.body ? root.item.body : ""
+                                plainText: root.item.body ? String(root.item.body) : ""
                                 color: ClarityTokens.textSecondary
                                 font.pixelSize: ClarityTokens.fontSize_body
                                 lineHeight: 1.48
@@ -466,13 +831,16 @@ Rectangle {
                                 }
                             }
 
-                            // Typed Action Bar (Primary CTA + Open in Browser + Copy link)
+                            // Detail CTA Order (§3.4):
+                            // 1) Item action (Accept/Decline, Reply/Comments, Open Memo/Whiteboard/PDF/Office/Chat)
+                            // 2) `Open in <Space>` (filled if no item action; tonal/secondary otherwise; `Open in Space` fallback)
+                            // 3) `Open in browser ↗` lives in header `⋯` overflow menu (NEVER filled!)
                             Flow {
                                 Layout.fillWidth: true
                                 Layout.topMargin: ClarityTokens.space_s4
                                 spacing: ClarityTokens.space_s8
 
-                                // Inline Accept / Decline for Space Invitations (exact ACCEPT / REJECT verb)
+                                // 1a. Inline Accept / Decline for Space Invitations
                                 ClarityButton {
                                     objectName: "activityDetailAcceptInviteBtn"
                                     visible: root.isSpaceInvitation
@@ -499,25 +867,22 @@ Rectangle {
                                     }
                                 }
 
-                                // In-app Open in Space CTA (uses generated ClarityStrings.spacesOpenInSpace!)
+                                // 1b. Native Document / Chat item action
                                 ClarityButton {
-                                    objectName: "activityDetailOpenSpaceBtn"
-                                    visible: root.hasSpaceTarget
+                                    objectName: "activityDetailPrimaryBtn"
+                                    visible: !root.isSpaceInvitation && root.nativeItemActionLabel.length > 0
                                     variant: "primary"
                                     implicitHeight: 38
-                                    iconSource: ClarityIcons.navSpaces
-                                    text: ClarityStrings.spacesOpenInSpace
-                                    onClicked: if (root.appController && typeof root.appController.openSpaceFromNotification === "function") {
-                                        root.appController.openSpaceFromNotification(
-                                            root.targetSpaceId, root.targetPostId, root.selectedId)
-                                    }
+                                    iconSource: root.nativeItemActionIcon
+                                    text: root.nativeItemActionLabel
+                                    onClicked: if (root.appController) root.appController.openSelectedNotification(false)
                                 }
 
-                                // Exact Comment Deep-Link (`/rooms/{roomId}/context/{eventId}`)
+                                // 1c. Exact Comment Deep-Link (`Reply` / Comments)
                                 ClarityButton {
                                     objectName: "activityDetailCommentDeepLinkBtn"
                                     visible: root.hasCommentDeepLink
-                                    variant: "secondary"
+                                    variant: root.hasNativeItemAction ? "secondary" : "primary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.spacesDiscussion
                                     text: ClarityStrings.spacesComments
@@ -529,74 +894,18 @@ Rectangle {
                                     }
                                 }
 
+                                // 2. `Open in <Space>` — filled if no item action, tonal/secondary otherwise!
                                 ClarityButton {
-                                    objectName: "activityDetailPrimaryBtn"
-                                    visible: root.targetType !== "none"
-                                    variant: (root.isSpaceInvitation || root.hasSpaceTarget) ? "secondary" : "primary"
+                                    objectName: "activityDetailOpenSpaceBtn"
+                                    visible: root.hasSpaceTarget && !root.isSpaceInvitation
+                                    variant: (root.hasNativeItemAction || root.hasCommentDeepLink) ? "secondary" : "primary"
                                     implicitHeight: 38
-                                    iconSource: root.primaryActionIcon
-                                    text: root.primaryActionLabel
-                                    onClicked: {
-                                        if (!root.appController) return
-                                        const forceBrowser = (root.targetType === "browser")
-                                        root.appController.openSelectedNotification(forceBrowser)
+                                    iconSource: ClarityIcons.navSpaces
+                                    text: root.openInSpaceLabel
+                                    onClicked: if (root.appController && typeof root.appController.openSpaceFromNotification === "function") {
+                                        root.appController.openSpaceFromNotification(
+                                            root.targetSpaceId, root.targetPostId, root.selectedId)
                                     }
-                                }
-
-                                ClarityButton {
-                                    objectName: "activityDetailBrowserBtn"
-                                    visible: (root.targetType === "memo" || root.targetType === "whiteboard" || root.isOfficeTarget || root.isPdfTarget) && root.hasValidHttpUrl
-                                    variant: "secondary"
-                                    implicitHeight: 38
-                                    iconSource: ClarityIcons.messageExternalLink
-                                    text: ClarityStrings.feedOpenInBrowserAction
-                                    onClicked: if (root.appController) root.appController.openSelectedNotification(true)
-                                }
-
-                                ClarityButton {
-                                    objectName: "activityDetailCopyLinkBtn"
-                                    visible: root.hasValidHttpUrl
-                                    variant: "secondary"
-                                    implicitHeight: 38
-                                    iconSource: ClarityIcons.messageLink
-                                    text: ClarityStrings.feedCopyLink
-                                    onClicked: if (root.appController) root.appController.copyNotificationLink(root.effectiveUrl)
-                                }
-                            }
-
-                            // Subtle footer with read/unread toggle & domain metadata
-                            Rectangle {
-                                Layout.fillWidth: true
-                                Layout.topMargin: ClarityTokens.space_s4
-                                Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
-                                color: ClarityTokens.separator
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: ClarityTokens.space_s12
-
-                                ClarityButton {
-                                    objectName: "activityDetailToggleReadBtn"
-                                    Layout.leftMargin: -ClarityTokens.space_s8
-                                    variant: "ghost"
-                                    alignLeft: true
-                                    implicitHeight: 30
-                                    iconSource: root.isRead ? ClarityIcons.navActivity : ClarityIcons.actionCheckDouble
-                                    text: root.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead
-                                    Accessible.checkable: true
-                                    Accessible.checked: root.isRead
-                                    onClicked: if (root.appController) root.appController.toggleSelectedNotificationRead()
-                                }
-
-                                Item { Layout.fillWidth: true }
-
-                                Text {
-                                    visible: root.urlHost.length > 0
-                                    text: root.urlHost
-                                    color: ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                    elide: Text.ElideRight
                                 }
                             }
                         }

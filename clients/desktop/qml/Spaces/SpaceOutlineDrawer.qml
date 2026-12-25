@@ -3,10 +3,10 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
 
-// Single Space Outline Sheet/Drawer (`ADR-0018`):
-// Holds Description, Subspaces (click switches lens), Stages (skipping hidden),
-// Leads & Members, external `Join video meeting ↗` (NEVER disguised as LiveKit),
-// `Open in browser`, `Pin/Unpin`, and `Join Space` (with `would_join` preview if non-member).
+// Single Space Outline Sheet/Drawer (`docs/SPACES-UX-CONCEPT.md` §3.1 #5):
+// Space structure FIRST (Description, Subspaces, Stages, Leads & Members),
+// then Space actions BELOW structure (`Pin`/`Unpin`, `Join video meeting ↗` external Jitsi,
+// `Open in browser ↗`, and Space DB links).
 Rectangle {
     id: root
     objectName: "spaceOutlineDrawer"
@@ -42,7 +42,6 @@ Rectangle {
 
     color: ClarityTokens.surfaceCanvas
 
-    // Left hairline separator
     Rectangle {
         anchors.left: parent.left
         anchors.top: parent.top
@@ -120,7 +119,7 @@ Rectangle {
                 width: parent.width - ClarityTokens.space_s32
                 spacing: ClarityTokens.space_s16
 
-                // Space Name + Description
+                // 1. Space Name + Description
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: ClarityTokens.space_s8
@@ -189,69 +188,76 @@ Rectangle {
                     }
                 }
 
-                // Quick Actions: Pin/Unpin, External Join Video Meeting, Open in Browser
-                Flow {
+                // 2. Subspaces (clicking switches lens!)
+                ColumnLayout {
+                    visible: root.subspaces.length > 0
                     Layout.fillWidth: true
                     spacing: ClarityTokens.space_s8
 
-                    ClarityButton {
-                        objectName: "spaceOutlinePinBtn"
-                        variant: "secondary"
-                        implicitHeight: 32
-                        iconSource: root.isPinned ? ClarityIcons.actionUnpin : ClarityIcons.actionPin
-                        text: root.isPinned ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin
-                        onClicked: if (root.appController && root.spaceId.length > 0) {
-                            root.appController.pinSpace(root.spaceId, !root.isPinned)
-                        }
+                    Text {
+                        textFormat: Text.PlainText
+                        text: ClarityStrings.spacesSubspaces.toUpperCase()
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 0.6
                     }
-
-                    // External Jitsi meeting link — explicitly external, NEVER disguised as LiveKit!
-                    ClarityButton {
-                        objectName: "spaceOutlineVideoMeetingBtn"
-                        visible: root.videoCallUrl.length > 0
-                        variant: "secondary"
-                        implicitHeight: 32
-                        iconSource: ClarityIcons.messageExternalLink
-                        text: ClarityStrings.spacesJoinVideoMeeting + " ↗"
-                        onClicked: if (root.appController) root.appController.openExternalUrl(root.videoCallUrl)
-                    }
-
-                    ClarityButton {
-                        objectName: "spaceOutlineBrowserBtn"
-                        visible: root.spaceUrl.length > 0
-                        variant: "secondary"
-                        implicitHeight: 32
-                        iconSource: ClarityIcons.messageExternalLink
-                        text: ClarityStrings.spacesOpenInBrowser
-                        onClicked: if (root.appController) root.appController.openExternalUrl(root.spaceUrl)
-                    }
-                }
-
-                // Space DB Links (`Space.links` -> unified `openLink(url)` router!)
-                ColumnLayout {
-                    visible: root.spaceLinks.length > 0
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s4
 
                     Repeater {
-                        model: root.spaceLinks
+                        model: root.subspaces
 
-                        ClarityButton {
+                        Rectangle {
                             required property var modelData
-                            readonly property string linkUri: modelData.uri ? String(modelData.uri) : (modelData.url ? String(modelData.url) : "")
-                            visible: linkUri.length > 0
                             Layout.fillWidth: true
-                            variant: "secondary"
-                            alignLeft: true
-                            implicitHeight: 32
-                            iconSource: ClarityIcons.messageLink
-                            text: (modelData.title && String(modelData.title).length > 0) ? String(modelData.title) : linkUri
-                            onClicked: if (root.appController) root.appController.openLink(linkUri)
+                            implicitHeight: 44
+                            radius: ClarityTokens.radius_r6
+                            color: subHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+
+                            HoverHandler { id: subHover }
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: ClarityTokens.space_s12
+                                anchors.rightMargin: ClarityTokens.space_s12
+                                spacing: ClarityTokens.space_s8
+
+                                ClarityAvatar {
+                                    size: 24
+                                    monogram: modelData.avatar_monogram ? String(modelData.avatar_monogram) : "S"
+                                    colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 1
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: modelData.display_name ? String(modelData.display_name) : ""
+                                    color: ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                    font.weight: Font.Medium
+                                    elide: Text.ElideRight
+                                }
+
+                                ClarityIcon {
+                                    iconUrl: ClarityIcons.actionChevronRight
+                                    size: 14
+                                    color: ClarityTokens.textTertiary
+                                }
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (root.appController && modelData.id) {
+                                    root.appController.activateSpaceLens(String(modelData.id))
+                                }
+                            }
                         }
                     }
                 }
 
-                // Authored Stages (skipping `is_hidden`)
+                // 3. Authored Stages (skipping `is_hidden`)
                 ColumnLayout {
                     visible: root.visibleStages.length > 0
                     Layout.fillWidth: true
@@ -345,76 +351,7 @@ Rectangle {
                     }
                 }
 
-                // Subspaces (clicking switches lens!)
-                ColumnLayout {
-                    visible: root.subspaces.length > 0
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s8
-
-                    Text {
-                        textFormat: Text.PlainText
-                        text: ClarityStrings.spacesSubspaces.toUpperCase()
-                        color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_caption
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: 0.6
-                    }
-
-                    Repeater {
-                        model: root.subspaces
-
-                        Rectangle {
-                            required property var modelData
-                            Layout.fillWidth: true
-                            implicitHeight: 44
-                            radius: ClarityTokens.radius_r6
-                            color: subHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
-                            border.width: Clarity.hairline(Screen.devicePixelRatio)
-                            border.color: ClarityTokens.separator
-
-                            HoverHandler { id: subHover }
-
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: ClarityTokens.space_s12
-                                anchors.rightMargin: ClarityTokens.space_s12
-                                spacing: ClarityTokens.space_s8
-
-                                ClarityAvatar {
-                                    size: 24
-                                    monogram: modelData.avatar_monogram ? String(modelData.avatar_monogram) : "S"
-                                    colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 1
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: modelData.display_name ? String(modelData.display_name) : ""
-                                    color: ClarityTokens.textPrimary
-                                    font.pixelSize: ClarityTokens.fontSize_secondary
-                                    font.weight: Font.Medium
-                                    elide: Text.ElideRight
-                                }
-
-                                ClarityIcon {
-                                    iconUrl: ClarityIcons.actionChevronRight
-                                    size: 14
-                                    color: ClarityTokens.textTertiary
-                                }
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController && modelData.id) {
-                                    root.appController.activateSpaceLens(String(modelData.id))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Leads
+                // 4. Leads
                 ColumnLayout {
                     visible: root.leads.length > 0
                     Layout.fillWidth: true
@@ -456,7 +393,7 @@ Rectangle {
                     }
                 }
 
-                // Members
+                // 5. Members
                 ColumnLayout {
                     visible: root.members.length > 0
                     Layout.fillWidth: true
@@ -516,6 +453,81 @@ Rectangle {
                         implicitHeight: 32
                         text: qsTr("Load more")
                         onClicked: if (root.appController) root.appController.loadMoreSpaceMembers()
+                    }
+                }
+
+                // 6. Space Actions BELOW Space structure (`Unpin`/`Pin`, `Join video meeting ↗`, `Open in browser ↗`, DB links)
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                ColumnLayout {
+                    objectName: "spaceOutlineActionsSection"
+                    Layout.fillWidth: true
+                    spacing: ClarityTokens.space_s8
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityButton {
+                            objectName: "spaceOutlinePinBtn"
+                            variant: "secondary"
+                            active: root.isPinned
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.actionPin
+                            text: root.isPinned ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin
+                            onClicked: if (root.appController && root.spaceId.length > 0) {
+                                root.appController.pinSpace(root.spaceId, !root.isPinned)
+                            }
+                        }
+
+                        // External Jitsi meeting link — explicitly external, NEVER disguised as LiveKit!
+                        ClarityButton {
+                            objectName: "spaceOutlineVideoMeetingBtn"
+                            visible: root.videoCallUrl.length > 0
+                            variant: "secondary"
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.messageExternalLink
+                            text: ClarityStrings.spacesJoinVideoMeeting + " ↗"
+                            onClicked: if (root.appController) root.appController.openExternalUrl(root.videoCallUrl)
+                        }
+
+                        ClarityButton {
+                            objectName: "spaceOutlineBrowserBtn"
+                            visible: root.spaceUrl.length > 0
+                            variant: "secondary"
+                            implicitHeight: 32
+                            iconSource: ClarityIcons.messageExternalLink
+                            text: ClarityStrings.spacesOpenInBrowser + " ↗"
+                            onClicked: if (root.appController) root.appController.openExternalUrl(root.spaceUrl)
+                        }
+                    }
+
+                    // Space DB Links (`Space.links` -> unified `openLink(url)` router!)
+                    ColumnLayout {
+                        visible: root.spaceLinks.length > 0
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s4
+
+                        Repeater {
+                            model: root.spaceLinks
+
+                            ClarityButton {
+                                required property var modelData
+                                readonly property string linkUri: modelData.uri ? String(modelData.uri) : (modelData.url ? String(modelData.url) : "")
+                                visible: linkUri.length > 0
+                                Layout.fillWidth: true
+                                variant: "secondary"
+                                alignLeft: true
+                                implicitHeight: 32
+                                iconSource: ClarityIcons.messageLink
+                                text: (modelData.title && String(modelData.title).length > 0) ? String(modelData.title) : linkUri
+                                onClicked: if (root.appController) root.appController.openLink(linkUri)
+                            }
+                        }
                     }
                 }
             }

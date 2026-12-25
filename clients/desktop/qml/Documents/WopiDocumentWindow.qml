@@ -186,25 +186,6 @@ Window {
                 }
 
                 ClarityButton {
-                    objectName: "wopiReloadBtn"
-                    variant: "secondary"
-                    implicitHeight: 30
-                    iconSource: ClarityIcons.statusRefresh
-                    text: ClarityStrings.officeReload
-                    onClicked: if (root.wopi) root.wopi.reloadSession()
-                }
-
-                ClarityButton {
-                    objectName: "wopiOpenBrowserBtn"
-                    visible: root.hasWebUrl
-                    variant: "secondary"
-                    implicitHeight: 30
-                    iconSource: ClarityIcons.messageExternalLink
-                    text: ClarityStrings.officeOpenInBrowser
-                    onClicked: if (root.wopi) root.wopi.openInBrowser()
-                }
-
-                ClarityButton {
                     objectName: "wopiDiscussionToggleBtn"
                     visible: root.hasDiscussion
                     variant: "secondary"
@@ -213,6 +194,37 @@ Window {
                     iconSource: ClarityIcons.spacesDiscussion
                     text: ClarityStrings.spacesDiscussion
                     onClicked: if (root.wopi) root.wopi.toggleDiscussion()
+                }
+
+                // `⋯` Overflow menu (manual Reload + Open in browser ↗ moved out of primary bar)
+                ClarityButton {
+                    id: wopiMoreBtn
+                    objectName: "wopiMoreMenuBtn"
+                    variant: "icon"
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    iconSource: ClarityIcons.actionMore
+                    accessibleLabel: ClarityStrings.activityFilterShow
+                    onClicked: wopiOverflowMenu.popup(0, height + 2)
+
+                    Menu {
+                        id: wopiOverflowMenu
+                        objectName: "wopiOverflowMenu"
+
+                        MenuItem {
+                            objectName: "wopiReloadMenuItem"
+                            text: ClarityStrings.officeReload
+                            onTriggered: if (root.wopi) root.wopi.reloadSession()
+                        }
+
+                        MenuItem {
+                            objectName: "wopiOpenBrowserMenuItem"
+                            visible: root.hasWebUrl
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.officeOpenInBrowser + " ↗"
+                            onTriggered: if (root.wopi) root.wopi.openInBrowser()
+                        }
+                    }
                 }
             }
 
@@ -225,16 +237,13 @@ Window {
             }
         }
 
-        // Inline Edit-Denied / Error Banner
+        // Inline Error Banner ONLY (single `View only` badge lives in header — never repeat 4x!)
         Rectangle {
-            visible: Boolean(root.wopi && ((root.wopi.errorText && root.wopi.errorText.length > 0) ||
-                                           (root.isViewOnly && root.wopi.editDeniedReason && root.wopi.editDeniedReason.length > 0)))
+            visible: Boolean(root.wopi && root.wopi.errorText && root.wopi.errorText.length > 0)
             objectName: "wopiStatusBanner"
             Layout.fillWidth: true
             Layout.preferredHeight: 36
-            color: (root.wopi && root.wopi.errorText && root.wopi.errorText.length > 0)
-                   ? Qt.rgba(ClarityTokens.danger.r, ClarityTokens.danger.g, ClarityTokens.danger.b, 0.12)
-                   : ClarityTokens.surfaceRaised
+            color: Qt.rgba(ClarityTokens.danger.r, ClarityTokens.danger.g, ClarityTokens.danger.b, 0.12)
 
             RowLayout {
                 anchors.fill: parent
@@ -245,11 +254,8 @@ Window {
                 Text {
                     Layout.fillWidth: true
                     textFormat: Text.PlainText
-                    text: (root.wopi && root.wopi.errorText && root.wopi.errorText.length > 0)
-                          ? String(root.wopi.errorText)
-                          : (root.wopi ? String(root.wopi.editDeniedReason) : "")
-                    color: (root.wopi && root.wopi.errorText && root.wopi.errorText.length > 0)
-                           ? ClarityTokens.danger : ClarityTokens.textSecondary
+                    text: (root.wopi && root.wopi.errorText) ? String(root.wopi.errorText) : ""
+                    color: ClarityTokens.danger
                     font.pixelSize: ClarityTokens.fontSize_caption
                     elide: Text.ElideRight
                 }

@@ -3,31 +3,67 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
 
-// Spaces Column 2 Sidebar (`ADR-0018`):
-// - No active lens: Personal Switcher (`Continue working`, `Pinned`, `All my Spaces`) — ZERO Space homepage!
-// - Active lens: Scoped Working List (`All | Needs you | Posts | Docs | Updates`, visible Stages selector,
-//   typed Posts list, OR Review Mode Response queue).
+// Spaces Column 2 Sidebar (`docs/SPACES-UX-CONCEPT.md` §3 & §3.2):
+// - Sidebar-only Switcher (`showSwitcher`): `Continue working`, `Pinned`, and `Other Spaces`
+//   (`All my Spaces` only when there are no pins). Pin icon shows STATE (filled/accent when pinned,
+//   NEVER crossed-out unpin). Switching here when a Space is active leaves the canvas item open!
+// - Active Space Lens: single-row `All · Posts · Docs · Updates` chips, deduplicated `Needs you (n)`
+//   band (up to 3 rows + `+N more`, omitted when 0) above `This stage` (stage selector as header,
+//   authored order, omitting stage label on rows unless `All stages` selected).
+// - Review Mode: `Review · <title> · 2 / 3 ×` header + response queue; restores working-list scroll on exit.
 Rectangle {
     id: root
     objectName: "spacesSidebarPane"
 
     property var appController: null
+    property bool needsYouExpanded: false
+    property real savedWorkingListContentY: 0
 
     readonly property string activeLensId: (appController && appController.activeSpaceLensId) ? appController.activeSpaceLensId : ""
     readonly property bool hasActiveLens: activeLensId.length > 0
+    readonly property bool showSwitcher: !hasActiveLens || Boolean(appController && appController.spacesSwitcherOpen)
     readonly property var detail: (appController && appController.activeSpaceDetail) ? appController.activeSpaceDetail : ({})
     readonly property var summary: (detail && detail.summary) ? detail.summary : ({})
     readonly property string activeSpaceName: summary.display_name ? String(summary.display_name) : ""
-    readonly property bool activeSpacePinned: Boolean(summary.is_pinned_local)
     readonly property string currentScope: (appController && appController.spaceScope) ? appController.spaceScope : "all"
     readonly property string activeStageId: (appController && appController.activeSpaceStageId) ? appController.activeSpaceStageId : ""
     readonly property var visibleStages: (appController && appController.spaceVisibleStages) ? appController.spaceVisibleStages : []
     readonly property bool inReviewMode: Boolean(appController && appController.spaceReviewMode)
     readonly property var mySpaces: (appController && appController.mySpaces) ? appController.mySpaces : []
     readonly property var pinnedSpaces: (appController && appController.pinnedSpaces) ? appController.pinnedSpaces : []
+    readonly property var otherSpaces: {
+        if (appController && appController.otherSpaces !== undefined) return appController.otherSpaces
+        const out = []
+        for (let i = 0; i < mySpaces.length; ++i) {
+            if (mySpaces[i] && !mySpaces[i].is_pinned_local) out.push(mySpaces[i])
+        }
+        return out
+    }
     readonly property var continueWorking: (appController && appController.continueWorkingItems) ? appController.continueWorkingItems : []
-    readonly property var posts: (appController && appController.spacePosts) ? appController.spacePosts : []
+    readonly property var needsYouItems: (appController && appController.spaceNeedsYouItems) ? appController.spaceNeedsYouItems : []
+    readonly property var workingPosts: (appController && appController.spaceWorkingListPosts !== undefined)
+                                        ? appController.spaceWorkingListPosts
+                                        : ((appController && appController.spacePosts) ? appController.spacePosts : [])
     readonly property var responses: (appController && appController.activePostResponses) ? appController.activePostResponses : []
+    readonly property string activeCalloutTitle:
+        (appController && appController.activePostDetail && appController.activePostDetail.title)
+        ? String(appController.activePostDetail.title) : ""
+
+    onInReviewModeChanged: {
+        if (inReviewMode) {
+            savedWorkingListContentY = workingListFlick.contentY
+        } else {
+            Qt.callLater(function() {
+                const maxY = Math.max(0, workingListFlick.contentHeight - workingListFlick.height)
+                workingListFlick.contentY = Math.min(savedWorkingListContentY, maxY)
+            })
+        }
+    }
+
+    onActiveLensIdChanged: {
+        needsYouExpanded = false
+        savedWorkingListContentY = 0
+    }
 
     function iconForPost(post) {
         if (!post) return ClarityIcons.docMemo
@@ -59,11 +95,52 @@ Rectangle {
         return ClarityIcons.docMemo
     }
 
-    function scrollFlickHorizontal(flick, dx, dy) {
-        const maxX = Math.max(0, flick.contentWidth - flick.width)
-        if (maxX <= 0) return
-        const raw = Math.abs(dy) > Math.abs(dx) ? dy : dx
-        flick.contentX = Math.max(0, Math.min(maxX, flick.contentX - (raw / 120.0) * 64.0))
+    function pollVotesLabel(post) {
+        if (!post || post.content_kind !== "poll" || !post.poll) return ""
+        const poll = post.poll
+        const hasVoted = Boolean(poll.my_votes && poll.my_votes.length > 0)
+        const vis = poll.results_visibility ? String(poll.results_visibility) : "visible"
+        const hasTotal = poll.total_votes !== undefined
+        const canShowTotal = (root.appController && typeof root.appController.shouldShowPollTotal === "function")
+                             ? root.appController.shouldShowPollTotal(hasVoted, vis, hasTotal)
+                             : (hasTotal && (hasVoted || vis !== "hidden"))
+        if (!canShowTotal) return ""
+        const vc = Number(poll.total_votes)
+        return vc === 1
+               ? ClarityStrings.spacesPollVotesOne
+               : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: vc })
+    }
+
+    function subMetaForPost(post, includeStageName) {
+        if (!post) return ""
+        const parts = []
+        if (includeStageName && post.stage_name && String(post.stage_name).length > 0) {
+            parts.push(String(post.stage_name))
+        }
+        if (post.response_count && Number(post.response_count) > 0) {
+            const rc = Number(post.response_count)
+            parts.push(rc === 1 ? ClarityStrings.spacesResponsesOne
+                                : ClarityStrings.format(ClarityStrings.spacesResponsesMany, { count: rc }))
+        }
+        const pollTxt = pollVotesLabel(post)
+        if (pollTxt.length > 0) {
+            parts.push(pollTxt)
+        }
+        return parts.join(" · ")
+    }
+
+    readonly property string stageHeaderLabel: {
+        if (!root.activeStageId || root.activeStageId.length === 0) {
+            return ClarityStrings.spacesAllStages
+        }
+        for (let i = 0; i < root.visibleStages.length; ++i) {
+            const st = root.visibleStages[i]
+            if (st && String(st.id) === root.activeStageId) {
+                const name = st.name ? String(st.name) : ClarityStrings.spacesThisStage
+                return ClarityStrings.spacesThisStage + " · " + name
+            }
+        }
+        return ClarityStrings.spacesThisStage
     }
 
     color: ClarityTokens.surfaceSidebar
@@ -77,13 +154,13 @@ Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: ClarityTokens.layout_headerHeight
 
-            // Switcher Header (no active lens)
+            // Switcher Header (cold launch OR sidebar-only Switcher toggled while a Space is active)
             RowLayout {
-                visible: !root.hasActiveLens
+                visible: root.showSwitcher
                 anchors.fill: parent
                 anchors.leftMargin: ClarityTokens.space_s16
                 anchors.rightMargin: ClarityTokens.space_s12
-                spacing: ClarityTokens.space_s8
+                spacing: ClarityTokens.space_s4
 
                 Text {
                     Layout.fillWidth: true
@@ -95,18 +172,26 @@ Rectangle {
                     elide: Text.ElideRight
                 }
 
+                // When toggled over an active Space, allow returning cleanly to the Space's working list
                 ClarityButton {
-                    objectName: "spacesRefreshBtn"
+                    objectName: "spacesCloseSwitcherBtn"
+                    visible: root.hasActiveLens
                     variant: "icon"
-                    iconSource: ClarityIcons.statusRefresh
-                    accessibleLabel: ClarityStrings.timelineRetry
-                    onClicked: if (root.appController) root.appController.refreshSpaces()
+                    implicitWidth: 28
+                    implicitHeight: 28
+                    iconSource: ClarityIcons.actionClose
+                    accessibleLabel: ClarityStrings.inspectorClose
+                    ToolTip.visible: hovered
+                    ToolTip.text: root.activeSpaceName
+                    onClicked: if (root.appController && typeof root.appController.closeSpacesSidebarSwitcher === "function") {
+                        root.appController.closeSpacesSidebarSwitcher()
+                    }
                 }
             }
 
-            // Active Space Lens Header (`<Space Name> ⌄` -> opens Outline + `All Spaces` clear button)
+            // Active Space Lens Header (`‹` opens sidebar-only Switcher; `<Space Name> ⌄` opens Outline)
             RowLayout {
-                visible: root.hasActiveLens
+                visible: !root.showSwitcher
                 anchors.fill: parent
                 anchors.leftMargin: ClarityTokens.space_s8
                 anchors.rightMargin: ClarityTokens.space_s8
@@ -118,10 +203,17 @@ Rectangle {
                     implicitWidth: 30
                     implicitHeight: 30
                     iconSource: ClarityIcons.actionChevronLeft
-                    accessibleLabel: ClarityStrings.spacesClearLens
+                    accessibleLabel: ClarityStrings.spacesTitle
                     ToolTip.visible: hovered
-                    ToolTip.text: ClarityStrings.spacesClearLens
-                    onClicked: if (root.appController) root.appController.clearSpaceLens()
+                    ToolTip.text: ClarityStrings.spacesTitle
+                    onClicked: {
+                        if (!root.appController) return
+                        if (typeof root.appController.openSpacesSidebarSwitcher === "function") {
+                            root.appController.openSpacesSidebarSwitcher()
+                        } else {
+                            root.appController.clearSpaceLens()
+                        }
+                    }
                 }
 
                 Rectangle {
@@ -165,19 +257,6 @@ Rectangle {
                 }
 
                 ClarityButton {
-                    objectName: "spacesHeaderPinBtn"
-                    variant: "icon"
-                    implicitWidth: 30
-                    implicitHeight: 30
-                    active: root.activeSpacePinned
-                    iconSource: root.activeSpacePinned ? ClarityIcons.actionUnpin : ClarityIcons.actionPin
-                    accessibleLabel: root.activeSpacePinned ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin
-                    ToolTip.visible: hovered
-                    ToolTip.text: root.activeSpacePinned ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin
-                    onClicked: if (root.appController) root.appController.pinSpace(root.activeLensId, !root.activeSpacePinned)
-                }
-
-                ClarityButton {
                     objectName: "spacesHeaderOutlineBtn"
                     variant: "icon"
                     implicitWidth: 30
@@ -202,9 +281,9 @@ Rectangle {
             }
         }
 
-        // ---- MODE A: PERSONAL SPACES SWITCHER (no active lens) ----
+        // ---- MODE A: PERSONAL SPACES SWITCHER (cold launch OR sidebar-only Switcher) ----
         Flickable {
-            visible: !root.hasActiveLens
+            visible: root.showSwitcher
             objectName: "spacesSwitcherList"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -299,7 +378,7 @@ Rectangle {
                     }
                 }
 
-                // 2. Pinned Spaces (local only)
+                // 2. Pinned Spaces (listed ONLY here, NOT duplicated below; pin icon shows STATE!)
                 ColumnLayout {
                     visible: root.pinnedSpaces.length > 0
                     Layout.fillWidth: true
@@ -320,10 +399,16 @@ Rectangle {
 
                         Rectangle {
                             required property var modelData
+                            readonly property string sid: modelData.id ? String(modelData.id) : ""
+                            readonly property bool isCurrentSpace: sid.length > 0 && sid === root.activeLensId
+
+                            objectName: "spacePinnedRow_" + sid
                             Layout.fillWidth: true
                             implicitHeight: pinRow.implicitHeight + ClarityTokens.space_s16
                             radius: ClarityTokens.radius_r6
-                            color: pinHover.hovered ? ClarityTokens.surfaceHover : "transparent"
+                            color: isCurrentSpace
+                                   ? ClarityTokens.surfaceSelected
+                                   : (pinHover.hovered ? ClarityTokens.surfaceHover : "transparent")
 
                             HoverHandler { id: pinHover }
 
@@ -356,7 +441,7 @@ Rectangle {
                                     }
 
                                     Text {
-                                        visible: modelData.current_stage_name && String(modelData.current_stage_name).length > 0
+                                        visible: Boolean(modelData.current_stage_name && String(modelData.current_stage_name).length > 0)
                                         Layout.fillWidth: true
                                         textFormat: Text.PlainText
                                         text: modelData.current_stage_name ? String(modelData.current_stage_name) : ""
@@ -366,14 +451,19 @@ Rectangle {
                                     }
                                 }
 
+                                // Pin icon shows STATE (filled/active pin — NEVER crossed-out unpin!)
                                 ClarityButton {
+                                    objectName: "spacePinnedStateBtn_" + sid
                                     variant: "icon"
                                     implicitWidth: 26
                                     implicitHeight: 26
-                                    iconSource: ClarityIcons.actionUnpin
+                                    active: true
+                                    iconSource: ClarityIcons.actionPin
                                     accessibleLabel: ClarityStrings.spacesUnpin
-                                    onClicked: if (root.appController && modelData.id) {
-                                        root.appController.pinSpace(String(modelData.id), false)
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: ClarityStrings.spacesUnpin
+                                    onClicked: if (root.appController && sid.length > 0) {
+                                        root.appController.pinSpace(sid, false)
                                     }
                                 }
                             }
@@ -382,23 +472,26 @@ Rectangle {
                                 anchors.fill: parent
                                 anchors.rightMargin: 34
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController && modelData.id) {
-                                    root.appController.activateSpaceLens(String(modelData.id))
+                                onClicked: if (root.appController && sid.length > 0) {
+                                    root.appController.activateSpaceLens(sid)
                                 }
                             }
                         }
                     }
                 }
 
-                // 3. All my Spaces
+                // 3. Other Spaces (or `All my Spaces` ONLY when there are no pins!)
                 ColumnLayout {
+                    visible: root.otherSpaces.length > 0 || root.mySpaces.length === 0
                     Layout.fillWidth: true
                     spacing: ClarityTokens.space_s4
 
                     Text {
-                        objectName: "spacesSectionAllMySpaces"
+                        objectName: "spacesSectionOtherOrAll"
                         textFormat: Text.PlainText
-                        text: ClarityStrings.spacesAllMySpaces.toUpperCase()
+                        text: (root.pinnedSpaces.length > 0
+                               ? ClarityStrings.spacesOtherSpaces
+                               : ClarityStrings.spacesAllMySpaces).toUpperCase()
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.DemiBold
@@ -406,11 +499,12 @@ Rectangle {
                     }
 
                     Repeater {
-                        model: root.mySpaces
+                        model: root.otherSpaces
 
                         Rectangle {
                             required property var modelData
-                            readonly property bool isPinned: Boolean(modelData.is_pinned_local)
+                            readonly property string sid: modelData.id ? String(modelData.id) : ""
+                            readonly property bool isCurrentSpace: sid.length > 0 && sid === root.activeLensId
                             readonly property string metaLine: {
                                 const parts = []
                                 if (modelData.parent_title && String(modelData.parent_title).length > 0) {
@@ -427,11 +521,13 @@ Rectangle {
                                 return parts.join(" · ")
                             }
 
-                            objectName: "spaceSwitcherRow_" + (modelData.id ? String(modelData.id) : "")
+                            objectName: "spaceSwitcherRow_" + sid
                             Layout.fillWidth: true
                             implicitHeight: allRow.implicitHeight + ClarityTokens.space_s16
                             radius: ClarityTokens.radius_r6
-                            color: allHover.hovered ? ClarityTokens.surfaceHover : "transparent"
+                            color: isCurrentSpace
+                                   ? ClarityTokens.surfaceSelected
+                                   : (allHover.hovered ? ClarityTokens.surfaceHover : "transparent")
 
                             HoverHandler { id: allHover }
 
@@ -478,11 +574,13 @@ Rectangle {
                                     variant: "icon"
                                     implicitWidth: 26
                                     implicitHeight: 26
-                                    active: isPinned
-                                    iconSource: isPinned ? ClarityIcons.actionUnpin : ClarityIcons.actionPin
-                                    accessibleLabel: isPinned ? ClarityStrings.spacesUnpin : ClarityStrings.spacesPin
-                                    onClicked: if (root.appController && modelData.id) {
-                                        root.appController.pinSpace(String(modelData.id), !isPinned)
+                                    active: false
+                                    iconSource: ClarityIcons.actionPin
+                                    accessibleLabel: ClarityStrings.spacesPin
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: ClarityStrings.spacesPin
+                                    onClicked: if (root.appController && sid.length > 0) {
+                                        root.appController.pinSpace(sid, true)
                                     }
                                 }
                             }
@@ -491,8 +589,8 @@ Rectangle {
                                 anchors.fill: parent
                                 anchors.rightMargin: 34
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController && modelData.id) {
-                                    root.appController.activateSpaceLens(String(modelData.id))
+                                onClicked: if (root.appController && sid.length > 0) {
+                                    root.appController.activateSpaceLens(sid)
                                 }
                             }
                         }
@@ -512,23 +610,22 @@ Rectangle {
 
         // ---- MODE B: ACTIVE SPACE LENS (Scoped Working List + Review Mode) ----
         ColumnLayout {
-            visible: root.hasActiveLens
+            visible: !root.showSwitcher
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
 
-            // Scope Chips Strip: wrapping Flow so ALL 5 chips fit cleanly with ZERO mid-word clipping!
+            // Single-row Scope Chips Strip: `All · Posts · Docs · Updates` (NO `Needs you` chip, zero orphan wrap!)
             Rectangle {
                 visible: !root.inReviewMode
                 Layout.fillWidth: true
-                Layout.preferredHeight: scopeChipsFlow.implicitHeight + ClarityTokens.space_s16
+                Layout.preferredHeight: 42
                 color: "transparent"
 
-                Flow {
-                    id: scopeChipsFlow
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
+                RowLayout {
+                    id: scopeChipsRow
+                    objectName: "spacesScopeChipsRow"
+                    anchors.fill: parent
                     anchors.leftMargin: ClarityTokens.space_s12
                     anchors.rightMargin: ClarityTokens.space_s12
                     spacing: ClarityTokens.space_s4
@@ -538,12 +635,6 @@ Rectangle {
                         text: ClarityStrings.spacesScopeAll
                         selected: root.currentScope === "all"
                         onClicked: if (root.appController) root.appController.setSpaceScope("all")
-                    }
-                    ClarityPill {
-                        objectName: "spaceScopeNeedsYou"
-                        text: ClarityStrings.spacesScopeNeedsYou
-                        selected: root.currentScope === "needs_you"
-                        onClicked: if (root.appController) root.appController.setSpaceScope("needs_you")
                     }
                     ClarityPill {
                         objectName: "spaceScopePosts"
@@ -563,6 +654,7 @@ Rectangle {
                         selected: root.currentScope === "updates"
                         onClicked: if (root.appController) root.appController.setSpaceScope("updates")
                     }
+                    Item { Layout.fillWidth: true }
                 }
 
                 Rectangle {
@@ -574,127 +666,7 @@ Rectangle {
                 }
             }
 
-            // Full-width Stage Selector Dropdown (skips `is_hidden` stages, ZERO mid-word clipping!)
-            Item {
-                visible: !root.inReviewMode && root.currentScope !== "updates" && root.visibleStages.length > 0
-                Layout.fillWidth: true
-                Layout.preferredHeight: 42
-
-                readonly property string activeStageDisplayText: {
-                    if (!root.activeStageId || root.activeStageId.length === 0) {
-                        return ClarityStrings.spacesAllStages
-                    }
-                    for (let i = 0; i < root.visibleStages.length; ++i) {
-                        const st = root.visibleStages[i]
-                        if (st && String(st.id) === root.activeStageId) {
-                            const base = st.name ? String(st.name) : ClarityStrings.spacesAllStages
-                            return st.is_current ? (base + " · " + ClarityStrings.spacesCurrentStage) : base
-                        }
-                    }
-                    return ClarityStrings.spacesAllStages
-                }
-
-                Rectangle {
-                    id: stageDropdownBtn
-                    objectName: "spaceStageDropdownBtn"
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: ClarityTokens.space_s12
-                    anchors.rightMargin: ClarityTokens.space_s12
-                    height: 30
-                    radius: ClarityTokens.radius_r6
-                    color: stageDropHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
-                    border.width: Clarity.hairline(Screen.devicePixelRatio)
-                    border.color: root.activeStageId.length > 0 ? ClarityTokens.accent : ClarityTokens.separator
-
-                    HoverHandler { id: stageDropHover }
-
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: ClarityTokens.space_s8
-                        anchors.rightMargin: ClarityTokens.space_s8
-                        spacing: ClarityTokens.space_s8
-
-                        ClarityIcon {
-                            iconUrl: ClarityIcons.spacesStage
-                            size: 13
-                            color: root.activeStageId.length > 0 ? ClarityTokens.accent : ClarityTokens.textSecondary
-                        }
-
-                        Text {
-                            objectName: "spaceStageDropdownLabel"
-                            Layout.fillWidth: true
-                            textFormat: Text.PlainText
-                            text: parent.parent.parent.activeStageDisplayText
-                            color: root.activeStageId.length > 0 ? ClarityTokens.accent : ClarityTokens.textPrimary
-                            font.pixelSize: ClarityTokens.fontSize_caption
-                            font.weight: Font.Medium
-                            elide: Text.ElideRight
-                        }
-
-                        ClarityIcon {
-                            iconUrl: ClarityIcons.actionChevronDown
-                            size: 13
-                            color: ClarityTokens.textSecondary
-                        }
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: stageSelectorMenu.popup(0, stageDropdownBtn.height + 2)
-                    }
-
-                    Menu {
-                        id: stageSelectorMenu
-                        width: stageDropdownBtn.width
-
-                        MenuItem {
-                            text: ClarityStrings.spacesAllStages
-                            contentItem: Text {
-                                textFormat: Text.PlainText
-                                text: parent.text
-                                color: ClarityTokens.textPrimary
-                                font.pixelSize: ClarityTokens.fontSize_caption
-                                verticalAlignment: Text.AlignVCenter
-                                elide: Text.ElideRight
-                            }
-                            onTriggered: if (root.appController) root.appController.setSpaceStageId("")
-                        }
-
-                        Repeater {
-                            model: root.visibleStages
-
-                            MenuItem {
-                                required property var modelData
-                                readonly property string sid: modelData.id ? String(modelData.id) : ""
-                                text: (modelData.name ? String(modelData.name) : "") +
-                                      (modelData.is_current ? (" · " + ClarityStrings.spacesCurrentStage) : "")
-                                contentItem: Text {
-                                    textFormat: Text.PlainText
-                                    text: parent.text
-                                    color: ClarityTokens.textPrimary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                    verticalAlignment: Text.AlignVCenter
-                                    elide: Text.ElideRight
-                                }
-                                onTriggered: if (root.appController) root.appController.setSpaceStageId(sid)
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    height: Clarity.hairline(Screen.devicePixelRatio)
-                    color: ClarityTokens.separator
-                }
-            }
-
-            // Review Mode Header (when reviewing Callout responses)
+            // Review Mode Header (`Review · <callout> · 2 / 3 ×`)
             Rectangle {
                 visible: root.inReviewMode
                 objectName: "spacesReviewModeBanner"
@@ -709,16 +681,30 @@ Rectangle {
                     spacing: ClarityTokens.space_s8
 
                     Text {
+                        objectName: "spacesReviewHeaderText"
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         textFormat: Text.PlainText
-                        text: ClarityStrings.spacesReviewMode + " · " +
-                              ((root.appController && root.appController.activeResponseIndex >= 0)
-                               ? ((root.appController.activeResponseIndex + 1) + " / " + root.responses.length)
-                               : String(root.responses.length))
-                        color: ClarityTokens.accent
+                        text: ClarityStrings.format(ClarityStrings.spacesReviewHeader, {
+                            title: root.activeCalloutTitle.length > 0 ? root.activeCalloutTitle : ClarityStrings.spacesResponses,
+                            current: "",
+                            total: ""
+                        }).replace(" ·  / ", "").trim()
+                        color: ClarityTokens.accentText
                         font.pixelSize: ClarityTokens.fontSize_secondary
                         font.weight: Font.DemiBold
                         elide: Text.ElideRight
+                    }
+
+                    Text {
+                        objectName: "spacesReviewCounterText"
+                        textFormat: Text.PlainText
+                        text: "· " + ((root.appController && root.appController.activeResponseIndex >= 0)
+                                      ? (root.appController.activeResponseIndex + 1) : 1) +
+                              " / " + Math.max(1, root.responses.length)
+                        color: ClarityTokens.accentText
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.DemiBold
                     }
 
                     ClarityButton {
@@ -728,6 +714,8 @@ Rectangle {
                         implicitHeight: 28
                         iconSource: ClarityIcons.actionClose
                         accessibleLabel: ClarityStrings.inspectorClose
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.inspectorClose + " (Esc)"
                         onClicked: if (root.appController) root.appController.exitReviewMode()
                     }
                 }
@@ -802,7 +790,7 @@ Rectangle {
                             }
 
                             Text {
-                                visible: modelData.author && modelData.author.display_name
+                                visible: Boolean(modelData.author && modelData.author.display_name)
                                 Layout.fillWidth: true
                                 textFormat: Text.PlainText
                                 text: (modelData.author && modelData.author.display_name) ? String(modelData.author.display_name) : ""
@@ -821,133 +809,362 @@ Rectangle {
                 }
             }
 
-            // Scoped Working List (Posts / Docs / Needs you)
-            ListView {
+            // Scoped Working List (`Needs you (n)` band above `This stage` selector header + authored order)
+            Flickable {
+                id: workingListFlick
                 visible: !root.inReviewMode && root.currentScope !== "updates"
                 objectName: "spacesWorkingList"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
-                topMargin: ClarityTokens.space_s8
-                bottomMargin: ClarityTokens.space_s16
-                spacing: ClarityTokens.space_s4
-                model: root.posts
+                contentWidth: width
+                contentHeight: workingListCol.implicitHeight + ClarityTokens.space_s24
                 boundsBehavior: Flickable.StopAtBounds
 
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                footer: Item {
-                    visible: Boolean(root.appController && root.appController.spacePostsHasNextPage)
-                    width: ListView.view ? ListView.view.width : 0
-                    height: visible ? 44 : 0
+                ColumnLayout {
+                    id: workingListCol
+                    x: 0
+                    y: ClarityTokens.space_s8
+                    width: workingListFlick.width
+                    spacing: ClarityTokens.space_s4
 
-                    ClarityButton {
-                        objectName: "spacesLoadMorePostsBtn"
-                        anchors.centerIn: parent
-                        variant: "secondary"
-                        implicitHeight: 30
-                        text: qsTr("Load more")
-                        onClicked: if (root.appController) root.appController.loadMoreSpacePosts()
-                    }
-                }
+                    // 1. Deduplicated `Needs you (n)` band (up to 3 rows + `+N more`, omitted when 0!)
+                    ColumnLayout {
+                        visible: root.needsYouItems.length > 0
+                        objectName: "spacesNeedsYouBand"
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s4
 
-                delegate: Item {
-                    required property var modelData
-                    readonly property string pid: modelData.id ? String(modelData.id) : ""
-                    readonly property bool selected: root.appController && root.appController.activePostId === pid
-                    readonly property string subMeta: {
-                        const parts = []
-                        if (modelData.stage_name && String(modelData.stage_name).length > 0) {
-                            parts.push(String(modelData.stage_name))
+                        Text {
+                            objectName: "spacesNeedsYouBandHeader"
+                            Layout.leftMargin: ClarityTokens.space_s16
+                            Layout.rightMargin: ClarityTokens.space_s16
+                            textFormat: Text.PlainText
+                            text: ClarityStrings.format(ClarityStrings.spacesNeedsYouBand, {
+                                count: root.needsYouItems.length
+                            }).toUpperCase()
+                            color: ClarityTokens.accent
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 0.6
                         }
-                        if (modelData.response_count && Number(modelData.response_count) > 0) {
-                            const rc = Number(modelData.response_count)
-                            parts.push(rc === 1 ? ClarityStrings.spacesResponsesOne
-                                                : ClarityStrings.format(ClarityStrings.spacesResponsesMany, { count: rc }))
+
+                        Repeater {
+                            model: root.needsYouExpanded
+                                   ? root.needsYouItems
+                                   : root.needsYouItems.slice(0, 3)
+
+                            Item {
+                                required property var modelData
+                                readonly property string pid: modelData.id ? String(modelData.id) : ""
+                                readonly property bool selected: root.appController && root.appController.activePostId === pid
+                                readonly property int newCnt: Number(modelData.needs_you_new_count || 0)
+
+                                Layout.fillWidth: true
+                                implicitHeight: nyCard.implicitHeight
+
+                                Rectangle {
+                                    id: nyCard
+                                    objectName: "spaceNeedsYouRow_" + pid
+                                    x: ClarityTokens.space_s8
+                                    width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                                    implicitHeight: nyRow.implicitHeight + ClarityTokens.space_s16
+                                    radius: ClarityTokens.radius_r10
+                                    color: selected ? ClarityTokens.surfaceSelected
+                                                    : (nyHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                                    HoverHandler { id: nyHover }
+
+                                    RowLayout {
+                                        id: nyRow
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.margins: ClarityTokens.space_s8
+                                        spacing: ClarityTokens.space_s8
+
+                                        ClarityIcon {
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 2
+                                            iconUrl: root.iconForPost(modelData)
+                                            size: 16
+                                            color: ClarityTokens.accent
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            spacing: 2
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 4
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    textFormat: Text.PlainText
+                                                    text: modelData.title ? String(modelData.title) : ""
+                                                    color: ClarityTokens.textPrimary
+                                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                                    font.weight: Font.DemiBold
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                Text {
+                                                    visible: newCnt > 0
+                                                    textFormat: Text.PlainText
+                                                    text: ClarityStrings.format(ClarityStrings.activityGroupNewCount, {
+                                                        title: "", count: newCnt
+                                                    }).trim()
+                                                    color: ClarityTokens.accent
+                                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+
+                                            Text {
+                                                visible: Boolean(modelData.needs_you_is_open_poll || (modelData.needs_you_excerpt && String(modelData.needs_you_excerpt).length > 0))
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                text: modelData.needs_you_is_open_poll
+                                                      ? ClarityStrings.spacesPollChooseOne
+                                                      : (modelData.needs_you_excerpt ? String(modelData.needs_you_excerpt) : "")
+                                                color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: if (root.appController) root.appController.selectSpacePost(pid)
+                                    }
+                                }
+                            }
                         }
-                        if (modelData.content_kind === "poll" && modelData.poll && modelData.poll.total_votes !== undefined) {
-                            const vc = Number(modelData.poll.total_votes)
-                            parts.push(vc === 1 ? ClarityStrings.spacesPollVotesOne
-                                                : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: vc }))
-                        }
-                        return parts.join(" · ")
-                    }
 
-                    width: ListView.view.width
-                    height: postRowCard.implicitHeight
+                        // `+N more` reveal button when > 3 Needs you items
+                        Rectangle {
+                            visible: !root.needsYouExpanded && root.needsYouItems.length > 3
+                            objectName: "spacesNeedsYouMoreBtn"
+                            Layout.fillWidth: true
+                            Layout.leftMargin: ClarityTokens.space_s12
+                            Layout.rightMargin: ClarityTokens.space_s12
+                            implicitHeight: 26
+                            radius: ClarityTokens.radius_r6
+                            color: nyMoreHover.hovered ? ClarityTokens.surfaceHover : "transparent"
 
-                    Rectangle {
-                        id: postRowCard
-                        objectName: "spacePostRow_" + pid
-                        x: ClarityTokens.space_s8
-                        width: Math.max(0, parent.width - ClarityTokens.space_s16)
-                        implicitHeight: postRowLayout.implicitHeight + ClarityTokens.space_s16
-                        radius: ClarityTokens.radius_r10
-                        color: selected ? ClarityTokens.surfaceSelected
-                                        : (postHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+                            HoverHandler { id: nyMoreHover }
 
-                        HoverHandler { id: postHover }
-
-                        RowLayout {
-                            id: postRowLayout
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: ClarityTokens.space_s8
-                            spacing: ClarityTokens.space_s8
-
-                            ClarityIcon {
-                                Layout.alignment: Qt.AlignTop
-                                Layout.topMargin: 2
-                                iconUrl: root.iconForPost(modelData)
-                                size: 16
-                                color: selected
-                                       ? ClarityTokens.accentText
-                                       : ClarityTokens.textSecondary
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.left: parent.left
+                                anchors.leftMargin: ClarityTokens.space_s4
+                                textFormat: Text.PlainText
+                                text: ClarityStrings.format(ClarityStrings.spacesNeedsYouMore, {
+                                    count: root.needsYouItems.length - 3
+                                })
+                                color: ClarityTokens.accent
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.Medium
                             }
 
-                            ColumnLayout {
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.needsYouExpanded = true
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: ClarityTokens.space_s16
+                            Layout.rightMargin: ClarityTokens.space_s16
+                            Layout.topMargin: ClarityTokens.space_s4
+                            Layout.bottomMargin: ClarityTokens.space_s4
+                            Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+                    }
+
+                    // 2. `This stage` header IS the Stage Selector Dropdown (skips `is_hidden` stages!)
+                    Rectangle {
+                        id: stageHeaderBtn
+                        objectName: "spaceStageDropdownBtn"
+                        visible: root.visibleStages.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: ClarityTokens.space_s8
+                        Layout.rightMargin: ClarityTokens.space_s8
+                        implicitHeight: 30
+                        radius: ClarityTokens.radius_r6
+                        color: stageHeaderHover.hovered ? ClarityTokens.surfaceHover : "transparent"
+
+                        HoverHandler { id: stageHeaderHover }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: ClarityTokens.space_s8
+                            anchors.rightMargin: ClarityTokens.space_s8
+                            spacing: ClarityTokens.space_s4
+
+                            Text {
+                                objectName: "spaceStageDropdownLabel"
                                 Layout.fillWidth: true
-                                spacing: 2
+                                textFormat: Text.PlainText
+                                text: root.stageHeaderLabel.toUpperCase()
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.DemiBold
+                                font.letterSpacing: 0.6
+                                elide: Text.ElideRight
+                            }
 
-                                Text {
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: modelData.title ? String(modelData.title) : ""
-                                    color: ClarityTokens.textPrimary
-                                    font.pixelSize: ClarityTokens.fontSize_secondary
-                                    font.weight: Font.DemiBold
-                                    elide: Text.ElideRight
-                                }
-
-                                Text {
-                                    visible: subMeta.length > 0
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: subMeta
-                                    color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                    elide: Text.ElideRight
-                                }
+                            ClarityIcon {
+                                iconUrl: ClarityIcons.actionChevronDown
+                                size: 13
+                                color: ClarityTokens.textSecondary
                             }
                         }
 
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: if (root.appController) root.appController.selectSpacePost(pid)
+                            onClicked: stageSelectorMenu.popup(0, stageHeaderBtn.height + 2)
+                        }
+
+                        Menu {
+                            id: stageSelectorMenu
+                            width: stageHeaderBtn.width
+
+                            MenuItem {
+                                text: (root.activeStageId.length === 0 ? "✓ " : "    ") + ClarityStrings.spacesAllStages
+                                onTriggered: if (root.appController) root.appController.setSpaceStageId("")
+                            }
+
+                            Repeater {
+                                model: root.visibleStages
+
+                                MenuItem {
+                                    required property var modelData
+                                    readonly property string sid: modelData.id ? String(modelData.id) : ""
+                                    text: (root.activeStageId === sid ? "✓ " : "    ") +
+                                          (modelData.name ? String(modelData.name) : "") +
+                                          (modelData.is_current ? (" · " + ClarityStrings.spacesCurrentStage) : "")
+                                    onTriggered: if (root.appController) root.appController.setSpaceStageId(sid)
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Working List rows in authored order (omit stage label unless `All stages` selected!)
+                    Repeater {
+                        model: root.workingPosts
+
+                        Item {
+                            required property var modelData
+                            readonly property string pid: modelData.id ? String(modelData.id) : ""
+                            readonly property bool selected: root.appController && root.appController.activePostId === pid
+                            readonly property bool showingAllStages: root.activeStageId.length === 0
+                            readonly property string subMeta: root.subMetaForPost(modelData, showingAllStages)
+
+                            Layout.fillWidth: true
+                            implicitHeight: postRowCard.implicitHeight
+
+                            Rectangle {
+                                id: postRowCard
+                                objectName: "spacePostRow_" + pid
+                                x: ClarityTokens.space_s8
+                                width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                                implicitHeight: postRowLayout.implicitHeight + ClarityTokens.space_s16
+                                radius: ClarityTokens.radius_r10
+                                color: selected ? ClarityTokens.surfaceSelected
+                                                : (postHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                                HoverHandler { id: postHover }
+
+                                RowLayout {
+                                    id: postRowLayout
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: ClarityTokens.space_s8
+                                    spacing: ClarityTokens.space_s8
+
+                                    ClarityIcon {
+                                        Layout.alignment: Qt.AlignTop
+                                        Layout.topMargin: 2
+                                        iconUrl: root.iconForPost(modelData)
+                                        size: 16
+                                        color: selected
+                                               ? ClarityTokens.accentText
+                                               : ClarityTokens.textSecondary
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: modelData.title ? String(modelData.title) : ""
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_secondary
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            objectName: "spacePostRowMeta_" + pid
+                                            visible: subMeta.length > 0
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: subMeta
+                                            color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (root.appController) root.appController.selectSpacePost(pid)
+                                }
+                            }
+                        }
+                    }
+
+                    Item {
+                        visible: Boolean(root.appController && root.appController.spacePostsHasNextPage)
+                        Layout.fillWidth: true
+                        implicitHeight: 44
+
+                        ClarityButton {
+                            objectName: "spacesLoadMorePostsBtn"
+                            anchors.centerIn: parent
+                            variant: "secondary"
+                            implicitHeight: 30
+                            text: qsTr("Load more")
+                            onClicked: if (root.appController) root.appController.loadMoreSpacePosts()
                         }
                     }
                 }
 
                 Text {
-                    visible: parent.count === 0
+                    visible: root.needsYouItems.length === 0 && root.workingPosts.length === 0
                     anchors.centerIn: parent
                     width: Math.min(220, parent.width - ClarityTokens.space_s32)
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
                     textFormat: Text.PlainText
-                    text: root.currentScope === "needs_you" ? ClarityStrings.spacesEmptyNeedsYou : ClarityStrings.spacesEmptyList
+                    text: ClarityStrings.spacesEmptyList
                     color: ClarityTokens.textSecondary
                     font.pixelSize: ClarityTokens.fontSize_secondary
                 }

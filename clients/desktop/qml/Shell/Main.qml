@@ -9,7 +9,7 @@ ApplicationWindow {
     visible: typeof AlkemioStartMinimized === "undefined" ? true : !AlkemioStartMinimized
     width: (typeof AlkemioInitialWidth !== "undefined" && AlkemioInitialWidth > 0) ? AlkemioInitialWidth : 1280
     height: (typeof AlkemioInitialHeight !== "undefined" && AlkemioInitialHeight > 0) ? AlkemioInitialHeight : 820
-    minimumWidth: 1040
+    minimumWidth: 860
     minimumHeight: 620
     title: AlkemioApp ? AlkemioApp.windowTitle : ClarityStrings.appName
     color: ClarityTokens.surfaceCanvas
@@ -43,13 +43,18 @@ ApplicationWindow {
                 !quickSwitcherOverlay.open && !rootLightbox.open &&
                 !isTextInputFocused())
 
-    readonly property bool spacesShortcutsEnabled:
+    // Modifier chords (`Ctrl+\`, `Ctrl+Shift+D`, `Ctrl+Shift+R`, `Ctrl+[`, `Ctrl+]`) MUST work
+    // even while focused inside the docked Memo editor (`WP-M7-1e`); ONLY bare keys (`Escape`, `J`, `K`)
+    // are gated on `!isTextInputFocused()`.
+    readonly property bool spacesChordShortcutsEnabled:
         Boolean(AlkemioApp && AlkemioApp.authState === "ready" &&
                 AlkemioApp.activeNavSection === "spaces" &&
                 AlkemioApp.activeSpaceLensId.length > 0 &&
                 AlkemioApp.callSurfaceMode !== "stage" &&
-                !quickSwitcherOverlay.open && !rootLightbox.open &&
-                !isTextInputFocused())
+                !quickSwitcherOverlay.open && !rootLightbox.open)
+
+    readonly property bool spacesShortcutsEnabled:
+        spacesChordShortcutsEnabled && !isTextInputFocused()
 
     // Unambiguous single-handler dispatchers for shared chords (`Ctrl+Shift+I` & `Ctrl+Tab`):
     // NEVER register two simultaneously enabled window-wide `Shortcut`s with the same sequence!
@@ -347,57 +352,79 @@ ApplicationWindow {
         enabled: window.activityShortcutsEnabled && AlkemioApp && AlkemioApp.selectedNotificationId.length > 0
         onActivated: if (AlkemioApp) AlkemioApp.clearNotificationSelection()
     }
+    Shortcut {
+        objectName: "shortcutActivityRefresh"
+        sequence: "Ctrl+R"
+        context: Qt.WindowShortcut
+        enabled: Boolean(AlkemioApp && AlkemioApp.authState === "ready" &&
+                         AlkemioApp.activeNavSection === "notifications" &&
+                         !quickSwitcherOverlay.open && !rootLightbox.open)
+        onActivated: if (AlkemioApp) AlkemioApp.refreshNotificationsFeed(false)
+    }
 
-    // WP-M7-1d Spaces keyboard shortcuts (`scope: "spaces"` — ZERO Qt Shortcut ambiguity:
-    // `Ctrl+Shift+I` & `Ctrl+Tab` share single window-wide handlers above; `Escape` is strictly
-    // mutually exclusive with `activityClearSelection` because activeNavSection is "spaces" vs "notifications").
+    // WP-M7-1d/1e Spaces keyboard shortcuts (`scope: "spaces"` — ZERO Qt Shortcut ambiguity:
+    // Modifier chords work while editing inside the docked Memo; bare keys (`Esc`/`J`/`K`) stay gated on `!isTextInputFocused()`).
     Shortcut {
         objectName: "shortcutSpacesDiscussion"
         sequence: ClarityCommands.chord_spacesToggleDiscussion
         context: Qt.WindowShortcut
-        enabled: window.spacesShortcutsEnabled
+        enabled: window.spacesChordShortcutsEnabled
         onActivated: if (AlkemioApp) AlkemioApp.toggleSpaceDiscussionForActivePost()
     }
     Shortcut {
         objectName: "shortcutSpacesReviewMode"
         sequence: ClarityCommands.chord_spacesToggleReview
         context: Qt.WindowShortcut
-        enabled: window.spacesShortcutsEnabled
+        enabled: window.spacesChordShortcutsEnabled
         onActivated: if (AlkemioApp) AlkemioApp.toggleSpaceReviewModeForActivePost()
     }
     Shortcut {
         objectName: "shortcutSpacesExitReview"
         sequence: ClarityCommands.chord_spacesExitReview
         context: Qt.WindowShortcut
-        enabled: window.spacesShortcutsEnabled && Boolean(AlkemioApp && AlkemioApp.spaceReviewMode) && !window.isTextInputFocused()
+        enabled: window.spacesShortcutsEnabled && Boolean(AlkemioApp && AlkemioApp.spaceReviewMode)
         onActivated: if (AlkemioApp) AlkemioApp.exitReviewMode()
+    }
+    Shortcut {
+        objectName: "shortcutSpacesReviewNext"
+        sequence: "J"
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled && Boolean(AlkemioApp && AlkemioApp.spaceReviewMode)
+        onActivated: if (AlkemioApp) AlkemioApp.stepSpaceResponse(1)
+    }
+    Shortcut {
+        objectName: "shortcutSpacesReviewPrev"
+        sequence: "K"
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled && Boolean(AlkemioApp && AlkemioApp.spaceReviewMode)
+        onActivated: if (AlkemioApp) AlkemioApp.stepSpaceResponse(-1)
     }
     Shortcut {
         objectName: "shortcutSpacesJourneyBack"
         sequence: ClarityCommands.chord_spacesJourneyBack
         context: Qt.WindowShortcut
-        enabled: window.spacesShortcutsEnabled
+        enabled: window.spacesChordShortcutsEnabled
         onActivated: if (AlkemioApp) AlkemioApp.navigateSpaceJourneyBack()
     }
     Shortcut {
         objectName: "shortcutSpacesDockedMemo"
         sequence: ClarityCommands.chord_spacesToggleDockedMemo
         context: Qt.WindowShortcut
-        enabled: window.spacesShortcutsEnabled
+        enabled: window.spacesChordShortcutsEnabled
         onActivated: if (AlkemioApp) AlkemioApp.toggleDockedMemoForActivePost()
     }
     Shortcut {
         objectName: "shortcutSpacesNextStage"
         sequence: ClarityCommands.chord_spacesNextStage
         context: Qt.WindowShortcut
-        enabled: window.spacesShortcutsEnabled
+        enabled: window.spacesChordShortcutsEnabled
         onActivated: if (AlkemioApp) AlkemioApp.stepSpaceStage(1)
     }
     Shortcut {
         objectName: "shortcutSpacesPrevStage"
         sequence: ClarityCommands.chord_spacesPrevStage
         context: Qt.WindowShortcut
-        enabled: window.spacesShortcutsEnabled
+        enabled: window.spacesChordShortcutsEnabled
         onActivated: if (AlkemioApp) AlkemioApp.stepSpaceStage(-1)
     }
 
@@ -590,8 +617,12 @@ ApplicationWindow {
             shellView.showVisualQaSpacesPollQuote()
         } else if (AlkemioInitialScene === "spaces-review-mode") {
             shellView.showVisualQaSpacesReviewMode()
+        } else if (AlkemioInitialScene === "spaces-sidebar-switcher") {
+            shellView.showVisualQaSpacesSidebarSwitcher()
         } else if (AlkemioInitialScene === "activity-briefing") {
             shellView.showVisualQaActivityBriefing()
+        } else if (AlkemioInitialScene === "activity-briefing-expanded") {
+            shellView.showVisualQaActivityBriefingExpanded()
         } else if (AlkemioInitialScene === "activity-office-pdf") {
             if (AlkemioApp) {
                 AlkemioApp.activeNavSection = "notifications"
@@ -621,11 +652,7 @@ ApplicationWindow {
                 AlkemioApp.selectNotification("notif-reply-group-1")
             }
         } else if (AlkemioInitialScene === "spaces-docked-memo") {
-            if (AlkemioApp) {
-                AlkemioApp.activateSpaceLens("space-coastal")
-                AlkemioApp.selectSpacePost("post-coastal-criteria")
-                AlkemioApp.toggleDockedMemoForActivePost()
-            }
+            shellView.showVisualQaSpacesDockedMemo()
         } else if (AlkemioInitialScene === "pdf-popout") {
             if (AlkemioApp) {
                 AlkemioApp.openDocument(

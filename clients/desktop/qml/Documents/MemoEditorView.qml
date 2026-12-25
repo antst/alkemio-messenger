@@ -164,13 +164,13 @@ Item {
     ClarityCard {
         id: formattingPalette
         objectName: "memoFormattingPalette"
-        readonly property bool compactMode: root.width < 660
-        readonly property int btnSize: compactMode ? 26 : 32
+        readonly property bool compactMode: root.width < 680
+        readonly property int btnSize: compactMode ? 24 : 32
         visible: root.docController && root.docController.editable
         anchors.top: parent.top
         anchors.topMargin: ClarityTokens.space_s8
         anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - ClarityTokens.space_s16, compactMode ? 520 : 620)
+        width: Math.min(parent.width - ClarityTokens.space_s16, compactMode ? 552 : 664)
         height: Math.max(40, paletteFlow.implicitHeight + ClarityTokens.space_s12)
         surfaceColor: ClarityTokens.surfaceOverlay
         cornerRadius: ClarityTokens.radius_r14

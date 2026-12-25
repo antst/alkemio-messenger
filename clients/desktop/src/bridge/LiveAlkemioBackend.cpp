@@ -502,6 +502,7 @@ AlkemioNotificationsPageDto mapNotificationsPage(const cb::CppAlkemioNotificatio
             .targetRoomId = toQString(it.target_room_id),
             .targetMessageId = toQString(it.target_message_id),
             .targetSpaceId = toQString(it.target_space_id),
+            .targetSpaceName = toQString(it.target_space_name),
             .targetPostId = toQString(it.target_post_id),
             .targetRequestId = toQString(it.target_request_id),
             .hasInvitationAction = it.has_invitation_action,

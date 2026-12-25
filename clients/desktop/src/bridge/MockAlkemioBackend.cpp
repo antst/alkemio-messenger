@@ -440,6 +440,7 @@ void MockAlkemioBackend::seedDemoData() {
             .targetRoomId = QStringLiteral("room-post-callout-comments"),
             .targetMessageId = QStringLiteral("msg-callout-2"),
             .targetSpaceId = QStringLiteral("space-coastal"),
+            .targetSpaceName = QStringLiteral("Coastal Resilience"),
             .targetPostId = QStringLiteral("post-coastal-callout"),
         },
         AlkemioNotificationItemDto{
@@ -460,6 +461,7 @@ void MockAlkemioBackend::seedDemoData() {
             .documentTitle = QStringLiteral("Circular Mobility System Map"),
             .documentUrl = QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
             .targetSpaceId = QStringLiteral("space-mobility"),
+            .targetSpaceName = QStringLiteral("Circular Mobility"),
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-3"),
@@ -474,6 +476,7 @@ void MockAlkemioBackend::seedDemoData() {
             .createdAtMs = now - 2 * hr,
             .browserUrl = QStringLiteral("https://alkem.io/community-energy-grid"),
             .targetSpaceId = QStringLiteral("space-energy"),
+            .targetSpaceName = QStringLiteral("Community Energy Grid"),
             .targetRequestId = QStringLiteral("req-energy-invite"),
             .hasInvitationAction = true,
             .invitationRequestId = QStringLiteral("req-energy-invite"),
@@ -495,6 +498,7 @@ void MockAlkemioBackend::seedDemoData() {
             .createdAtMs = now - 26 * hr,
             .browserUrl = QStringLiteral("https://alkem.io/alkemio/updates/clarity-milestone"),
             .targetSpaceId = QStringLiteral("space-coastal"),
+            .targetSpaceName = QStringLiteral("Coastal Resilience"),
             .targetPostId = QStringLiteral("post-coastal-callout"),
         },
     };
@@ -3280,7 +3284,7 @@ private:
         const QString p8 = QStringLiteral("Capture post-commit Visual QA baselines in Light and Dark");
         const QString p9 = QStringLiteral("Notes & verification");
         const QString p10 = QStringLiteral("Shared decisions stay grounded in real community workflows.");
-        const QString p11 = QStringLiteral("make ci && ctest --preset linux-offscreen-test");
+        const QString p11 = QStringLiteral("alkemio-telemetry export --basin north-sea --format geojson");
         m_flowText = QStringList{p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11}.join(QLatin1Char('\n'));
 
         int pos = 0;
@@ -5122,6 +5126,7 @@ void MockAlkemioBackend::seedActivityStillOpenItemForDemo() {
         .createdAtMs = now - 14LL * 3'600'000,
         .browserUrl = QStringLiteral("https://alkem.io/coastal/harbor-pilot/invitations"),
         .targetSpaceId = QStringLiteral("space-coastal-harbor"),
+        .targetSpaceName = QStringLiteral("Harbor Pilot"),
         .targetRequestId = QStringLiteral("req-harbor-still-open"),
         .hasInvitationAction = true,
         .invitationRequestId = QStringLiteral("req-harbor-still-open"),
@@ -5160,6 +5165,7 @@ void MockAlkemioBackend::seedActivityOfficeAndPdfForDemo() {
             .documentUrl = QStringLiteral("https://alkem.io/coastal/documents/q3-pilot-budget"),
             .documentDiscussionRoomId = QStringLiteral("room-doc-office-budget"),
             .targetSpaceId = QStringLiteral("space-coastal"),
+            .targetSpaceName = QStringLiteral("Coastal Resilience"),
             .briefingSection = QStringLiteral("needs_you"),
         });
     }
@@ -5183,6 +5189,7 @@ void MockAlkemioBackend::seedActivityOfficeAndPdfForDemo() {
             .documentUrl = QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief"),
             .documentDiscussionRoomId = QStringLiteral("room-doc-pdf-brief"),
             .targetSpaceId = QStringLiteral("space-coastal"),
+            .targetSpaceName = QStringLiteral("Coastal Resilience"),
             .briefingSection = QStringLiteral("moved"),
         });
     }
@@ -5546,15 +5553,16 @@ void MockAlkemioBackend::seedGroupedActivityRepliesForDemo() {
         .targetRoomId = QStringLiteral("room-post-callout-comments"),
         .targetMessageId = QStringLiteral("msg-callout-1"),
         .targetSpaceId = QStringLiteral("space-coastal"),
+        .targetSpaceName = QStringLiteral("Coastal Resilience"),
         .targetPostId = QStringLiteral("post-coastal-criteria"),
         .briefingSection = QStringLiteral("moved"),
     });
     appendIfMissing(AlkemioNotificationItemDto{
         .id = QStringLiteral("notif-reply-group-2"),
         .category = QStringLiteral("Comment"),
-        .kind = QStringLiteral("comment_reply"),
+        .kind = QStringLiteral("mention"),
         .title = QStringLiteral("Evaluation criteria"),
-        .body = QStringLiteral("Added municipal matching breakdown to Annex B."),
+        .body = QStringLiteral("Added municipal matching breakdown to Annex B — could you double-check Table 2?"),
         .actorName = QStringLiteral("Maya Lin"),
         .actorAvatarMonogram = QStringLiteral("ML"),
         .actorAvatarColorIndex = 1,
@@ -5564,8 +5572,9 @@ void MockAlkemioBackend::seedGroupedActivityRepliesForDemo() {
         .targetRoomId = QStringLiteral("room-post-callout-comments"),
         .targetMessageId = QStringLiteral("msg-callout-2"),
         .targetSpaceId = QStringLiteral("space-coastal"),
+        .targetSpaceName = QStringLiteral("Coastal Resilience"),
         .targetPostId = QStringLiteral("post-coastal-criteria"),
-        .briefingSection = QStringLiteral("moved"),
+        .briefingSection = QStringLiteral("needs_you"),
     });
     appendIfMissing(AlkemioNotificationItemDto{
         .id = QStringLiteral("notif-reply-group-1"),
@@ -5582,6 +5591,7 @@ void MockAlkemioBackend::seedGroupedActivityRepliesForDemo() {
         .targetRoomId = QStringLiteral("room-post-callout-comments"),
         .targetMessageId = QStringLiteral("msg-callout-2"),
         .targetSpaceId = QStringLiteral("space-coastal"),
+        .targetSpaceName = QStringLiteral("Coastal Resilience"),
         .targetPostId = QStringLiteral("post-coastal-criteria"),
         .briefingSection = QStringLiteral("moved"),
     });

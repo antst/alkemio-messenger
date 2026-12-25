@@ -194,23 +194,6 @@ ApplicationWindow {
                     }
                 }
 
-                // Reload PDF (invalidates local cache via Rust `reload_document_pdf_json`)
-                ClarityButton {
-                    objectName: "pdfReloadBtn"
-                    variant: "secondary"
-                    implicitHeight: 32
-                    iconSource: ClarityIcons.statusRefresh
-                    text: ClarityStrings.officeReload
-                    enabled: !win.isLoading
-                    onClicked: {
-                        if (win.docController && typeof win.docController.reloadDocument === "function") {
-                            win.docController.reloadDocument()
-                        } else if (win.docController && typeof win.docController.reloadPdf === "function") {
-                            win.docController.reloadPdf()
-                        }
-                    }
-                }
-
                 // Save PDF…
                 ClarityButton {
                     objectName: "pdfSaveBtn"
@@ -220,17 +203,6 @@ ApplicationWindow {
                     iconSource: ClarityIcons.docExport
                     text: ClarityStrings.pdfDownload
                     onClicked: savePdfDialog.open()
-                }
-
-                // Open in browser (canonical web URL only — hidden when absent!)
-                ClarityButton {
-                    objectName: "pdfOpenBrowserBtn"
-                    visible: win.hasWebUrl
-                    variant: "secondary"
-                    implicitHeight: 32
-                    iconSource: ClarityIcons.messageExternalLink
-                    text: ClarityStrings.officeOpenInBrowser
-                    onClicked: if (win.docController) win.docController.openInBrowser()
                 }
 
                 // Attached independent Discussion toggle
@@ -243,6 +215,44 @@ ApplicationWindow {
                     iconSource: ClarityIcons.spacesDiscussion
                     text: ClarityStrings.spacesDiscussion
                     onClicked: if (win.docController) win.docController.toggleDiscussion()
+                }
+
+                // `⋯` Overflow menu (Reload + Open in browser ↗ moved out of primary bar!)
+                ClarityButton {
+                    id: pdfMoreBtn
+                    objectName: "pdfMoreMenuBtn"
+                    variant: "icon"
+                    implicitWidth: 32
+                    implicitHeight: 32
+                    iconSource: ClarityIcons.actionMore
+                    accessibleLabel: ClarityStrings.activityFilterShow
+                    onClicked: pdfOverflowMenu.popup(0, height + 2)
+
+                    Menu {
+                        id: pdfOverflowMenu
+                        objectName: "pdfOverflowMenu"
+
+                        MenuItem {
+                            objectName: "pdfReloadMenuItem"
+                            enabled: !win.isLoading
+                            text: ClarityStrings.officeReload
+                            onTriggered: {
+                                if (win.docController && typeof win.docController.reloadDocument === "function") {
+                                    win.docController.reloadDocument()
+                                } else if (win.docController && typeof win.docController.reloadPdf === "function") {
+                                    win.docController.reloadPdf()
+                                }
+                            }
+                        }
+
+                        MenuItem {
+                            objectName: "pdfOpenBrowserMenuItem"
+                            visible: win.hasWebUrl
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.officeOpenInBrowser + " ↗"
+                            onTriggered: if (win.docController) win.docController.openInBrowser()
+                        }
+                    }
                 }
             }
 

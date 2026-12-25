@@ -117,11 +117,54 @@ Item {
         }
     }
 
+    function showVisualQaSpacesSidebarSwitcher() {
+        if (root.appController) {
+            root.appController.activeNavSection = "spaces"
+            root.appController.activateSpaceLens("space-coastal")
+            root.appController.selectSpacePost("post-coastal-callout")
+            // Re-tap Spaces rail -> sidebar-only Switcher keeping active post open in canvas!
+            root.appController.onSpacesRailClicked()
+        }
+    }
+
+    function showVisualQaSpacesDockedMemo() {
+        if (root.appController) {
+            root.appController.activeNavSection = "spaces"
+            root.appController.activateSpaceLens("space-coastal")
+            root.appController.selectSpacePost("post-coastal-criteria")
+            root.appController.openSpaceDiscussion("room-post-callout-comments", "Evaluation criteria", "comments")
+            root.appController.dockMemoInSpace(
+                "doc-memo-policy",
+                "Climate Lab Policy Sprint",
+                "https://alkem.io/climate-lab/collaboration/policy-sprint",
+                "room-post-callout-comments")
+        }
+    }
+
     function showVisualQaActivityBriefing() {
         if (root.appController) {
             root.appController.activeNavSection = "notifications"
             root.appController.seedActivityStillOpenForDemo()
-            root.appController.selectNotification("notif-4")
+            root.appController.seedGroupedActivityRepliesForDemo()
+            root.appController.selectNotification("notif-reply-group-2")
+        }
+    }
+
+    function showVisualQaActivityBriefingExpanded() {
+        if (root.appController) {
+            root.appController.activeNavSection = "notifications"
+            root.appController.seedActivityStillOpenForDemo()
+            root.appController.seedGroupedActivityRepliesForDemo()
+            if (root.appController.notifications) {
+                const entries = root.appController.notifications.briefingEntries
+                for (let i = 0; i < entries.length; ++i) {
+                    if (entries[i] && entries[i].entryType === "group" && entries[i].groupId) {
+                        root.appController.notifications.setGroupExpanded(String(entries[i].groupId), true)
+                        break
+                    }
+                }
+            }
+            root.appController.selectNotification("poll:post-coastal-poll")
         }
     }
 
@@ -438,21 +481,24 @@ Item {
                         objectName: "railSpacesBtn"
                         anchors.fill: parent
                         variant: "icon"
-                        active: root.appController && root.appController.activeNavSection === "spaces" &&
-                                (!root.appController.activeSpaceLensId || root.appController.activeSpaceLensId.length === 0)
+                        active: root.appController && root.appController.activeNavSection === "spaces"
                         cornerRadius: ClarityTokens.radius_r10
                         iconSource: ClarityIcons.navSpaces
                         accessibleLabel: ClarityStrings.spacesTitle
                         ToolTip.visible: hovered
                         ToolTip.text: ClarityStrings.spacesTitle
                         onClicked: if (root.appController) {
-                            root.appController.activeNavSection = "spaces"
-                            root.appController.clearSpaceLens()
+                            if (typeof root.appController.onSpacesRailClicked === "function") {
+                                root.appController.onSpacesRailClicked()
+                            } else {
+                                root.appController.activeNavSection = "spaces"
+                                root.appController.clearSpaceLens()
+                            }
                         }
                     }
                 }
 
-                // Alkemio In-App Notifications Feed bell with unread badge (Slice 4 / WP-UI4)
+                // Alkemio In-App Activity Briefing bell with authoritative `Needs you` badge (`WP-M7-1e`)
                 Item {
                     Layout.alignment: Qt.AlignHCenter
                     Layout.preferredWidth: 44
@@ -470,12 +516,16 @@ Item {
                     }
 
                     ClarityBadge {
+                        objectName: "railActivityBadge"
                         anchors.top: parent.top
                         anchors.right: parent.right
                         anchors.topMargin: -2
                         anchors.rightMargin: -2
-                        count: (root.appController && root.appController.notifications)
-                               ? root.appController.notifications.unreadCount : 0
+                        count: root.appController
+                               ? (root.appController.activityBadgeCount !== undefined
+                                  ? root.appController.activityBadgeCount
+                                  : (root.appController.notifications ? root.appController.notifications.unreadCount : 0))
+                               : 0
                     }
                 }
 
@@ -654,7 +704,7 @@ Item {
             }
         }
 
-        // 2-4. WP-M7 / ADR-0018 Native Spaces Lens Workbench (Switcher/Working List | Active Canvas | Attached Discussion / Outline)
+        // 2-4. WP-M7 / ADR-0018 Native Spaces Lens Workbench + 4-Tier Responsive Docked Memo Layout
         Item {
             id: spacesWorkbenchContainer
             objectName: "spacesWorkbenchContainer"
@@ -662,9 +712,36 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
+            property bool dockedSidebarOverrideOpen: false
+            readonly property bool dockedMemoActive: Boolean(root.appController && root.appController.hasDockedMemo)
+            readonly property string dockedMemoLayoutMode: {
+                if (!dockedMemoActive) return "full_workbench"
+                if (root.appController && typeof root.appController.resolveDockedMemoLayout === "function") {
+                    return root.appController.resolveDockedMemoLayout(Math.round(root.width))
+                }
+                if (root.width >= 1640) return "full_workbench"
+                if (root.width >= 1340) return "auto_hide_sidebar"
+                if (root.width >= 1000) return "reference_strip_side_discussion"
+                return "reference_strip_overlay_drawer"
+            }
+            readonly property bool sidebarEffectiveVisible:
+                !dockedMemoActive || dockedMemoLayoutMode === "full_workbench" || dockedSidebarOverrideOpen
+            readonly property bool discussionOverlayMode:
+                dockedMemoActive && dockedMemoLayoutMode === "reference_strip_overlay_drawer"
+            readonly property bool discussionVisible:
+                Boolean(root.appController && root.appController.spaceDiscussionVisible)
+
+            onDockedMemoActiveChanged: if (!dockedMemoActive) dockedSidebarOverrideOpen = false
+            onDockedMemoLayoutModeChanged: dockedSidebarOverrideOpen = false
+
             SplitView {
                 id: spacesSplitView
-                anchors.fill: parent
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.rightMargin: (!spacesWorkbenchContainer.discussionOverlayMode && spacesWorkbenchContainer.discussionVisible)
+                                     ? spaceDiscussionPane.width : 0
                 orientation: Qt.Horizontal
 
                 handle: Rectangle {
@@ -674,6 +751,7 @@ Item {
 
                 SpacesSidebarPane {
                     id: spacesSidebarPane
+                    visible: spacesWorkbenchContainer.sidebarEffectiveVisible
                     SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
                     SplitView.preferredWidth: root.appController ? root.appController.sidebarWidth : ClarityTokens.layout_sidebarDefaultWidth
                     SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
@@ -686,35 +764,10 @@ Item {
                     SplitView.fillWidth: true
                     SplitView.fillHeight: true
                     appController: root.appController
-                }
-
-                SpaceDiscussionDrawer {
-                    id: spaceDiscussionPane
-                    visible: Boolean(root.appController && root.appController.spaceDiscussionVisible)
-                    SplitView.preferredWidth: 340
-                    SplitView.minimumWidth: 280
-                    SplitView.maximumWidth: 460
-                    SplitView.fillHeight: true
-                    drawerTitle: (root.appController && root.appController.spaceDiscussionTitle)
-                                 ? root.appController.spaceDiscussionTitle : ClarityStrings.spacesDiscussion
-                    timelineModel: root.appController ? root.appController.spaceDiscussionTimeline : null
-                    highlightedMessageId: (root.appController && root.appController.spaceDiscussionHighlightedMessageId)
-                                          ? root.appController.spaceDiscussionHighlightedMessageId : ""
-                    roomId: (root.appController && root.appController.spaceDiscussionRoomId)
-                            ? root.appController.spaceDiscussionRoomId : ""
-                    authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
-                    signalOwner: root.appController
-                    acceptMainWorkbenchQuotes: true
-                    onSendMessage: function(txt) {
-                        if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
-                    }
-                    onCloseRequested: function() {
-                        if (root.appController) root.appController.closeSpaceDiscussion()
-                    }
-                    onLinkClicked: (url) => {
-                        if (root.appController && typeof root.appController.openLink === "function") {
-                            root.appController.openLink(url)
-                        }
+                    dockedMemoLayoutMode: spacesWorkbenchContainer.dockedMemoLayoutMode
+                    dockedSidebarVisible: spacesWorkbenchContainer.sidebarEffectiveVisible
+                    onToggleDockedSidebarRequested: {
+                        spacesWorkbenchContainer.dockedSidebarOverrideOpen = !spacesWorkbenchContainer.dockedSidebarOverrideOpen
                     }
                 }
 
@@ -727,6 +780,52 @@ Item {
                     SplitView.maximumWidth: 440
                     SplitView.fillHeight: true
                     appController: root.appController
+                }
+            }
+
+            // Subtle overlay scrim ONLY in `<1000` overlay-drawer tier when Discussion is open
+            Rectangle {
+                visible: spacesWorkbenchContainer.discussionOverlayMode && spacesWorkbenchContainer.discussionVisible
+                anchors.fill: parent
+                z: 25
+                color: Qt.rgba(0, 0, 0, 0.24)
+
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: if (root.appController) root.appController.closeSpaceDiscussion()
+                }
+            }
+
+            // Single persistent SpaceDiscussionDrawer across ALL 4 docked Memo tiers:
+            // side-by-side for >= 1000 px, overlay drawer for < 1000 px — NEVER closes or loses draft on dock/resize!
+            SpaceDiscussionDrawer {
+                id: spaceDiscussionPane
+                visible: spacesWorkbenchContainer.discussionVisible
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: Math.min(340, Math.max(280, Math.round(parent.width * 0.32)))
+                z: spacesWorkbenchContainer.discussionOverlayMode ? 30 : 5
+                drawerTitle: (root.appController && root.appController.spaceDiscussionTitle)
+                             ? root.appController.spaceDiscussionTitle : ClarityStrings.spacesDiscussion
+                timelineModel: root.appController ? root.appController.spaceDiscussionTimeline : null
+                highlightedMessageId: (root.appController && root.appController.spaceDiscussionHighlightedMessageId)
+                                      ? root.appController.spaceDiscussionHighlightedMessageId : ""
+                roomId: (root.appController && root.appController.spaceDiscussionRoomId)
+                        ? root.appController.spaceDiscussionRoomId : ""
+                authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
+                signalOwner: root.appController
+                acceptMainWorkbenchQuotes: true
+                onSendMessage: function(txt) {
+                    if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
+                }
+                onCloseRequested: function() {
+                    if (root.appController) root.appController.closeSpaceDiscussion()
+                }
+                onLinkClicked: (url) => {
+                    if (root.appController && typeof root.appController.openLink === "function") {
+                        root.appController.openLink(url)
+                    }
                 }
             }
 

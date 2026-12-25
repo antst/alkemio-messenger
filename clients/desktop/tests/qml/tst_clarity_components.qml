@@ -1506,6 +1506,17 @@ Item {
             }
         }
 
+        function findMenuItemByName(rootObj, menuName, itemName) {
+            const menu = findChild(rootObj, menuName)
+            if (!menu) return null
+            const cnt = menu.count !== undefined ? menu.count : 0
+            for (let i = 0; i < cnt; ++i) {
+                const it = menu.itemAt(i)
+                if (it && it.objectName === itemName) return it
+            }
+            return null
+        }
+
         function test_activity_master_detail_pane_and_filters() {
             const mockActivity = Qt.createQmlObject(`
                 import QtQuick 6.8
@@ -1569,31 +1580,34 @@ Item {
                 waitForRendering(sidebar)
                 waitForRendering(detail)
 
-                // 1. All 4 filter chips present and update feedModel.filter cleanly
-                const chipAll = findChild(sidebar, "feedFilterAll")
-                const chipUnread = findChild(sidebar, "feedFilterUnread")
-                const chipMentions = findChild(sidebar, "feedFilterMentions")
-                const chipInvites = findChild(sidebar, "feedFilterInvitations")
-                verify(chipAll !== null && chipUnread !== null && chipMentions !== null && chipInvites !== null)
-                chipMentions.clicked()
+                // 1. WP-M7-1e Calm Activity Header: filter lives in `⋯` overflow menu; active filter shows removable chip!
+                verify(findChild(sidebar, "feedFilterAll") === null)
+                verify(findChild(sidebar, "feedRefreshBtn") === null)
+                const menuMentions = findMenuItemByName(sidebar, "activityOverflowMenu", "activityMenuFilterMentions")
+                const menuInvites = findMenuItemByName(sidebar, "activityOverflowMenu", "activityMenuFilterInvitations")
+                const menuAll = findMenuItemByName(sidebar, "activityOverflowMenu", "activityMenuFilterAll")
+                const menuMarkAll = findMenuItemByName(sidebar, "activityOverflowMenu", "activityMenuMarkAllRead")
+                verify(menuMentions !== null && menuInvites !== null && menuAll !== null && menuMarkAll !== null)
+                menuMentions.triggered()
                 compare(mockActivity.notifications.filter, "mentions")
-                chipInvites.clicked()
+                const activeFilterChip = findChild(sidebar, "activityActiveFilterChip")
+                verify(activeFilterChip !== null && activeFilterChip.visible)
+                menuInvites.triggered()
                 compare(mockActivity.notifications.filter, "invitations")
-                chipAll.clicked()
+                menuAll.triggered()
                 compare(mockActivity.notifications.filter, "all")
+                menuMarkAll.triggered()
+                compare(mockActivity.markAllReadCount, 1)
 
-                // 2. Empty Column 3 canvas renders Select a notification + unread count + Mark all read
+                // 2. Empty Column 3 canvas renders calm Select a notification + unread count
                 const emptyBox = findChild(detail, "activityDetailEmptyState")
                 const emptyTitle = findChild(detail, "activityEmptyTitle")
                 const emptyUnread = findChild(detail, "activityEmptyUnreadCount")
-                const emptyMarkAll = findChild(detail, "activityEmptyMarkAllReadBtn")
                 verify(emptyBox !== null && emptyBox.visible)
                 compare(emptyTitle.text, ClarityStrings.feedSelectTitle)
                 compare(emptyUnread.text, "3 unread notifications")
-                emptyMarkAll.clicked()
-                compare(mockActivity.markAllReadCount, 1)
 
-                // 3. Memo detail card: Open Memo (primary) + Open in Browser (secondary) + Copy link + Mark as read
+                // 3. Memo detail card: Open Memo (primary) + `⋯` menu (`Open in browser ↗`, Copy link, Mark read)
                 mockActivity.selectedNotificationId = "notif-1"
                 mockActivity.selectedNotification = {
                     notificationId: "notif-1",
@@ -1610,35 +1624,40 @@ Item {
                     fullTimestampText: "Today · 14:25",
                     effectiveUrl: "https://alkem.io/climate-lab/collaboration/policy-sprint",
                     targetType: "memo",
+                    targetSpaceId: "space-coastal",
+                    targetSpaceName: "Coastal Resilience",
                     isInvitation: false,
                     isMention: true,
                     isSpaceUpdate: false
                 }
                 const primaryBtn = findChild(detail, "activityDetailPrimaryBtn")
-                const browserBtn = findChild(detail, "activityDetailBrowserBtn")
-                const copyBtn = findChild(detail, "activityDetailCopyLinkBtn")
-                const toggleBtn = findChild(detail, "activityDetailToggleReadBtn")
+                const browserMenuItem = findMenuItemByName(detail, "activityDetailOverflowMenu", "activityDetailBrowserMenuItem")
+                const copyMenuItem = findMenuItemByName(detail, "activityDetailOverflowMenu", "activityDetailCopyLinkMenuItem")
+                const toggleMenuItem = findMenuItemByName(detail, "activityDetailOverflowMenu", "activityDetailToggleReadMenuItem")
+                const openSpaceBtn = findChild(detail, "activityDetailOpenSpaceBtn")
                 const kindBadge = findChild(detail, "activityDetailKindBadge")
                 compare(emptyBox.visible, false)
                 compare(kindBadge.text, ClarityStrings.feedKindMemo)
                 compare(primaryBtn.visible, true)
                 compare(primaryBtn.text, ClarityStrings.feedOpenMemo)
-                compare(browserBtn.visible, true)
-                compare(copyBtn.visible, true)
-                compare(toggleBtn.text, ClarityStrings.feedMarkRead)
+                compare(openSpaceBtn.visible, true)
+                compare(openSpaceBtn.variant, "secondary")
+                compare(openSpaceBtn.text, "Open in Coastal Resilience")
+                verify(browserMenuItem !== null && copyMenuItem !== null && toggleMenuItem !== null)
+                compare(toggleMenuItem.text, ClarityStrings.feedMarkRead)
 
                 primaryBtn.clicked()
                 compare(mockActivity.openCount, 1)
                 compare(mockActivity.lastForceBrowser, false)
-                browserBtn.clicked()
+                browserMenuItem.triggered()
                 compare(mockActivity.openCount, 2)
                 compare(mockActivity.lastForceBrowser, true)
-                copyBtn.clicked()
+                copyMenuItem.triggered()
                 compare(mockActivity.lastCopiedUrl, "https://alkem.io/climate-lab/collaboration/policy-sprint")
-                toggleBtn.clicked()
+                toggleMenuItem.triggered()
                 compare(mockActivity.toggleReadCount, 1)
 
-                // 4. Space update detail card: hint + Open in Browser primary + Mark as unread
+                // 4. Space update detail card: no item action -> `Open in <Space>` is filled primary, browser in `⋯`!
                 mockActivity.selectedNotificationId = "notif-4"
                 mockActivity.selectedNotification = {
                     notificationId: "notif-4",
@@ -1660,19 +1679,16 @@ Item {
                     isSpaceUpdate: true
                 }
                 const actorNameTxt = findChild(detail, "activityDetailActorName")
-                const openSpaceBtn = findChild(detail, "activityDetailOpenSpaceBtn")
                 const acceptBtn = findChild(detail, "activityDetailAcceptInviteBtn")
                 verify(actorNameTxt !== null && openSpaceBtn !== null && acceptBtn !== null)
                 compare(actorNameTxt.textFormat, Text.PlainText)
                 compare(kindBadge.text, ClarityStrings.feedKindSpace)
-                compare(primaryBtn.text, ClarityStrings.feedOpenInBrowserAction)
-                compare(browserBtn.visible, false)
-                // Stale web-only Space hint is removed in WP-M7-1c!
+                compare(primaryBtn.visible, false)
                 verify(findChild(detail, "activityDetailContextHint") === null)
                 compare(openSpaceBtn.visible, false)
-                compare(toggleBtn.text, ClarityStrings.feedMarkUnread)
+                compare(toggleMenuItem.text, ClarityStrings.feedMarkUnread)
 
-                // 4b. Space update WITH targetSpaceId shows "Open in Space" CTA (using ClarityStrings.spacesOpenInSpace)
+                // 4b. Space update WITH targetSpaceId shows filled `Open in Space` fallback when name unknown
                 mockActivity.selectedNotification = {
                     notificationId: "notif-4",
                     category: "Space",
@@ -1697,9 +1713,8 @@ Item {
                     isSpaceUpdate: true
                 }
                 compare(openSpaceBtn.visible, true)
+                compare(openSpaceBtn.variant, "primary")
                 compare(openSpaceBtn.text, ClarityStrings.spacesOpenInSpace)
-                compare(primaryBtn.visible, true)
-                compare(primaryBtn.variant, "secondary")
 
                 // 4c. WP-M7-1c DRY: Invitation Accept/Decline driven strictly by authoritative `hasInvitationAction`!
                 mockActivity.selectedNotificationId = "notif-inv-read"
@@ -1781,7 +1796,12 @@ Item {
                 }
                 compare(kindBadge.text, ClarityStrings.pdfKindLabel)
                 compare(primaryBtn.text, ClarityStrings.pdfOpenDocument)
-                compare(browserBtn.visible, true)
+                const detailOverflow = findChild(detail, "activityDetailOverflowMenu")
+                verify(detailOverflow !== null)
+                detailOverflow.open()
+                compare(browserMenuItem.visible, true)
+                compare(copyMenuItem.visible, true)
+                detailOverflow.close()
 
                 // 5. Chat notification target shows Open Chat primary CTA
                 mockActivity.selectedNotificationId = "notif-chat"
@@ -1806,10 +1826,7 @@ Item {
                 }
                 compare(primaryBtn.text, ClarityStrings.feedOpenChat)
 
-                // 6. Invalid URL scheme hides Copy link & Open in Browser; a11y flags are set
-                compare(chipAll.Accessible.checkable, true)
-                compare(chipAll.Accessible.checked, true)
-                compare(toggleBtn.Accessible.checkable, true)
+                // 6. Invalid URL scheme hides Copy link & Open in Browser in `⋯` menu!
                 mockActivity.selectedNotificationId = "notif-bad-url"
                 mockActivity.selectedNotification = {
                     notificationId: "notif-bad-url",
@@ -1830,8 +1847,10 @@ Item {
                     isMention: true,
                     isSpaceUpdate: false
                 }
-                compare(browserBtn.visible, false)
-                compare(copyBtn.visible, false)
+                detailOverflow.open()
+                compare(browserMenuItem.visible, false)
+                compare(copyMenuItem.visible, false)
+                detailOverflow.close()
 
                 // 7. Whiteboard notification card opens natively (forceBrowser === false) with Open in Browser secondary
                 mockActivity.openCount = 0
@@ -1856,7 +1875,9 @@ Item {
                     isSpaceUpdate: false
                 }
                 compare(primaryBtn.text, ClarityStrings.feedOpenWhiteboard)
-                compare(browserBtn.visible, true)
+                detailOverflow.open()
+                compare(browserMenuItem.visible, true)
+                detailOverflow.close()
                 primaryBtn.clicked()
                 compare(mockActivity.openCount, 1)
                 compare(mockActivity.lastForceBrowser, false)
@@ -2378,21 +2399,29 @@ Item {
                 const wTitle = findChild(wopiWin.contentItem, "wopiWindowTitleText")
                 const wViewOnly = findChild(wopiWin.contentItem, "wopiViewOnlyBadge")
                 const wHost = findChild(wopiWin.contentItem, "wopiVerifiedHostBadge")
-                const wOpenBrowser = findChild(wopiWin.contentItem, "wopiOpenBrowserBtn")
-                const wReload = findChild(wopiWin.contentItem, "wopiReloadBtn")
+                const wOpenBrowserMenu = findMenuItemByName(wopiWin, "wopiOverflowMenu", "wopiOpenBrowserMenuItem")
+                const wReloadMenu = findMenuItemByName(wopiWin, "wopiOverflowMenu", "wopiReloadMenuItem")
                 const wDiscToggle = findChild(wopiWin.contentItem, "wopiDiscussionToggleBtn")
                 const wDiscDrawer = findChild(wopiWin.contentItem, "wopiDiscussionDrawer")
-                verify(wTitle !== null && wViewOnly !== null && wHost !== null && wOpenBrowser !== null &&
-                       wReload !== null && wDiscToggle !== null && wDiscDrawer !== null)
+                const wFallbackMsg = findChild(wopiWin.contentItem, "wopiFallbackMessage")
+                verify(wTitle !== null && wViewOnly !== null && wHost !== null &&
+                       wOpenBrowserMenu !== null && wReloadMenu !== null &&
+                       wDiscToggle !== null && wDiscDrawer !== null)
 
                 compare(wTitle.textFormat, Text.PlainText)
                 compare(wViewOnly.visible, true)
-                compare(wOpenBrowser.visible, true)
+                const wopiOverflow = findChild(wopiWin, "wopiOverflowMenu")
+                verify(wopiOverflow !== null)
+                wopiOverflow.open()
+                compare(wOpenBrowserMenu.visible, true)
+                wopiOverflow.close()
                 compare(wHost.visible, true)
                 compare(wDiscDrawer.visible, false)
+                // WP-M7-1e: ONE `View only` badge + clean `officeFallbackUnavailable` copy!
+                verify(findChild(wopiWin.contentItem, "wopiFallbackAccessBadge") === null)
+                if (wFallbackMsg) compare(wFallbackMsg.text, ClarityStrings.officeFallbackUnavailable)
 
-                // Opus R3 polish #10: Keep View-only badge visible during background refresh error when editorUrl
-                // is already loaded; hide View-only badge ONLY when no live session is loaded (!editorUrl)!
+                // Keep View-only badge visible during background refresh error when editorUrl is loaded
                 mockWopi.errorText = "Network offline"
                 compare(wViewOnly.visible, true)
                 mockWopi.editorUrl = ""
@@ -2401,9 +2430,11 @@ Item {
                 mockWopi.errorText = ""
                 compare(wViewOnly.visible, true)
                 mockWopi.hasWebUrl = false
-                compare(wOpenBrowser.visible, false)
+                wopiOverflow.open()
+                compare(wOpenBrowserMenu.visible, false)
+                wopiOverflow.close()
 
-                wReload.clicked()
+                wReloadMenu.triggered()
                 compare(mockWopi.reloadCalls, 1)
 
                 wDiscToggle.clicked()
@@ -2414,22 +2445,22 @@ Item {
                 mockWopi.destroy()
             }
 
-            // 4. ui-qa-qt-r2 #7: Inline Activity poll hint formats min/max cleanly (NEVER "Choose 1–1"!)
-            const pollFeedMock = Qt.createQmlObject(`
+            // 4. WP-M7-1e: Activity Poll live ballot renders ONLY in ActivityDetailPane (NEVER duplicated in list!)
+            const pollDetailMock = Qt.createQmlObject(`
                 import QtQuick 6.8
                 QtObject {
-                    property string selectedNotificationId: ""
+                    property string selectedNotificationId: "poll:post-poll-1"
                     property var notifications: ListModel {
                         property string filter: "all"
                         property int unreadCount: 0
                         property bool loading: false
                         property bool loadFailed: false
                         property bool hasNextPage: false
-                        property var briefingEntries: [{ entryType: "caught_up_divider" }]
                     }
-                    property var activityOpenPolls: [{
+                    property var selectedActivityPoll: ({
                         id: "post-poll-1",
                         title: "Single-choice poll",
+                        space_id: "space-coastal",
                         space_title: "Coastal Lab",
                         poll: {
                             question: "Single-choice poll",
@@ -2437,17 +2468,25 @@ Item {
                             allows_multiple: false,
                             min_choices: 1,
                             max_choices: 1,
+                            results_visibility: "hidden",
+                            total_votes: 5,
                             my_votes: [],
                             options: [
-                                { id: "o1", value: "Option A" },
-                                { id: "o2", value: "Option B" }
+                                { id: "o1", value: "Option A", votes: 3, percentage: 60 },
+                                { id: "o2", value: "Option B", votes: 2, percentage: 40 }
                             ]
                         }
-                    }]
+                    })
                     function selectNotification(id) {}
                     function markAllNotificationsRead() {}
                     function refreshNotificationsFeed(a) {}
                     function submitPollVote(pid, ids) {}
+                    function shouldShowPollResults(hasVoted, vis, hasCounts) {
+                        return hasCounts && (hasVoted || vis === "visible")
+                    }
+                    function shouldShowPollTotal(hasVoted, vis, hasTotal) {
+                        return hasTotal && (hasVoted || vis !== "hidden")
+                    }
                     function evaluatePollSelection(minC, maxC, allowsMulti, selCount) {
                         const effMin = Math.max(1, minC)
                         const effMax = allowsMulti ? maxC : 1
@@ -2465,18 +2504,22 @@ Item {
                     }
                 }
             `, testRoot)
-            const feedComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
-            compare(feedComp.status, Component.Ready)
-            const feedPane = feedComp.createObject(testRoot, { appController: pollFeedMock, width: 340, height: 480 })
-            verify(feedPane !== null)
+            const detailComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/ActivityDetailPane.qml")
+            compare(detailComp.status, Component.Ready)
+            const pollDetailPane = detailComp.createObject(testRoot, { appController: pollDetailMock, width: 720, height: 540 })
+            verify(pollDetailPane !== null)
             try {
-                waitForRendering(feedPane)
-                const pollHint = findChild(feedPane, "activityInlinePollHint")
-                verify(pollHint !== null)
-                compare(pollHint.text, "Choose 1")
-                pollFeedMock.activityOpenPolls = [{
+                waitForRendering(pollDetailPane)
+                const pollMeta = findChild(pollDetailPane, "activityDetailPollMeta")
+                verify(pollMeta !== null)
+                verify(pollMeta.text.indexOf("Choose 1") >= 0)
+                verify(pollMeta.text.indexOf(ClarityStrings.spacesPollResultsHidden) >= 0)
+                // Hidden results before vote MUST NOT leak total vote count!
+                verify(pollMeta.text.indexOf("5 votes") < 0)
+                pollDetailMock.selectedActivityPoll = {
                     id: "post-poll-1",
                     title: "Range poll",
+                    space_id: "space-coastal",
                     space_title: "Coastal Lab",
                     poll: {
                         question: "Range poll",
@@ -2484,14 +2527,16 @@ Item {
                         allows_multiple: true,
                         min_choices: 1,
                         max_choices: 2,
+                        results_visibility: "visible",
                         my_votes: [],
                         options: [{ id: "o1", value: "A" }, { id: "o2", value: "B" }]
                     }
-                }]
-                compare(pollHint.text, "Choose 1\u20132")
-                pollFeedMock.activityOpenPolls = [{
+                }
+                verify(pollMeta.text.indexOf("Choose 1\u20132") >= 0)
+                pollDetailMock.selectedActivityPoll = {
                     id: "post-poll-1",
                     title: "Min-only poll",
+                    space_id: "space-coastal",
                     space_title: "Coastal Lab",
                     poll: {
                         question: "Min-only poll",
@@ -2499,14 +2544,15 @@ Item {
                         allows_multiple: true,
                         min_choices: 2,
                         max_choices: 0,
+                        results_visibility: "visible",
                         my_votes: [],
                         options: [{ id: "o1", value: "A" }, { id: "o2", value: "B" }]
                     }
-                }]
-                compare(pollHint.text, "Choose at least 2")
+                }
+                verify(pollMeta.text.indexOf("Choose at least 2") >= 0)
             } finally {
-                feedPane.destroy()
-                pollFeedMock.destroy()
+                pollDetailPane.destroy()
+                pollDetailMock.destroy()
             }
 
             // 5. Opus R3 #4: ClarityPill emoji Text enforces Text.PlainText
@@ -2624,11 +2670,12 @@ Item {
                 const pZoomIn = findChild(pdfWin.contentItem, "pdfZoomInBtn")
                 const pZoomReset = findChild(pdfWin.contentItem, "pdfZoomResetBtn")
                 const pSave = findChild(pdfWin.contentItem, "pdfSaveBtn")
-                const pBrowser = findChild(pdfWin.contentItem, "pdfOpenBrowserBtn")
+                const pOverflow = findChild(pdfWin, "pdfOverflowMenu")
+                const pBrowserMenu = findMenuItemByName(pdfWin, "pdfOverflowMenu", "pdfOpenBrowserMenuItem")
                 const pDiscToggle = findChild(pdfWin.contentItem, "pdfDiscussionToggleBtn")
                 const pDiscDrawer = findChild(pdfWin.contentItem, "pdfDiscussionDrawer")
                 verify(pTitle !== null && pCounter !== null && pZoomIn !== null && pZoomReset !== null &&
-                       pSave !== null && pBrowser !== null && pDiscToggle !== null && pDiscDrawer !== null)
+                       pSave !== null && pOverflow !== null && pBrowserMenu !== null && pDiscToggle !== null && pDiscDrawer !== null)
 
                 compare(pTitle.textFormat, Text.PlainText)
                 compare(pCounter.text, "Page 1 of 2")
@@ -2638,9 +2685,13 @@ Item {
                 compare(pZoomReset.text, "125%")
                 pZoomReset.clicked()
                 compare(mockPdf.zoomResetCount, 1)
-                compare(pBrowser.visible, true)
+                pOverflow.open()
+                compare(pBrowserMenu.visible, true)
+                pOverflow.close()
                 mockPdf.hasWebUrl = false
-                compare(pBrowser.visible, false)
+                pOverflow.open()
+                compare(pBrowserMenu.visible, false)
+                pOverflow.close()
                 compare(pDiscDrawer.visible, false)
                 pDiscToggle.clicked()
                 compare(mockPdf.discussionVisible, true)
@@ -2749,36 +2800,28 @@ Item {
             try {
                 waitForRendering(feedPane)
                 tryVerify(() => findChild(feedPane, "activityGroupCard_moved:post-coastal-callout") !== null, 1000)
-                const summaryTxt = findChild(feedPane, "activityGroupSummary_moved:post-coastal-callout")
+                const titleTxt = findChild(feedPane, "activityGroupTitle_moved:post-coastal-callout")
+                const countTxt = findChild(feedPane, "activityGroupCount_moved:post-coastal-callout")
                 const toggleBtn = findChild(feedPane, "activityGroupToggleBtn_moved:post-coastal-callout")
-                const markReadBtn = findChild(feedPane, "activityGroupMarkReadBtn_moved:post-coastal-callout")
                 const childrenCol = findChild(feedPane, "activityGroupChildren_moved:post-coastal-callout")
-                verify(summaryTxt !== null)
-                verify(toggleBtn !== null)
-                verify(markReadBtn !== null)
-                verify(childrenCol !== null)
+                verify(titleTxt !== null && countTxt !== null && toggleBtn !== null && childrenCol !== null)
+                // WP-M7-1e: NO inline Mark-read button on collapsed group cards!
+                verify(findChild(feedPane, "activityGroupMarkReadBtn_moved:post-coastal-callout") === null)
 
-                compare(summaryTxt.textFormat, Text.PlainText)
-                verify(summaryTxt.text.indexOf("Sofia Morales, Maya Lin and 1 other") >= 0)
-                verify(summaryTxt.text.indexOf("<b>Pilot proposals</b>") >= 0)
-                compare(toggleBtn.text, "Show 3 updates")
+                compare(titleTxt.textFormat, Text.PlainText)
+                verify(titleTxt.text.indexOf("<b>Pilot proposals</b>") >= 0)
+                verify(countTxt.text.indexOf("3 new") >= 0)
                 compare(childrenCol.visible, false)
 
                 toggleBtn.clicked()
                 compare(grpApp.notifications.lastToggledGroup, "moved:post-coastal-callout")
                 tryVerify(() => findChild(feedPane, "activityGroupChild_notif-r1") !== null, 1000)
-                const toggleAfter = findChild(feedPane, "activityGroupToggleBtn_moved:post-coastal-callout")
-                compare(toggleAfter.text, ClarityStrings.activityGroupCollapse)
-
-                const markBtnAfter = findChild(feedPane, "activityGroupMarkReadBtn_moved:post-coastal-callout")
-                markBtnAfter.clicked()
-                compare(grpApp.lastMarkedReadIds.length, 3)
             } finally {
                 feedPane.destroy()
                 grpApp.destroy()
             }
 
-            // 3. Docked Memo Split View inside SpaceWorkCanvas (`Dock memo` + `Open in window` + pop-out promotion)
+            // 3. Docked Memo Split View inside SpaceWorkCanvas (`Open beside` / `Showing beside ✓` + `Open in window` + 4-tier responsive strip)
             const dockMock = Qt.createQmlObject(`
                 import QtQuick 6.8
                 QtObject {
@@ -2814,6 +2857,8 @@ Item {
                     function closeDockedMemo() { closeDockCalls += 1; hasDockedMemo = false; dockedMemoId = "" }
                     function openSpaceDocument(id, dt, t, u, r) {}
                     function evaluatePollSelection(a, b, c, d) { return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" } }
+                    function shouldShowPollResults(a, b, c) { return true }
+                    function shouldShowPollTotal(a, b, c) { return true }
                 }
             `, testRoot)
             const spaceComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceWorkCanvas.qml")
@@ -2822,16 +2867,21 @@ Item {
             verify(spaceCanvas !== null)
             try {
                 waitForRendering(spaceCanvas)
+                // WP-M7-1e: duplicate top-bar "Dock memo" button removed!
+                verify(findChild(spaceCanvas, "spaceHeaderDockMemoBtn") === null)
                 const dockBtn = findChild(spaceCanvas, "spaceDockMemoBtn")
                 const openBtn = findChild(spaceCanvas, "spaceOpenDocumentBtn")
                 const dockedPane = findChild(spaceCanvas, "spaceDockedMemoPane")
                 const dockedTitle = findChild(spaceCanvas, "spaceDockedMemoTitle")
                 const popoutBtn = findChild(spaceCanvas, "spaceDockedMemoPopoutBtn")
                 const closeBtn = findChild(spaceCanvas, "spaceDockedMemoCloseBtn")
+                const refStrip = findChild(spaceCanvas, "spaceDockedReferenceStrip")
+                const fullRef = findChild(spaceCanvas, "spaceFullReferencePane")
                 verify(dockBtn !== null && openBtn !== null && dockedPane !== null &&
-                       dockedTitle !== null && popoutBtn !== null && closeBtn !== null)
+                       dockedTitle !== null && popoutBtn !== null && closeBtn !== null &&
+                       refStrip !== null && fullRef !== null)
                 compare(dockBtn.visible, true)
-                compare(dockBtn.text, ClarityStrings.spacesMemoDock)
+                compare(dockBtn.text, ClarityStrings.spacesMemoOpenBeside)
                 compare(openBtn.text, ClarityStrings.spacesMemoPopout)
                 compare(dockedTitle.textFormat, Text.PlainText)
 
@@ -2839,6 +2889,16 @@ Item {
                 compare(dockMock.dockCalls, 1)
                 compare(dockMock.hasDockedMemo, true)
                 compare(dockBtn.active, true)
+                compare(dockBtn.text, ClarityStrings.spacesMemoShowingBeside)
+
+                // Verify `<1340` compact docked tier switches to 1-line `From: <title> ⌄` strip!
+                spaceCanvas.dockedMemoLayoutMode = "reference_strip_side_discussion"
+                compare(refStrip.visible, true)
+                compare(fullRef.visible, false)
+                spaceCanvas.dockedMemoLayoutMode = "full_workbench"
+                compare(refStrip.visible, false)
+                compare(fullRef.visible, true)
+
                 popoutBtn.clicked()
                 compare(dockMock.popoutCalls, 1)
                 closeBtn.clicked()
@@ -2920,21 +2980,22 @@ Item {
             const pdfWin = pdfComp.createObject(testRoot, { appController: mockApp, docController: pdfReloadMock, documentId: "doc-pdf-r" })
             verify(pdfWin !== null)
             try {
-                const reloadBtn = findChild(pdfWin.contentItem, "pdfReloadBtn")
+                const reloadMenuItem = findMenuItemByName(pdfWin, "pdfOverflowMenu", "pdfReloadMenuItem")
                 const savedToast = findChild(pdfWin.contentItem, "pdfSavedToast")
                 const savedTxt = findChild(pdfWin.contentItem, "pdfSavedToastText")
                 const inlineBanner = findChild(pdfWin.contentItem, "pdfInlineErrorBanner")
                 const inlineDismiss = findChild(pdfWin.contentItem, "pdfInlineDismissBtn")
                 const pageList = findChild(pdfWin.contentItem, "pdfPageListView")
-                verify(reloadBtn !== null && savedToast !== null && savedTxt !== null &&
+                verify(findChild(pdfWin.contentItem, "pdfReloadBtn") === null)
+                verify(reloadMenuItem !== null && savedToast !== null && savedTxt !== null &&
                        inlineBanner !== null && inlineDismiss !== null && pageList !== null)
                 compare(savedToast.visible, true)
                 compare(savedTxt.textFormat, Text.PlainText)
                 compare(savedTxt.text, "Saved to grant-export.pdf")
-                reloadBtn.clicked()
+                reloadMenuItem.triggered()
                 compare(pdfReloadMock.reloadDocCalls, 1)
 
-                // Opus R2 #4: Reload error with valid PDF keeps live PDF visible + shows dismissible inline banner!
+                // Reload error with valid PDF keeps live PDF visible + shows dismissible inline banner!
                 pdfReloadMock.errorText = "Temporary network error"
                 compare(pageList.visible, true)
                 compare(inlineBanner.visible, true)
@@ -2956,6 +3017,194 @@ Item {
             compare(ClarityCommands.chord_spacesToggleDockedMemo, "Ctrl+\\")
             compare(ClarityCommands.chord_spacesNextStage, "Alt+Right")
             compare(ClarityCommands.chord_spacesPrevStage, "Alt+Left")
+        }
+
+        function test_wp_m7_1e_spaces_switcher_working_list_review_parent_strip_and_queue_reader() {
+            // 1. Spaces Switcher: Pin icon shows STATE (`actionPin`), `Pinned` vs `Other Spaces`,
+            //    working list drops `Needs you` chip and shows deduplicated `Needs you (n)` band above `This stage`!
+            const spacesMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string activeSpaceLensId: ""
+                    property bool spacesSwitcherOpen: true
+                    property var activeSpaceDetail: ({
+                        summary: { id: "space-coastal", display_name: "Coastal Resilience", is_pinned_local: true }
+                    })
+                    property string spaceScope: "all"
+                    property string activeSpaceStageId: "stage-2"
+                    property var spaceVisibleStages: [
+                        { id: "stage-1", name: "Collect proposals", is_current: false },
+                        { id: "stage-2", name: "Evaluate submissions", is_current: true }
+                    ]
+                    property bool spaceReviewMode: false
+                    property bool spaceOutlineVisible: false
+                    property var mySpaces: [
+                        { id: "space-coastal", display_name: "Coastal Resilience", is_pinned_local: true },
+                        { id: "space-mobility", display_name: "Circular Mobility", is_pinned_local: false }
+                    ]
+                    property var pinnedSpaces: [
+                        { id: "space-coastal", display_name: "Coastal Resilience", is_pinned_local: true }
+                    ]
+                    property var otherSpaces: [
+                        { id: "space-mobility", display_name: "Circular Mobility", is_pinned_local: false }
+                    ]
+                    property var continueWorkingItems: []
+                    property var spaceNeedsYouItems: [
+                        { id: "post-poll", title: "Pilot vote", content_kind: "poll", needs_you_is_open_poll: true, needs_you_new_count: 0 }
+                    ]
+                    property var spaceWorkingListPosts: [
+                        { id: "post-doc", title: "Evaluation criteria", content_kind: "document", stage_name: "Evaluate submissions", response_count: 2 }
+                    ]
+                    property var spacePosts: spaceWorkingListPosts
+                    property bool spacePostsHasNextPage: false
+                    property var activePostDetail: ({
+                        id: "post-callout",
+                        title: "Pilot location proposals",
+                        tagline: "Shortlist three municipal harbors.",
+                        description: "Evaluate hydrology, cost, and community support."
+                    })
+                    property var activePostResponses: [
+                        { id: "r1", title: "Rotterdam South" },
+                        { id: "r2", title: "Zeeland Delta" },
+                        { id: "r3", title: "North Pier" }
+                    ]
+                    property bool postResponsesHasNextPage: false
+                    property string activeResponseId: "r2"
+                    property int activeResponseIndex: 1
+                    property var activeResponseDetail: ({ id: "r2", title: "Zeeland Delta", content_kind: "text" })
+                    property string activePostId: "post-doc"
+                    property var expandedCallouts: ({})
+                    function isReviewParentExpanded(cid) { return Boolean(expandedCallouts[cid]) }
+                    function setReviewParentExpanded(cid, exp) { expandedCallouts[cid] = exp }
+                    function openSpacesSidebarSwitcher() { spacesSwitcherOpen = true }
+                    function closeSpacesSidebarSwitcher() { spacesSwitcherOpen = false }
+                    function activateSpaceLens(id) { activeSpaceLensId = id; spacesSwitcherOpen = false }
+                    function openSpaceOutline() { spaceOutlineVisible = true }
+                    function setSpaceScope(s) { spaceScope = s }
+                    function setSpaceStageId(s) { activeSpaceStageId = s }
+                    function selectSpacePost(id) { activePostId = id }
+                    function exitReviewMode() { spaceReviewMode = false }
+                    function stepSpaceResponse(d) {}
+                    function pinSpace(id, p) {}
+                    function shouldShowPollTotal(a, b, c) { return true }
+                    function shouldShowPollResults(a, b, c) { return true }
+                    function evaluatePollSelection(a, b, c, d) { return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" } }
+                }
+            `, testRoot)
+
+            const sbComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpacesSidebarPane.qml")
+            compare(sbComp.status, Component.Ready)
+            const sb = sbComp.createObject(testRoot, { appController: spacesMock, width: 300, height: 640 })
+            verify(sb !== null)
+
+            const cvComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceWorkCanvas.qml")
+            compare(cvComp.status, Component.Ready)
+            const cv = cvComp.createObject(testRoot, { appController: spacesMock, width: 820, height: 640 })
+            verify(cv !== null)
+
+            try {
+                waitForRendering(sb)
+                waitForRendering(cv)
+
+                // Cold launch: ONE quiet empty state in canvas (no Continue Working cards), Pinned + Other Spaces in sidebar!
+                const emptyTitle = findChild(cv, "spacesEmptyStateTitle")
+                verify(emptyTitle !== null && emptyTitle.visible)
+                const otherHeader = findChild(sb, "spacesSectionOtherOrAll")
+                verify(otherHeader !== null)
+                compare(otherHeader.text, ClarityStrings.spacesOtherSpaces.toUpperCase())
+                const pinnedStateBtn = findChild(sb, "spacePinnedStateBtn_space-coastal")
+                verify(pinnedStateBtn !== null)
+                compare(pinnedStateBtn.iconSource, ClarityIcons.actionPin)
+                compare(pinnedStateBtn.active, true)
+
+                // Activate Space Lens -> 4 scope chips (no `spaceScopeNeedsYou`), Needs you (1) band above This stage,
+                // stage label omitted on rows while a specific stage is selected!
+                spacesMock.activateSpaceLens("space-coastal")
+                verify(findChild(sb, "spaceScopeNeedsYou") === null)
+                const nyBand = findChild(sb, "spacesNeedsYouBand")
+                const nyHeader = findChild(sb, "spacesNeedsYouBandHeader")
+                const stageLbl = findChild(sb, "spaceStageDropdownLabel")
+                const postMeta = findChild(sb, "spacePostRowMeta_post-doc")
+                verify(nyBand !== null && nyBand.visible)
+                compare(nyHeader.text, "NEEDS YOU (1)")
+                compare(stageLbl.text, "THIS STAGE · EVALUATE SUBMISSIONS")
+                verify(postMeta !== null)
+                verify(postMeta.text.indexOf("Evaluate submissions") < 0)
+                // Switching to `All stages` shows the stage name on rows!
+                spacesMock.setSpaceStageId("")
+                verify(postMeta.text.indexOf("Evaluate submissions") >= 0)
+
+                // Review Mode: `Review · Pilot location proposals` + non-eliding `· 2 / 3` + collapsed 1-line parent strip!
+                spacesMock.spaceReviewMode = true
+                const revHdr = findChild(sb, "spacesReviewHeaderText")
+                const revCnt = findChild(sb, "spacesReviewCounterText")
+                const parentStrip = findChild(cv, "spaceReviewParentStrip")
+                const parentLbl = findChild(cv, "spaceReviewParentStripLabel")
+                const parentBody = findChild(cv, "spaceReviewParentExpandedBody")
+                const parentToggle = findChild(cv, "spaceReviewParentStripToggle")
+                verify(revHdr !== null && revCnt !== null && parentStrip !== null && parentLbl !== null && parentBody !== null && parentToggle !== null)
+                compare(revHdr.text, "Review · Pilot location proposals")
+                compare(revCnt.text, "· 2 / 3")
+                compare(parentStrip.visible, true)
+                compare(parentLbl.text, "Responding to: Pilot location proposals")
+                compare(parentBody.visible, false)
+                waitForRendering(cv)
+                mouseClick(parentToggle)
+                compare(parentBody.visible, true)
+                compare(spacesMock.isReviewParentExpanded("post-callout"), true)
+            } finally {
+                sb.destroy()
+                cv.destroy()
+                spacesMock.destroy()
+            }
+
+            // 2. Activity Queue Reader: `Needs you · 2 / 3` + ONE button (`Next` -> `Done` on last item!)
+            const qMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string selectedNotificationId: "n2"
+                    property var selectedNotification: ({
+                        notificationId: "n2", title: "Budget review", body: "Ready",
+                        actorName: "Maya Lin", actorAvatarMonogram: "ML", actorAvatarColorIndex: 1,
+                        isRead: false, targetType: "browser", targetSpaceId: "s1", targetSpaceName: "Coastal Resilience",
+                        hasInvitationAction: false
+                    })
+                    property var selectedActivityPoll: ({})
+                    property int activityQueueIndex: 1
+                    property int activityQueueTotal: 3
+                    property int nextCalls: 0
+                    property int doneCalls: 0
+                    property var notifications: QtObject { property int unreadCount: 2; property int count: 3 }
+                    function activityQueueNext() { nextCalls += 1 }
+                    function activityQueueDone() { doneCalls += 1 }
+                }
+            `, testRoot)
+            const detComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/ActivityDetailPane.qml")
+            const detPane = detComp.createObject(testRoot, { appController: qMock, width: 700, height: 500 })
+            verify(detPane !== null)
+            try {
+                waitForRendering(detPane)
+                const cntTxt = findChild(detPane, "activityQueueCounterText")
+                const actBtn = findChild(detPane, "activityQueueNextBtn")
+                verify(cntTxt !== null && actBtn !== null)
+                // Separate `Done` and `×` buttons removed!
+                verify(findChild(detPane, "activityQueueDoneBtn") === null)
+                verify(findChild(detPane, "activityHeaderClearSelectionBtn") === null)
+                compare(cntTxt.text, "Needs you · 2 / 3")
+                compare(actBtn.text, ClarityStrings.activityQueueNext)
+                actBtn.clicked()
+                compare(qMock.nextCalls, 1)
+
+                // Last item (`3 / 3`) switches button label to `Done` and calls `activityQueueDone()`!
+                qMock.activityQueueIndex = 2
+                compare(cntTxt.text, "Needs you · 3 / 3")
+                compare(actBtn.text, ClarityStrings.activityQueueDone)
+                actBtn.clicked()
+                compare(qMock.doneCalls, 1)
+            } finally {
+                detPane.destroy()
+                qMock.destroy()
+            }
         }
     }
 }
