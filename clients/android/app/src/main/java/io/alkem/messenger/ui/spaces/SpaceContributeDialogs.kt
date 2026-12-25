@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,6 +40,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,6 +50,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -94,8 +98,11 @@ fun PostComposerSheet(
     val colors = ClarityTheme.colors
     if (isCompact) {
         ModalBottomSheet(
-            onDismissRequest = onDismiss,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            onDismissRequest = { if (!composer.isPublishing) onDismiss() },
+            sheetState = rememberModalBottomSheetState(
+                skipPartiallyExpanded = true,
+                confirmValueChange = { target -> target != SheetValue.Hidden || !composer.isPublishing },
+            ),
             containerColor = colors.surfaceOverlay,
         ) {
             PostComposerBody(
@@ -292,14 +299,9 @@ private fun PostComposerBody(
             }
         }
 
-        // Kind chips
+        // Kind chips with trailing fade + scroll chevron affordance when more items extend horizontally
         if (kindChoices.isNotEmpty()) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-            ) {
+            HorizontalScrollChipsWithFade(fadeColor = colors.surfaceOverlay) {
                 kindChoices.forEach { (kind, label) ->
                     val selected = composer.kind == kind
                     Box(
@@ -571,8 +573,11 @@ fun SpaceApplicationSheet(
     val colors = ClarityTheme.colors
     if (isCompact) {
         ModalBottomSheet(
-            onDismissRequest = onDismiss,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            onDismissRequest = { if (!state.isSubmitting) onDismiss() },
+            sheetState = rememberModalBottomSheetState(
+                skipPartiallyExpanded = true,
+                confirmValueChange = { target -> target != SheetValue.Hidden || !state.isSubmitting },
+            ),
             containerColor = colors.surfaceOverlay,
         ) {
             SpaceApplicationBody(
@@ -644,9 +649,16 @@ private fun SpaceApplicationBody(
     val allRequiredAnswered = orderedQuestions.all { q ->
         !q.required || state.answersByQuestion[q.question].orEmpty().trim().isNotEmpty()
     }
-    val allWithinLimit = orderedQuestions.all { q ->
-        val maxLen = q.maxLength.toInt()
-        maxLen <= 0 || state.answersByQuestion[q.question].orEmpty().length <= maxLen
+    val allWithinLimit = if (orderedQuestions.isEmpty()) {
+        val msgMax = state.form.messageMaxLength.toInt()
+        val msg = state.answersByQuestion[""].orEmpty()
+        msgMax <= 0 || msg.codePointCount(0, msg.length) <= msgMax
+    } else {
+        orderedQuestions.all { q ->
+            val maxLen = q.maxLength.toInt()
+            val ans = state.answersByQuestion[q.question].orEmpty()
+            maxLen <= 0 || ans.codePointCount(0, ans.length) <= maxLen
+        }
     }
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = colors.accent,
@@ -731,17 +743,19 @@ private fun SpaceApplicationBody(
                     .trackTextInputFocus(),
             )
             if (maxLen > 0) {
+                val cpCount = msg.codePointCount(0, msg.length)
                 Text(
-                    text = "${msg.length} / $maxLen",
+                    text = "$cpCount / $maxLen",
                     style = type.badge,
-                    color = if (msg.length > maxLen) colors.danger else colors.textSecondary,
+                    color = if (cpCount > maxLen) colors.danger else colors.textSecondary,
                 )
             }
         } else {
             orderedQuestions.forEachIndexed { idx, q ->
                 val answer = state.answersByQuestion[q.question].orEmpty()
                 val maxLen = q.maxLength.toInt()
-                val over = maxLen > 0 && answer.length > maxLen
+                val cpCount = answer.codePointCount(0, answer.length)
+                val over = maxLen > 0 && cpCount > maxLen
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -755,7 +769,7 @@ private fun SpaceApplicationBody(
                         )
                         if (maxLen > 0) {
                             Text(
-                                text = "${answer.length} / $maxLen",
+                                text = "$cpCount / $maxLen",
                                 style = type.badge,
                                 color = if (over) colors.danger else colors.textSecondary,
                             )
@@ -1009,14 +1023,11 @@ private fun AlkemioSearchContent(
             }
         }
 
-        // Scope Chips (Space / Stage / All Alkemio)
+        // Scope Chips (Space / Stage / All Alkemio) with trailing fade cue when overflowing
         if (!activeSpaceName.isNullOrBlank()) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = ClaritySpace.s16.dp),
+            HorizontalScrollChipsWithFade(
+                fadeColor = colors.surfaceOverlay,
+                contentPadding = PaddingValues(horizontal = ClaritySpace.s16.dp),
             ) {
                 val scopes = buildList {
                     add(AlkemioSearchScope.SPACE to activeSpaceName)
@@ -1048,13 +1059,10 @@ private fun AlkemioSearchContent(
             }
         }
 
-        // Category Filter Chips
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = ClaritySpace.s16.dp),
+        // Category Filter Chips with trailing fade + scroll chevron affordance
+        HorizontalScrollChipsWithFade(
+            fadeColor = colors.surfaceOverlay,
+            contentPadding = PaddingValues(horizontal = ClaritySpace.s16.dp),
         ) {
             categoryChips.forEach { (cat, label) ->
                 val selected = search.selectedCategory == cat
@@ -1091,7 +1099,7 @@ private fun AlkemioSearchContent(
                         color = colors.accent,
                     )
                 }
-                !search.errorMessage.isNullOrBlank() -> {
+                !search.errorMessage.isNullOrBlank() && allHitsEmpty -> {
                     Text(
                         text = search.errorMessage,
                         style = type.secondary,
@@ -1113,6 +1121,20 @@ private fun AlkemioSearchContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
+                        if (!search.errorMessage.isNullOrBlank()) {
+                            item(key = "search-inline-error") {
+                                Text(
+                                    text = search.errorMessage,
+                                    style = type.caption,
+                                    color = colors.danger,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                                        .background(colors.danger.copy(alpha = 0.12f))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
                         search.buckets.filter { it.hits.isNotEmpty() }.forEach { bucket ->
                             item(key = "cat-${bucket.category}") {
                                 val label = formatSearchCategoryLabel(bucket.category)
@@ -1147,6 +1169,50 @@ private fun AlkemioSearchContent(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HorizontalScrollChipsWithFade(
+    fadeColor: Color,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    val scrollState = rememberScrollState()
+    Box(modifier = modifier.fillMaxWidth()) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(scrollState)
+                .padding(contentPadding)
+                .padding(end = if (scrollState.canScrollForward) 28.dp else 0.dp),
+            content = content,
+        )
+        if (scrollState.canScrollForward) {
+            Box(
+                contentAlignment = Alignment.CenterEnd,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(42.dp)
+                    .height(48.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, fadeColor.copy(alpha = 0.92f), fadeColor),
+                        ),
+                    )
+                    .padding(end = 4.dp),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.ActionChevronRight,
+                    size = 14.dp,
+                    tint = colors.textSecondary,
+                )
             }
         }
     }

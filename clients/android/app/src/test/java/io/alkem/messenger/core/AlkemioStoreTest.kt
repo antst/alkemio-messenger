@@ -663,8 +663,12 @@ class AlkemioStoreTest {
         var spaceLiveListener: uniffi.alkemio_ffi.FfiSpaceLiveEventListener? = null
         var spaceLiveCancelled = false
         var platformForumOverride: uniffi.alkemio_ffi.FfiForumView? = DemoFixtureFactory.platformForum()
+        var getPlatformForumCallCount = 0
+        var savePostDraftCallCount = 0
+        var searchAlkemioOverride: ((uniffi.alkemio_ffi.FfiAlkemioSearchQuery) -> List<uniffi.alkemio_ffi.FfiAlkemioSearchBucket>)? = null
 
         override fun savePostDraft(draft: uniffi.alkemio_ffi.FfiSpacePostDraft): uniffi.alkemio_ffi.FfiSpacePostDraft {
+            savePostDraftCallCount += 1
             val id = draft.id.ifBlank { "draft-${savedDrafts.size + 1}" }
             val stored = draft.copy(id = id)
             savedDrafts[id] = stored
@@ -745,6 +749,7 @@ class AlkemioStoreTest {
             query: uniffi.alkemio_ffi.FfiAlkemioSearchQuery,
         ): List<uniffi.alkemio_ffi.FfiAlkemioSearchBucket> {
             searchQueries.add(query)
+            searchAlkemioOverride?.let { return it(query) }
             return DemoFixtureFactory.searchResults(
                 query = query.terms.joinToString(" "),
                 scopeSpaceId = query.scopeId,
@@ -776,7 +781,10 @@ class AlkemioStoreTest {
                 }
             }
         }
-        override suspend fun getPlatformForum(): uniffi.alkemio_ffi.FfiForumView? = platformForumOverride
+        override suspend fun getPlatformForum(): uniffi.alkemio_ffi.FfiForumView? {
+            getPlatformForumCallCount += 1
+            return platformForumOverride
+        }
         override suspend fun setRoomWatched(
             roomUuid: String,
             spaceUuid: String,
@@ -6503,5 +6511,184 @@ class AlkemioStoreTest {
             uniffi.alkemio_ffi.FfiSpaceLiveContext(null, null, null),
             gateway.liveContexts.last(),
         )
+    }
+
+    @Test
+    fun wpM72bRound2EditClearSingleFlightPublishForumResetStageFilterAndPolish() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+
+        // 1. Opus Blocker #1: Clearing previously non-empty tagline sends "" (not null); unchanged description sends null!
+        val editable = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
+            .copy(tagline = "Original tagline", description = "Original description")
+        store.openEditPostComposer(editable)
+        store.updatePostComposer { it.copy(tagline = "") } // cleared tagline; description untouched!
+        store.submitPostComposer(isTablet = false)
+        advanceUntilIdle()
+        val editReq = gateway.updatePostRequests.last()
+        assertEquals("Cleared tagline MUST send empty string \"\" to Rust GraphQL", "", editReq.tagline)
+        assertNull("Unchanged description MUST send null to Rust GraphQL", editReq.description)
+
+        // 2. Opus Blocker #2: Rapid double-tap Publish on brand-new composer (`draftId == ""`) locks synchronously
+        //    and saves/publishes ONCE (zero duplicate drafts!), and keystroke after debounce never creates orphans.
+        store.openNewPostComposer(uniffi.alkemio_ffi.FfiPostDraftKind.TEXT)
+        store.updatePostComposer { it.copy(title = "Single Flight Post") }
+        val savesBefore = gateway.savePostDraftCallCount
+        val publishesBefore = gateway.publishedDraftIds.size
+        store.publishCurrentDraft(isTablet = false)
+        assertEquals(
+            "publishCurrentDraft MUST set PUBLISHING synchronously before launching coroutine",
+            uniffi.alkemio_ffi.FfiPostDraftPublishState.PUBLISHING,
+            store.uiState.value.postComposer?.publishState,
+        )
+        // Immediate second tap before coroutine runs must be ignored!
+        store.publishCurrentDraft(isTablet = false)
+        advanceUntilIdle()
+        assertEquals(savesBefore + 1, gateway.savePostDraftCallCount)
+        assertEquals(publishesBefore + 1, gateway.publishedDraftIds.size)
+
+        // Mid-autosave keystrokes serialize via Mutex on the same draftId (zero duplicate orphan drafts!)
+        store.openNewPostComposer(uniffi.alkemio_ffi.FfiPostDraftKind.TEXT)
+        store.updatePostComposer { it.copy(title = "First draft text") }
+        advanceTimeBy(450L)
+        runCurrent()
+        val assignedId = store.uiState.value.postComposer!!.draftId
+        assertTrue(assignedId.isNotBlank())
+        store.updatePostComposer { it.copy(title = "Updated draft text") }
+        advanceUntilIdle()
+        assertEquals(assignedId, store.uiState.value.postComposer?.draftId)
+        assertEquals(1, gateway.savedDrafts.size)
+
+        // 3. Opus Blocker #3: openPlatformForum releases Space room interest & clears activeDiscussion + sheet
+        val callout = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
+        store.openSpacePost(callout, enterReviewMode = false)
+        store.openDiscussionRoom(
+            roomId = callout.room!!.id,
+            kind = FfiRoomKind.COMMENTS,
+            title = callout.title,
+            openPhoneSheet = true,
+        )
+        advanceUntilIdle()
+        assertNotNull(store.uiState.value.activeDiscussion)
+        assertTrue(store.uiState.value.showPhoneDiscussionSheet)
+        assertTrue("Space discussion room interest should be active before opening Forum", gateway.activeRoomInterestSlots.isNotEmpty())
+
+        store.openPlatformForum()
+        advanceUntilIdle()
+        assertNull("openPlatformForum MUST clear Space activeDiscussion", store.uiState.value.activeDiscussion)
+        assertFalse("openPlatformForum MUST dismiss phone discussion sheet", store.uiState.value.showPhoneDiscussionSheet)
+        assertTrue("openPlatformForum MUST release Space room interest", gateway.activeRoomInterestSlots.isEmpty())
+
+        // ForumDiscussionCreated live event re-fetches Forum (since event carries no category ID)
+        val forumFetchesBefore = gateway.getPlatformForumCallCount
+        val sampleForumPost = DemoFixtureFactory.platformForum().categories.first().posts.first()
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(
+            uniffi.alkemio_ffi.FfiSpaceLiveEvent.ForumDiscussionCreated(
+                forumId = "forum-platform-1",
+                post = sampleForumPost.copy(id = "forum-new-888"),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue("ForumDiscussionCreated MUST re-fetch Forum", gateway.getPlatformForumCallCount > forumFetchesBefore)
+
+        // 4. Opus Blocker #4: PostChanged live insertion respects activeSpaceStageId filter!
+        store.closePlatformForum()
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        store.selectSpaceStage("stage-2")
+        advanceUntilIdle()
+        val postFromOtherStage = callout.copy(id = "post-other-stage-live", stageId = "stage-1", parentPostId = null)
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(uniffi.alkemio_ffi.FfiSpaceLiveEvent.PostChanged(postFromOtherStage))
+        advanceUntilIdle()
+        assertFalse(
+            "Unknown post from non-selected stage MUST NOT be inserted into stage-filtered spacePosts",
+            store.uiState.value.spacePosts.any { it.id == "post-other-stage-live" },
+        )
+        val postFromMatchingStage = callout.copy(id = "post-matching-stage-live", stageId = "stage-2", parentPostId = null)
+        gateway.spaceLiveListener!!.onSpaceLiveEvent(uniffi.alkemio_ffi.FfiSpaceLiveEvent.PostChanged(postFromMatchingStage))
+        advanceUntilIdle()
+        assertTrue(
+            "Unknown post matching activeSpaceStageId MUST be inserted into spacePosts",
+            store.uiState.value.spacePosts.any { it.id == "post-matching-stage-live" },
+        )
+
+        // 5. High-Value Polish: Delete active post clears Discussion + Review mode
+        store.openSpacePost(callout, enterReviewMode = true)
+        store.openDiscussionRoom(
+            roomId = callout.room!!.id,
+            kind = FfiRoomKind.COMMENTS,
+            title = callout.title,
+            openPhoneSheet = true,
+        )
+        advanceUntilIdle()
+        store.requestDeletePost(callout)
+        store.confirmDeletePost()
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activeDiscussion)
+        assertFalse(store.uiState.value.reviewModeActive)
+        assertFalse(store.uiState.value.showPhoneDiscussionSheet)
+
+        // 6. High-Value Polish: Unicode code point counter on Apply (2 astral emoji = 2 code points, UTF-16 length = 4)
+        val emojiQ = "Short emoji?"
+        val emojiDetail = DemoFixtureFactory.spaceDetail("space-open-energy").copy(
+            applicationForm = uniffi.alkemio_ffi.FfiSpaceApplicationForm(
+                messageMaxLength = 10u,
+                description = null,
+                questions = listOf(
+                    uniffi.alkemio_ffi.FfiSpaceApplicationQuestion(
+                        question = emojiQ,
+                        required = true,
+                        maxLength = 2u,
+                        sortOrder = 1.0,
+                        explanation = null,
+                    ),
+                ),
+            ),
+        )
+        val applyBefore = gateway.applyCalls.size
+        store.openSpaceApplicationDialog(emojiDetail)
+        store.updateSpaceApplicationAnswer(emojiQ, "🚀🌍") // 2 Unicode code points, 4 UTF-16 chars!
+        store.submitSpaceApplication()
+        advanceUntilIdle()
+        assertEquals("2-emoji answer MUST pass maxLength = 2u via Unicode codePointCount", applyBefore + 1, gateway.applyCalls.size)
+
+        // 7. High-Value Polish: Search Load more reuses submitted snapshot & preserves hits on error
+        store.openAlkemioSearch(AlkemioSearchScope.SPACE)
+        store.updateAlkemioSearchQuery("depot")
+        advanceUntilIdle()
+        val initialHits = store.uiState.value.alkemioSearch.buckets.sumOf { it.hits.size }
+        assertTrue(initialHits > 0)
+        // Mutate input text without letting debounce run, then trigger Load more -> must still query "depot"!
+        store.updateAlkemioSearchQuery("completely-different-unsubmitted")
+        gateway.searchAlkemioOverride = { throw IllegalStateException("Pagination offline") }
+        store.executeAlkemioSearch(loadMore = true)
+        advanceUntilIdle()
+        assertEquals(listOf("depot"), gateway.searchQueries.last().terms)
+        assertEquals(
+            "Existing search hits MUST be preserved when Load more fails",
+            initialHits,
+            store.uiState.value.alkemioSearch.buckets.sumOf { it.hits.size },
+        )
+
+        // 8. High-Value Polish: Switching away from Spaces tab clears live context + org_mention rejected
+        store.selectCompactTab(MobileRootTab.Chats)
+        advanceUntilIdle()
+        assertEquals(
+            uniffi.alkemio_ffi.FfiSpaceLiveContext(null, null, null),
+            gateway.liveContexts.last(),
+        )
+        assertFalse(RustSpacesContractHelpers.isPersonalMentionNotification("org_mention"))
     }
 }

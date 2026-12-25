@@ -80,6 +80,8 @@ data class PostComposerState(
     val lastError: String? = null,
     val draftSavedNotice: Boolean = false,
     val editingPostId: String? = null,
+    val originalTagline: String = "",
+    val originalDescription: String = "",
 ) {
     val isPublishing: Boolean get() = publishState == FfiPostDraftPublishState.PUBLISHING
     val supportsDraftAutosave: Boolean
@@ -110,6 +112,10 @@ data class AlkemioSearchState(
     val queryText: String = "",
     val scope: AlkemioSearchScope = AlkemioSearchScope.SPACE,
     val selectedCategory: String? = null,
+    val submittedTerms: List<String> = emptyList(),
+    val submittedScopeId: String? = null,
+    val submittedStageId: String? = null,
+    val submittedCategories: List<String> = emptyList(),
     val buckets: List<FfiAlkemioSearchBucket> = emptyList(),
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
@@ -360,6 +366,7 @@ object RustSpacesContractHelpers {
         val k = kind.trim().lowercase(java.util.Locale.ROOT)
         return k.contains("mention") &&
             !k.contains("organization") &&
+            !k.contains("org_") &&
             !k.contains("adminmentioned")
     }
 

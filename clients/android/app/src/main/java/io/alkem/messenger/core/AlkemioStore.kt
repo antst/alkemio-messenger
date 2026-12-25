@@ -1474,18 +1474,23 @@ class AlkemioStore(
         if (tab == MobileRootTab.Chats) {
             maybeMarkSelectedRoomRead()
             maybeMarkOpenThreadRead()
+            syncLiveContext(clearOutsideSpaces = true)
         } else if (tab == MobileRootTab.Spaces) {
             if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
                 loadSpaces(refreshRemote = true)
             }
             maybeReopenSpaceUpdatesScope()
-        } else if (tab == MobileRootTab.Activity &&
-            _uiState.value.alkemioNotifications.isEmpty() &&
-            !_uiState.value.isLoadingAlkemioNotifications
-        ) {
-            loadAlkemioNotifications(reset = true)
-        } else if (tab == MobileRootTab.Settings && _uiState.value.accountPrivacySettings == null) {
-            loadAccountPrivacySettings()
+            syncLiveContext()
+        } else if (tab == MobileRootTab.Activity) {
+            if (_uiState.value.alkemioNotifications.isEmpty() && !_uiState.value.isLoadingAlkemioNotifications) {
+                loadAlkemioNotifications(reset = true)
+            }
+            syncLiveContext(clearOutsideSpaces = true)
+        } else if (tab == MobileRootTab.Settings) {
+            if (_uiState.value.accountPrivacySettings == null) {
+                loadAccountPrivacySettings()
+            }
+            syncLiveContext(clearOutsideSpaces = true)
         }
     }
 
@@ -1536,12 +1541,14 @@ class AlkemioStore(
             TabletPrimarySection.Chats -> {
                 maybeMarkSelectedRoomRead()
                 maybeMarkOpenThreadRead()
+                syncLiveContext(clearOutsideSpaces = true)
             }
             TabletPrimarySection.Spaces -> {
                 if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
                     loadSpaces(refreshRemote = true)
                 }
                 maybeReopenSpaceUpdatesScope()
+                syncLiveContext()
             }
             TabletPrimarySection.Activity -> {
                 if (_uiState.value.alkemioNotifications.isEmpty() &&
@@ -1549,6 +1556,7 @@ class AlkemioStore(
                 ) {
                     loadAlkemioNotifications(reset = true)
                 }
+                syncLiveContext(clearOutsideSpaces = true)
             }
         }
     }
@@ -7232,6 +7240,7 @@ class AlkemioStore(
 
     @Volatile
     private var spaceLiveEventsSub: EventSubscriptionHandle? = null
+    private val draftSaveMutex = Mutex()
     private var draftAutosaveJob: Job? = null
     private var alkemioSearchJob: Job? = null
     private var forumLoadJob: Job? = null
@@ -9703,6 +9712,8 @@ class AlkemioStore(
 
     fun openEditPostComposer(post: FfiPostItem) {
         val spaceId = post.spaceId ?: _uiState.value.activeSpaceLensId ?: ""
+        val initialTagline = post.tagline.orEmpty()
+        val initialDescription = post.description.orEmpty()
         _uiState.update {
             it.copy(
                 postComposer = PostComposerState(
@@ -9714,11 +9725,13 @@ class AlkemioStore(
                     stageId = post.stageId,
                     kind = FfiPostDraftKind.TEXT,
                     title = post.title,
-                    tagline = post.tagline.orEmpty(),
-                    description = post.description.orEmpty(),
+                    tagline = initialTagline,
+                    description = initialDescription,
                     tags = post.tags,
                     commentsEnabled = post.commentsEnabled,
                     editingPostId = post.id,
+                    originalTagline = initialTagline,
+                    originalDescription = initialDescription,
                 ),
             )
         }
@@ -9794,10 +9807,13 @@ class AlkemioStore(
         if (!updated.supportsDraftAutosave) return
         if (updated.title.isBlank() && updated.description.isBlank() && updated.linkUrl.isBlank()) return
 
+        // Cancel ONLY the pending 400ms debounce delay; in-flight saves finish cleanly under `draftSaveMutex`.
         draftAutosaveJob?.cancel()
         draftAutosaveJob = viewModelScope.launch {
             delay(400L)
-            persistComposerDraftSnapshot()
+            viewModelScope.launch {
+                persistComposerDraftSnapshot()
+            }
         }
     }
 
@@ -9816,9 +9832,13 @@ class AlkemioStore(
         }
     }
 
-    private suspend fun persistComposerDraftSnapshot(): FfiSpacePostDraft? {
-        val composer = _uiState.value.postComposer ?: return null
-        if (composer.isPublishing || !composer.supportsDraftAutosave) return null
+    private suspend fun persistComposerDraftSnapshot(
+        allowWhilePublishing: Boolean = false,
+    ): FfiSpacePostDraft? = draftSaveMutex.withLock {
+        val composer = _uiState.value.postComposer ?: return@withLock null
+        if ((!allowWhilePublishing && composer.isPublishing) || !composer.supportsDraftAutosave) {
+            return@withLock null
+        }
         val nowMs = System.currentTimeMillis()
         val draftInput = FfiSpacePostDraft(
             id = composer.draftId,
@@ -9850,37 +9870,50 @@ class AlkemioStore(
                     spacePostDrafts = nextDrafts,
                     postComposer = st.postComposer?.copy(
                         draftId = saved.id,
-                        publishState = saved.publishState,
-                        draftSavedNotice = true,
+                        publishState = if (allowWhilePublishing) st.postComposer.publishState else saved.publishState,
+                        draftSavedNotice = !allowWhilePublishing,
                     ),
                 )
             }
-            return saved
+            return@withLock saved
         }
-        val gw = currentClient() ?: return null
+        val gw = currentClient() ?: return@withLock null
         val epoch = sessionEpoch.get()
         val savedResult = withContext(ioDispatcher) { runCatching { gw.savePostDraft(draftInput) } }
-        if (sessionEpoch.get() != epoch) return null
+        if (sessionEpoch.get() != epoch) return@withLock null
         val saved = savedResult.getOrElse { err ->
-            _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
-            return null
+            val errMsg = UserFacingError.message(err)
+            _uiState.update { st ->
+                st.copy(
+                    errorBanner = if (allowWhilePublishing) st.errorBanner else errMsg,
+                    postComposer = if (allowWhilePublishing) {
+                        st.postComposer?.copy(
+                            publishState = FfiPostDraftPublishState.FAILED,
+                            lastError = errMsg,
+                        )
+                    } else {
+                        st.postComposer
+                    },
+                )
+            }
+            return@withLock null
         }
         val allDrafts = withContext(ioDispatcher) { runCatching { gw.listPostDrafts(null) }.getOrNull() }
         val cw = withContext(ioDispatcher) { runCatching { gw.listContinueWorking(12u) }.getOrNull() }
-        if (sessionEpoch.get() != epoch) return saved
+        if (sessionEpoch.get() != epoch) return@withLock saved
         _uiState.update { st ->
             st.copy(
                 spacePostDrafts = allDrafts ?: (listOf(saved) + st.spacePostDrafts.filterNot { it.id == saved.id }),
                 continueWorkingItems = cw ?: st.continueWorkingItems,
                 postComposer = st.postComposer?.copy(
                     draftId = saved.id,
-                    publishState = saved.publishState,
-                    lastError = saved.lastError,
-                    draftSavedNotice = true,
+                    publishState = if (allowWhilePublishing) st.postComposer.publishState else saved.publishState,
+                    lastError = if (allowWhilePublishing) null else saved.lastError,
+                    draftSavedNotice = !allowWhilePublishing,
                 ),
             )
         }
-        return saved
+        return@withLock saved
     }
 
     fun discardPostDraft(draftId: String) {
@@ -9945,15 +9978,53 @@ class AlkemioStore(
             return
         }
         draftAutosaveJob?.cancel()
+        // Lock synchronously BEFORE launching so rapid double-taps on a brand-new composer (`draftId == ""`)
+        // can never save & publish two drafts!
+        _uiState.update { st ->
+            val current = st.postComposer ?: return@update st
+            st.copy(
+                postComposer = current.copy(
+                    publishState = FfiPostDraftPublishState.PUBLISHING,
+                    lastError = null,
+                    draftSavedNotice = false,
+                ),
+                spacePostDrafts = if (current.draftId.isNotBlank()) {
+                    st.spacePostDrafts.map {
+                        if (it.id == current.draftId) it.copy(publishState = FfiPostDraftPublishState.PUBLISHING, lastError = null) else it
+                    }
+                } else {
+                    st.spacePostDrafts
+                },
+            )
+        }
         viewModelScope.launch {
-            val saved = persistComposerDraftSnapshot() ?: return@launch
-            publishDraftById(saved.id, isTablet = isTablet)
+            val saved = persistComposerDraftSnapshot(allowWhilePublishing = true)
+            if (saved == null) {
+                _uiState.update { st ->
+                    if (st.postComposer?.isPublishing == true) {
+                        st.copy(
+                            postComposer = st.postComposer.copy(
+                                publishState = FfiPostDraftPublishState.FAILED,
+                                lastError = st.postComposer.lastError ?: ClarityStrings.spacesDraftPublishFailed,
+                            ),
+                        )
+                    } else {
+                        st
+                    }
+                }
+                return@launch
+            }
+            publishDraftById(saved.id, isTablet = isTablet, alreadyMarkedPublishing = true)
         }
     }
 
-    fun publishDraftById(draftId: String, isTablet: Boolean) {
+    fun publishDraftById(
+        draftId: String,
+        isTablet: Boolean,
+        alreadyMarkedPublishing: Boolean = false,
+    ) {
         val draft = _uiState.value.spacePostDrafts.firstOrNull { it.id == draftId }
-        if (draft?.publishState == FfiPostDraftPublishState.PUBLISHING) return
+        if (!alreadyMarkedPublishing && draft?.publishState == FfiPostDraftPublishState.PUBLISHING) return
 
         _uiState.update { st ->
             st.copy(
@@ -10196,6 +10267,13 @@ class AlkemioStore(
             _uiState.update { it.copy(postComposer = it.postComposer?.copy(lastError = "Title is required.")) }
             return
         }
+        // Send "" when a previously non-empty field was cleared, and null ONLY for unchanged fields
+        // so Rust GraphQL does not treat cleared fields as "leave unchanged"!
+        val trimmedTagline = composer.tagline.trim()
+        val taglinePayload = if (trimmedTagline == composer.originalTagline.trim()) null else trimmedTagline
+        val trimmedDescription = composer.description.trim()
+        val descriptionPayload = if (trimmedDescription == composer.originalDescription.trim()) null else trimmedDescription
+
         _uiState.update {
             it.copy(postComposer = it.postComposer?.copy(publishState = FfiPostDraftPublishState.PUBLISHING, lastError = null))
         }
@@ -10203,8 +10281,8 @@ class AlkemioStore(
             patchPostInState(postId) { p ->
                 p.copy(
                     title = title,
-                    tagline = composer.tagline.trim().takeIf { it.isNotEmpty() },
-                    description = composer.description.trim().takeIf { it.isNotEmpty() },
+                    tagline = trimmedTagline.takeIf { it.isNotEmpty() },
+                    description = trimmedDescription.takeIf { it.isNotEmpty() },
                     commentsEnabled = composer.commentsEnabled,
                 )
             }
@@ -10220,8 +10298,8 @@ class AlkemioStore(
                         FfiUpdatePostRequest(
                             postId = postId,
                             displayName = title,
-                            tagline = composer.tagline.trim().takeIf { it.isNotEmpty() },
-                            description = composer.description.trim().takeIf { it.isNotEmpty() },
+                            tagline = taglinePayload,
+                            description = descriptionPayload,
                             tags = composer.tags,
                             commentsEnabled = composer.commentsEnabled,
                         ),
@@ -10451,21 +10529,35 @@ class AlkemioStore(
     fun executeAlkemioSearch(loadMore: Boolean = false) {
         val state = _uiState.value
         val search = state.alkemioSearch
-        val terms = search.queryText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val terms = if (loadMore && search.submittedTerms.isNotEmpty()) {
+            search.submittedTerms
+        } else {
+            search.queryText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        }
         if (terms.isEmpty()) return
 
-        val scopeId = when (search.scope) {
-            AlkemioSearchScope.SPACE,
-            AlkemioSearchScope.STAGE,
-            -> state.activeSpaceLensId
-            AlkemioSearchScope.ALL -> null
+        val scopeId = if (loadMore && search.submittedTerms.isNotEmpty()) {
+            search.submittedScopeId
+        } else {
+            when (search.scope) {
+                AlkemioSearchScope.SPACE,
+                AlkemioSearchScope.STAGE,
+                -> state.activeSpaceLensId
+                AlkemioSearchScope.ALL -> null
+            }
         }
-        val stageId = if (search.scope == AlkemioSearchScope.STAGE) {
+        val stageId = if (loadMore && search.submittedTerms.isNotEmpty()) {
+            search.submittedStageId
+        } else if (search.scope == AlkemioSearchScope.STAGE) {
             state.activeSpaceStageId ?: state.activeSpaceDetail?.currentStageId
         } else {
             null
         }
-        val categories = search.selectedCategory?.let { listOf(it) } ?: emptyList()
+        val categories = if (loadMore && search.submittedTerms.isNotEmpty()) {
+            search.submittedCategories
+        } else {
+            search.selectedCategory?.let { listOf(it) } ?: emptyList()
+        }
         val cursorsJson = if (loadMore) {
             val map = search.buckets.mapNotNull { b ->
                 val cur = b.cursor?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
@@ -10480,13 +10572,17 @@ class AlkemioStore(
 
         if (state.isDemoMode) {
             val demoBuckets = DemoFixtureFactory.searchResults(
-                query = search.queryText,
+                query = terms.joinToString(" "),
                 scopeSpaceId = scopeId,
-                category = search.selectedCategory,
+                category = categories.firstOrNull(),
             )
             _uiState.update {
                 it.copy(
                     alkemioSearch = it.alkemioSearch.copy(
+                        submittedTerms = terms,
+                        submittedScopeId = scopeId,
+                        submittedStageId = stageId,
+                        submittedCategories = categories,
                         buckets = demoBuckets,
                         isLoading = false,
                         isLoadingMore = false,
@@ -10505,6 +10601,10 @@ class AlkemioStore(
             _uiState.update {
                 it.copy(
                     alkemioSearch = it.alkemioSearch.copy(
+                        submittedTerms = terms,
+                        submittedScopeId = scopeId,
+                        submittedStageId = stageId,
+                        submittedCategories = categories,
                         isLoading = !loadMore,
                         isLoadingMore = loadMore,
                         errorMessage = null,
@@ -10653,13 +10753,24 @@ class AlkemioStore(
         }
         val overLimit = orderedQuestions.firstOrNull { q ->
             val maxLen = q.maxLength.toInt()
-            maxLen > 0 && dlg.answersByQuestion[q.question].orEmpty().length > maxLen
+            val ans = dlg.answersByQuestion[q.question].orEmpty()
+            maxLen > 0 && ans.codePointCount(0, ans.length) > maxLen
         }
         if (overLimit != null) {
             _uiState.update {
                 it.copy(spaceApplicationDialog = dlg.copy(errorMessage = "One or more answers exceed the maximum length."))
             }
             return
+        }
+        if (orderedQuestions.isEmpty()) {
+            val msgMax = dlg.form.messageMaxLength.toInt()
+            val msg = dlg.answersByQuestion[""].orEmpty()
+            if (msgMax > 0 && msg.codePointCount(0, msg.length) > msgMax) {
+                _uiState.update {
+                    it.copy(spaceApplicationDialog = dlg.copy(errorMessage = "Message exceeds the maximum length."))
+                }
+                return
+            }
         }
 
         // CRITICAL: preserve verbatim `q.question` string (NEVER trim!) and exact `q.sortOrder: Double`.
@@ -10706,23 +10817,36 @@ class AlkemioStore(
                 val refreshed = withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(dlg.spaceId) }.getOrNull() }
                 if (sessionEpoch.get() != epoch) return@launch
                 _uiState.update { st ->
+                    val stillSameSpace = st.activeSpaceDetail?.summary?.id == dlg.spaceId
                     st.copy(
                         spaceApplicationDialog = null,
-                        activeSpaceDetail = refreshed ?: st.activeSpaceDetail?.let { d ->
-                            if (d.summary.id == appResult.spaceId) {
-                                d.copy(membership = d.membership.copy(status = appResult.status))
-                            } else {
-                                d
-                            }
+                        activeSpaceDetail = if (stillSameSpace) {
+                            refreshed ?: st.activeSpaceDetail?.copy(
+                                membership = st.activeSpaceDetail.membership.copy(status = appResult.status),
+                            )
+                        } else {
+                            st.activeSpaceDetail
                         },
                     )
                 }
             }.onFailure { err ->
+                val msg = UserFacingError.message(err)
+                val isAlreadyApplied = msg.contains("already applied", ignoreCase = true) ||
+                    msg.contains("already a member", ignoreCase = true) ||
+                    (err.message?.contains("already", ignoreCase = true) == true)
+                val refreshed = if (isAlreadyApplied) {
+                    withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(dlg.spaceId) }.getOrNull() }
+                } else {
+                    null
+                }
+                if (sessionEpoch.get() != epoch) return@launch
                 _uiState.update { st ->
+                    val stillSameSpace = st.activeSpaceDetail?.summary?.id == dlg.spaceId
                     st.copy(
+                        activeSpaceDetail = if (stillSameSpace && refreshed != null) refreshed else st.activeSpaceDetail,
                         spaceApplicationDialog = st.spaceApplicationDialog?.copy(
                             isSubmitting = false,
-                            errorMessage = UserFacingError.message(err),
+                            errorMessage = msg,
                         ),
                     )
                 }
@@ -10765,6 +10889,7 @@ class AlkemioStore(
     }
 
     fun openPlatformForum() {
+        releaseActiveRoomInterestAsync()
         _uiState.update { st ->
             st.copy(
                 activeCompactTab = MobileRootTab.Spaces,
@@ -10775,6 +10900,8 @@ class AlkemioStore(
                 activityQueueActive = false,
                 showPlatformForum = true,
                 activeSpacePost = null,
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
                 reviewModeActive = false,
                 activeForumCategoryId = st.activeForumCategoryId
                     ?: st.platformForum?.categories?.firstOrNull { !it.archived }?.id,
@@ -10838,15 +10965,19 @@ class AlkemioStore(
         }
     }
 
-    fun syncLiveContext() {
+    fun syncLiveContext(clearOutsideSpaces: Boolean = false) {
         if (_uiState.value.isDemoMode) return
         val gw = currentClient() ?: return
         val state = _uiState.value
-        val context = FfiSpaceLiveContext(
-            spaceId = if (!state.showPlatformForum) state.activeSpaceLensId else null,
-            postId = state.activeSpacePost?.id,
-            forumId = if (state.showPlatformForum) state.platformForum?.id else null,
-        )
+        val context = if (clearOutsideSpaces) {
+            FfiSpaceLiveContext(spaceId = null, postId = null, forumId = null)
+        } else {
+            FfiSpaceLiveContext(
+                spaceId = if (!state.showPlatformForum) state.activeSpaceLensId else null,
+                postId = state.activeSpacePost?.id,
+                forumId = if (state.showPlatformForum) state.platformForum?.id else null,
+            )
+        }
         viewModelScope.launch(ioDispatcher) {
             runCatching { gw.setLiveContext(context) }
         }
@@ -10883,11 +11014,12 @@ class AlkemioStore(
                 val updated = event.post
                 _uiState.update { st ->
                     val inSpace = st.activeSpaceLensId != null && updated.spaceId == st.activeSpaceLensId
-                    val nextSpacePosts = if (inSpace && updated.parentPostId == null) {
-                        val exists = st.spacePosts.any { it.id == updated.id }
-                        if (exists) st.spacePosts.map { if (it.id == updated.id) updated else it } else listOf(updated) + st.spacePosts
-                    } else {
-                        st.spacePosts.map { if (it.id == updated.id) updated else it }
+                    val exists = st.spacePosts.any { it.id == updated.id }
+                    val matchesStageFilter = st.activeSpaceStageId == null || updated.stageId == st.activeSpaceStageId
+                    val nextSpacePosts = when {
+                        exists -> st.spacePosts.map { if (it.id == updated.id) updated else it }
+                        inSpace && updated.parentPostId == null && matchesStageFilter -> listOf(updated) + st.spacePosts
+                        else -> st.spacePosts
                     }
                     val nextActive = if (st.activeSpacePost?.id == updated.id) updated else st.activeSpacePost
                     val nextResponses = st.reviewModeResponses.map { if (it.id == updated.id) updated else it }
@@ -10940,25 +11072,11 @@ class AlkemioStore(
                 }
             }
             is FfiSpaceLiveEvent.ForumDiscussionCreated -> {
-                _uiState.update { st ->
-                    val forum = st.platformForum
-                    if (forum != null && forum.id == event.forumId) {
-                        val targetCatId = st.activeForumCategoryId ?: forum.categories.firstOrNull()?.id
-                        st.copy(
-                            platformForum = forum.copy(
-                                categories = forum.categories.map { cat ->
-                                    if (cat.id == targetCatId && cat.posts.none { it.id == event.post.id }) {
-                                        cat.copy(posts = listOf(event.post) + cat.posts)
-                                    } else {
-                                        cat
-                                    }
-                                },
-                            ),
-                            liveUpdatedNoticeAtMs = nowMs,
-                        )
-                    } else {
-                        st.copy(liveUpdatedNoticeAtMs = nowMs)
-                    }
+                val forum = _uiState.value.platformForum
+                _uiState.update { it.copy(liveUpdatedNoticeAtMs = nowMs) }
+                if (forum != null && forum.id == event.forumId) {
+                    // Event carries no category ID: re-fetch Forum so the discussion lands in its exact category.
+                    loadPlatformForum()
                 }
             }
         }
@@ -11026,11 +11144,19 @@ class AlkemioStore(
     }
 
     private fun removePostFromState(postId: String) {
+        val wasActivePost = _uiState.value.activeSpacePost?.id == postId
+        if (wasActivePost) {
+            releaseActiveRoomInterestAsync()
+        }
         _uiState.update { st ->
             st.copy(
                 spacePosts = st.spacePosts.filterNot { it.id == postId },
-                activeSpacePost = if (st.activeSpacePost?.id == postId) null else st.activeSpacePost,
-                reviewModeResponses = st.reviewModeResponses.filterNot { it.id == postId },
+                activeSpacePost = if (wasActivePost) null else st.activeSpacePost,
+                activeDiscussion = if (wasActivePost) null else st.activeDiscussion,
+                showPhoneDiscussionSheet = if (wasActivePost) false else st.showPhoneDiscussionSheet,
+                reviewModeActive = if (wasActivePost) false else st.reviewModeActive,
+                reviewModeResponses = if (wasActivePost) emptyList() else st.reviewModeResponses.filterNot { it.id == postId },
+                activeResponseIndex = if (wasActivePost) 0 else st.activeResponseIndex,
                 platformForum = st.platformForum?.let { forum ->
                     forum.copy(
                         categories = forum.categories.map { cat ->
@@ -11039,6 +11165,9 @@ class AlkemioStore(
                     )
                 },
             )
+        }
+        if (wasActivePost) {
+            syncLiveContext()
         }
     }
 

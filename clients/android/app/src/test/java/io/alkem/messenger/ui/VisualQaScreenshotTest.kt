@@ -727,6 +727,14 @@ class VisualQaScreenshotTest {
     fun capturePhoneForumLight() = captureScene("phone-forum", FfiAppearancePreference.LIGHT, 393, "phone-forum-light.png")
 
     @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneForumDark() = captureScene("phone-forum", FfiAppearancePreference.DARK, 393, "phone-forum-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletForumLight() = captureScene("tablet-forum", FfiAppearancePreference.LIGHT, 1280, "tablet-forum-light.png")
+
+    @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletForumDark() = captureScene("tablet-forum", FfiAppearancePreference.DARK, 1280, "tablet-forum-dark.png")
 }

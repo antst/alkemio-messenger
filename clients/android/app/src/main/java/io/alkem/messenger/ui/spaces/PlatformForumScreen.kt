@@ -205,10 +205,18 @@ fun PlatformForumScreen(
         }
 
         if ((isCompact || !isLandscapeTablet) && uiState.showPhoneDiscussionSheet && activeDiscussion != null) {
+            val forumSpaceId = forum?.id ?: uiState.activeSpacePost?.spaceId.orEmpty()
             PhoneDiscussionBottomSheet(
                 discussion = activeDiscussion,
                 mediaPathCache = uiState.mediaPathCache,
                 initialDetentIndex = uiState.phoneDiscussionDetentIndex,
+                isWatched = activeDiscussion.roomId in uiState.watchedRoomIds,
+                isTogglingWatch = activeDiscussion.roomId in uiState.togglingWatchRoomIds,
+                onToggleWatch = if (forumSpaceId.isNotBlank()) {
+                    { onToggleWatchRoom(activeDiscussion.roomId, forumSpaceId, activeDiscussion.title) }
+                } else {
+                    null
+                },
                 onDismiss = { onSetPhoneDiscussionSheetVisible(false) },
                 onOpenLink = onOpenLink,
                 onComposerTextChanged = onDiscussionComposerChanged,

@@ -2078,8 +2078,10 @@ private fun PostReaderPane(
     val fullBody = post.description?.takeIf { it.isNotBlank() } ?: post.tagline.orEmpty()
     val hasPostOverflow = post.can.update ||
         post.can.delete ||
-        ((post.can.publish || post.can.update) && post.availableEvents.isNotEmpty())
+        ((post.can.publish || post.can.update) && post.availableEvents.any { mapPostStatusEventLabel(it) != null })
     var showPostMenu by remember(post.id) { mutableStateOf(false) }
+    val isCalloutActionable = post.can.respond &&
+        (post.responseKind != null || post.contentKind == FfiPostContentKind.CTA || post.contentKind == FfiPostContentKind.FORM)
 
     Column(modifier = modifier.fillMaxSize()) {
         if (showBackHeader) {
@@ -2145,11 +2147,7 @@ private fun PostReaderPane(
                                 }
                                 if (post.can.publish || post.can.update) {
                                     post.availableEvents.forEach { ev ->
-                                        val evLabel = when (ev.lowercase()) {
-                                            "publish" -> ClarityStrings.spacesPostPublish
-                                            "archive" -> ClarityStrings.spacesPostArchive
-                                            else -> ev.replace('_', ' ').replaceFirstChar { it.uppercase() }
-                                        }
+                                        val evLabel = mapPostStatusEventLabel(ev) ?: return@forEach
                                         DropdownMenuItem(
                                             text = { Text(evLabel, style = type.bodySmall, color = colors.textPrimary) },
                                             onClick = {
@@ -2295,7 +2293,7 @@ private fun PostReaderPane(
                             color = colors.textSecondary,
                             modifier = Modifier.weight(1f),
                         )
-                        if (post.can.respond) {
+                        if (post.can.respond && !isCalloutActionable) {
                             TextButton(
                                 onClick = onAddResponse,
                                 modifier = Modifier.heightIn(min = 48.dp),
@@ -2365,8 +2363,9 @@ private fun PostReaderPane(
             }
         }
 
-        // Persistent bottom action bar for Post Reader (§3.1 #7)
-        if (post.room != null && post.commentsEnabled) {
+        // Persistent bottom action bar for Post Reader (§3.1 #7: `[ Add response ] · Comments (n)`)
+        val hasCommentsBar = post.room != null && post.commentsEnabled
+        if (isCalloutActionable || hasCommentsBar) {
             HorizontalDivider(color = colors.separator)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -2374,21 +2373,32 @@ private fun PostReaderPane(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceCanvas)
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = ClaritySpace.s12.dp, vertical = 4.dp),
             ) {
-                val count = post.room!!.messageCount
-                ActionPill(
-                    icon = ClarityIcon.SpacesDiscussion,
-                    label = if (count > 0u) "${ClarityStrings.spacesComments} ($count)" else ClarityStrings.spacesComments,
-                    accent = true,
-                    onClick = onOpenComments,
-                )
-                ActionPill(
-                    icon = ClarityIcon.SpacesQuote,
-                    label = ClarityStrings.spacesQuoteInDiscussion,
-                    accent = false,
-                    onClick = { onQuoteInDiscussion(fullBody.ifBlank { post.title }) },
-                )
+                if (isCalloutActionable) {
+                    ActionPill(
+                        icon = ClarityIcon.ActionPlus,
+                        label = ClarityStrings.spacesAddResponse,
+                        accent = true,
+                        onClick = onAddResponse,
+                    )
+                }
+                if (hasCommentsBar) {
+                    val count = post.room!!.messageCount
+                    ActionPill(
+                        icon = ClarityIcon.SpacesDiscussion,
+                        label = if (count > 0u) "${ClarityStrings.spacesComments} ($count)" else ClarityStrings.spacesComments,
+                        accent = !isCalloutActionable,
+                        onClick = onOpenComments,
+                    )
+                    ActionPill(
+                        icon = ClarityIcon.SpacesQuote,
+                        label = ClarityStrings.spacesQuoteInDiscussion,
+                        accent = false,
+                        onClick = { onQuoteInDiscussion(fullBody.ifBlank { post.title }) },
+                    )
+                }
             }
         }
     }
@@ -2795,7 +2805,7 @@ private fun ResponseContentBody(
     val body = response.description?.takeIf { it.isNotBlank() } ?: response.tagline.orEmpty()
     val hasRespOverflow = response.can.update ||
         response.can.delete ||
-        ((response.can.publish || response.can.update) && response.availableEvents.isNotEmpty())
+        ((response.can.publish || response.can.update) && response.availableEvents.any { mapPostStatusEventLabel(it) != null })
     var showRespMenu by remember(response.id) { mutableStateOf(false) }
     Box(
         contentAlignment = Alignment.TopCenter,
@@ -2848,11 +2858,7 @@ private fun ResponseContentBody(
                             }
                             if (response.can.publish || response.can.update) {
                                 response.availableEvents.forEach { ev ->
-                                    val evLabel = when (ev.lowercase()) {
-                                        "publish" -> ClarityStrings.spacesPostPublish
-                                        "archive" -> ClarityStrings.spacesPostArchive
-                                        else -> ev.replace('_', ' ').replaceFirstChar { it.uppercase() }
-                                    }
+                                    val evLabel = mapPostStatusEventLabel(ev) ?: return@forEach
                                     DropdownMenuItem(
                                         text = { Text(evLabel, style = type.bodySmall, color = colors.textPrimary) },
                                         onClick = {
@@ -3336,6 +3342,12 @@ private fun SpaceWelcomeSheetContent(
         }
         Spacer(Modifier.height(12.dp))
     }
+}
+
+private fun mapPostStatusEventLabel(event: String): String? = when (event.lowercase(java.util.Locale.ROOT)) {
+    "publish" -> ClarityStrings.spacesPostPublish
+    "archive" -> ClarityStrings.spacesPostArchive
+    else -> null
 }
 
 @Composable
