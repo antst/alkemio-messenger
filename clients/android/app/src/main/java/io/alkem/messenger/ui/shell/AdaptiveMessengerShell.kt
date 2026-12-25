@@ -672,6 +672,8 @@ private fun SignedInAdaptiveWorkspace(
                                         onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                         onSubmitPollVote = { store.submitPollVote(it) },
                                         onStartQueue = { store.startActivityQueue() },
+                                        onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
+                                        onMarkGroupRead = { store.markActivityGroupRead(it) },
                                     )
                                 }
                             }
@@ -767,7 +769,10 @@ private fun SignedInAdaptiveWorkspace(
                     .navigationBarsPadding()
                     .onPreviewKeyEvent { event ->
                         // Respect command scope: `app` & `activity` shortcuts do not fire while a Memo or Whiteboard is focused.
-                        if (uiState.activePhoneMemoId != null || uiState.activePhoneBoardId != null) {
+                        if (uiState.activePhoneMemoId != null ||
+                            uiState.activePhoneBoardId != null ||
+                            uiState.dockedSpaceMemoId != null
+                        ) {
                             return@onPreviewKeyEvent false
                         }
                         if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -884,6 +889,7 @@ private fun SignedInAdaptiveWorkspace(
                             VerticalDivider(color = colors.separator)
 
                             if (uiState.activeSpaceLensId != null) {
+                                val dockedMemo = uiState.dockedSpaceMemoId?.let { uiState.openMemos[it] }
                                 SpaceLensWorkspace(
                                     uiState = uiState,
                                     isCompact = false,
@@ -910,6 +916,45 @@ private fun SignedInAdaptiveWorkspace(
                                             postBrowserUrl = postUrl,
                                             isTablet = isTabletDevice,
                                         )
+                                    },
+                                    onDockMemo = { doc ->
+                                        store.dockSpaceMemo(
+                                            documentId = doc.id,
+                                            title = doc.title,
+                                            browserUrl = doc.url,
+                                        )
+                                    },
+                                    dockedMemoContent = if (dockedMemo != null) {
+                                        { mod ->
+                                            MemoEditorScreen(
+                                                memo = dockedMemo,
+                                                store = store,
+                                                isTablet = true,
+                                                onClose = { store.closeDockedSpaceMemo() },
+                                                onPopout = {
+                                                    if (uiState.isDemoMode) {
+                                                        store.expandDockedSpaceMemo()
+                                                    } else {
+                                                        val intent = DocumentActivity.createLaunchIntent(
+                                                            context = context,
+                                                            documentId = dockedMemo.documentId,
+                                                            title = dockedMemo.title,
+                                                            url = dockedMemo.browserUrl,
+                                                            kind = DocumentKind.MEMO,
+                                                        )
+                                                        val launched = runCatching { context.startActivity(intent) }.isSuccess
+                                                        if (launched) {
+                                                            store.closeDockedSpaceMemo()
+                                                        } else {
+                                                            store.expandDockedSpaceMemo()
+                                                        }
+                                                    }
+                                                },
+                                                modifier = mod,
+                                            )
+                                        }
+                                    } else {
+                                        null
                                     },
                                     onOpenLink = handleOpenLink,
                                     onOpenComments = { post ->
@@ -1000,6 +1045,8 @@ private fun SignedInAdaptiveWorkspace(
                                         onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                         onSubmitPollVote = { store.submitPollVote(it) },
                                         onStartQueue = { store.startActivityQueue() },
+                                        onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
+                                        onMarkGroupRead = { store.markActivityGroupRead(it) },
                                     )
                                 }
 
@@ -1083,6 +1130,8 @@ private fun SignedInAdaptiveWorkspace(
                                     onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                     onSubmitPollVote = { store.submitPollVote(it) },
                                     onStartQueue = { store.startActivityQueue() },
+                                    onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
+                                    onMarkGroupRead = { store.markActivityGroupRead(it) },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
                             }

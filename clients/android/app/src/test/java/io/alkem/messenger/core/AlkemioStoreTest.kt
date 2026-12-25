@@ -219,7 +219,10 @@ class AlkemioStoreTest {
         val resolvedLinkCalls: MutableList<String> = mutableListOf()
         var resolveAlkemioLinkOverride: ((String) -> FfiAlkemioLinkTarget)? = null
         val pdfFetchCalls: MutableList<String> = mutableListOf()
+        val pdfReloadCalls: MutableList<String> = mutableListOf()
         var fetchDocumentPdfOverride: ((String) -> FfiCachedPdfDocument)? = null
+        val evictedSpaces: MutableList<Pair<String, List<String>>> = mutableListOf()
+        var notificationsOverride: List<uniffi.alkemio_ffi.FfiAlkemioNotificationItem>? = null
 
         override suspend fun subscribeEvents(listener: FfiEventListener): EventSubscriptionHandle {
             this.listener = listener
@@ -394,7 +397,7 @@ class AlkemioStoreTest {
             first: UInt,
             afterCursor: String?,
         ): FfiAlkemioNotificationsPage {
-            val items = DemoFixtureFactory.notifications()
+            val items = notificationsOverride ?: DemoFixtureFactory.notifications()
             return FfiAlkemioNotificationsPage(
                 items = items,
                 unreadCount = items.count { !it.isRead }.toUInt(),
@@ -615,6 +618,14 @@ class AlkemioStoreTest {
             pdfFetchCalls.add(documentUuid)
             fetchDocumentPdfOverride?.let { return it(documentUuid) }
             return DemoFixtureFactory.cachedPdfDocument(documentId = documentUuid)
+        }
+        override suspend fun reloadDocumentPdf(documentUuid: String): FfiCachedPdfDocument {
+            pdfReloadCalls.add(documentUuid)
+            fetchDocumentPdfOverride?.let { return it(documentUuid) }
+            return DemoFixtureFactory.cachedPdfDocument(documentId = documentUuid)
+        }
+        override suspend fun evictSpaceLocalState(spaceUuid: String, spaceRoomUuids: List<String>) {
+            evictedSpaces.add(spaceUuid to spaceRoomUuids)
         }
         override suspend fun fetchRoomMessageContext(
             roomUuid: String,
@@ -5373,5 +5384,144 @@ class AlkemioStoreTest {
         assertEquals(1u, singleClamped.effectiveMin)
         assertEquals(1u, singleClamped.effectiveMax)
         assertTrue(singleClamped.canSubmit)
+    }
+
+    @Test
+    fun groupedActivityBriefingCollapsesRepliesNeverGroupsPollsOrInvitesAndMarksGroupRead() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true).apply {
+            notificationsOverride = DemoFixtureFactory.groupedActivityNotifications()
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.loadAlkemioNotifications(reset = true)
+        advanceUntilIdle()
+
+        val briefing = store.uiState.value.activityBriefing
+        val groupedNeedsYou = briefing.needsYouGroups.firstOrNull { it.isGrouped }
+        assertNotNull("Expected 3 replies on post-callout-1 to collapse in Needs You", groupedNeedsYou)
+        assertEquals(3u, groupedNeedsYou!!.group.totalCount)
+        assertEquals(listOf("Marcus Chen", "Sofia Lind", "Priya Patel"), groupedNeedsYou.group.actorNames)
+        assertEquals(
+            "Marcus Chen, Sofia Lind and 1 other · 3 updates on Municipal Mobility Proposals",
+            formatActivityGroupSummary(groupedNeedsYou.group),
+        )
+
+        // Polls and open Invitations must NEVER be grouped
+        val pollGroup = briefing.needsYouGroups.first { it.items.any { n -> n.id == "notif-poll-1" } }
+        val inviteGroup = briefing.needsYouGroups.first { it.items.any { n -> n.id == "notif-4" } }
+        assertFalse("Poll notifications must remain standalone", pollGroup.isGrouped)
+        assertFalse("Open invitation notifications must remain standalone", inviteGroup.isGrouped)
+
+        // Expand / Collapse toggle
+        store.toggleActivityGroupExpanded(groupedNeedsYou.groupId)
+        assertTrue(groupedNeedsYou.groupId in store.uiState.value.expandedActivityGroupIds)
+        store.toggleActivityGroupExpanded(groupedNeedsYou.groupId)
+        assertFalse(groupedNeedsYou.groupId in store.uiState.value.expandedActivityGroupIds)
+
+        // Single batch mark-all-read on group marks all 3 unread notifications in one call
+        store.markActivityGroupRead(groupedNeedsYou.group.itemIds)
+        advanceUntilIdle()
+        assertEquals(setOf("notif-grp-m1", "notif-grp-m2", "notif-grp-m3"), gateway.markedReadNotificationIds.toSet())
+        assertTrue(
+            store.uiState.value.alkemioNotifications
+                .filter { it.id in setOf("notif-grp-m1", "notif-grp-m2", "notif-grp-m3") }
+                .all { it.isRead },
+        )
+    }
+
+    @Test
+    fun pdfReloadCallsReloadDocumentPdfAndIncrementsReloadGeneration() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.openPdfDocument(documentId = "doc-pdf-charter", title = "Charter.pdf")
+        advanceUntilIdle()
+        assertEquals(listOf("doc-pdf-charter"), gateway.pdfFetchCalls)
+        assertTrue(gateway.pdfReloadCalls.isEmpty())
+        assertEquals(0L, store.uiState.value.activePdfDocument?.reloadGeneration)
+
+        store.reloadPdfDocument()
+        advanceUntilIdle()
+        assertEquals("Initial fetch count must stay 1", 1, gateway.pdfFetchCalls.size)
+        assertEquals(listOf("doc-pdf-charter"), gateway.pdfReloadCalls)
+        assertEquals(1L, store.uiState.value.activePdfDocument?.reloadGeneration)
+    }
+
+    @Test
+    fun tabletDockedMemoSplitViewTearsDownOnNavigationAndEvictsSpaceLocalState() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+
+        // Dock Memo in Tablet Space workbench
+        store.dockSpaceMemo(
+            documentId = "doc-memo-policy",
+            title = "Climate Lab Policy Sprint",
+            browserUrl = "https://example.org/climate-lab/collaboration/policy-sprint",
+        )
+        advanceUntilIdle()
+        assertEquals("doc-memo-policy", store.uiState.value.dockedSpaceMemoId)
+        assertNotNull(store.uiState.value.openMemos["doc-memo-policy"])
+
+        // Switching to another Space tears down the docked Memo cleanly
+        store.selectSpaceLens("space-open-energy")
+        advanceUntilIdle()
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+        assertNull(store.uiState.value.openMemos["doc-memo-policy"])
+
+        // Re-dock and switch Tablet section -> tears down docked Memo cleanly
+        store.dockSpaceMemo(documentId = "doc-memo-policy", title = "Climate Lab Policy Sprint")
+        advanceUntilIdle()
+        assertEquals("doc-memo-policy", store.uiState.value.dockedSpaceMemoId)
+        store.selectTabletSection(TabletPrimarySection.Chats)
+        advanceUntilIdle()
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+
+        // Re-dock and expand -> promotes live Memo to full-screen without dropping state
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        store.dockSpaceMemo(documentId = "doc-memo-policy", title = "Climate Lab Policy Sprint")
+        advanceUntilIdle()
+        store.expandDockedSpaceMemo()
+        assertNull(store.uiState.value.dockedSpaceMemoId)
+        assertEquals("doc-memo-policy", store.uiState.value.activePhoneMemoId)
+
+        // Evict Space local state calls Rust gateway and clears active lens
+        store.evictSpaceLocalState("space-climate-lab", listOf("room-space-updates"))
+        advanceUntilIdle()
+        assertEquals(listOf("space-climate-lab" to listOf("room-space-updates")), gateway.evictedSpaces)
+        assertNull(store.uiState.value.activeSpaceLensId)
+        assertFalse(store.uiState.value.spaces.any { it.id == "space-climate-lab" })
     }
 }

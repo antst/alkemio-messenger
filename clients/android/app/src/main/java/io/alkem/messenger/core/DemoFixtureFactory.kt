@@ -1085,6 +1085,112 @@ object DemoFixtureFactory {
     ) + notifications()
 
     /**
+     * Activity notifications showcasing grouped reply threads alongside ungrouped Polls & Invitations (`WP-M7-1d`).
+     */
+    fun groupedActivityNotifications(): List<FfiAlkemioNotificationItem> = listOf(
+        FfiAlkemioNotificationItem(
+            id = "notif-grp-m1",
+            category = "post",
+            kind = "mention",
+            title = "Municipal Mobility Proposals",
+            body = "Marcus Chen mentioned you: \"Can we lock the depot charging benchmarks today?\"",
+            actorName = "Marcus Chen",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "MC",
+            actorAvatarColorIndex = 1u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 120_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals",
+            documentTarget = null,
+            targetRoomId = "room-post-comments",
+            targetMessageId = "disc-m1",
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-callout-1",
+            briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
+        ),
+        FfiAlkemioNotificationItem(
+            id = "notif-grp-m2",
+            category = "post",
+            kind = "reply",
+            title = "Municipal Mobility Proposals",
+            body = "Sofia Lind replied: \"Aligned Utrecht telemetry figures with Rotterdam's draft.\"",
+            actorName = "Sofia Lind",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "SL",
+            actorAvatarColorIndex = 4u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 240_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals",
+            documentTarget = null,
+            targetRoomId = "room-post-comments",
+            targetMessageId = "disc-m2",
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-callout-1",
+            briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
+        ),
+        FfiAlkemioNotificationItem(
+            id = "notif-grp-m3",
+            category = "post",
+            kind = "comment",
+            title = "Municipal Mobility Proposals",
+            body = "Priya Patel commented: \"Added grid-interconnect lead times to the appendix.\"",
+            actorName = "Priya Patel",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "PP",
+            actorAvatarColorIndex = 2u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 360_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals",
+            documentTarget = null,
+            targetRoomId = "room-post-comments",
+            targetMessageId = "disc-m2",
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-callout-1",
+            briefingSection = FfiActivityBriefingSection.NEEDS_YOU,
+        ),
+        FfiAlkemioNotificationItem(
+            id = "notif-grp-mv1",
+            category = "post",
+            kind = "comment",
+            title = "Q2 Regional Impact Budget",
+            body = "Noah Becker commented on co-financing ratios.",
+            actorName = "Noah Becker",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "NB",
+            actorAvatarColorIndex = 5u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 1_200_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+            documentTarget = null,
+            targetRoomId = "room-doc-discussion",
+            targetMessageId = "disc-m1",
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-doc-office-1",
+            briefingSection = FfiActivityBriefingSection.MOVED,
+        ),
+        FfiAlkemioNotificationItem(
+            id = "notif-grp-mv2",
+            category = "post",
+            kind = "comment",
+            title = "Q2 Regional Impact Budget",
+            body = "Sofia Lind confirmed municipal match funding.",
+            actorName = "Sofia Lind",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "SL",
+            actorAvatarColorIndex = 4u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 1_500_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+            documentTarget = null,
+            targetRoomId = "room-doc-discussion",
+            targetMessageId = "disc-m2",
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-doc-office-1",
+            briefingSection = FfiActivityBriefingSection.MOVED,
+        ),
+    ) + briefingNotifications()
+
+    /**
      * Activity notifications showcasing Collabora Office & PDF native document cards (`WP-M7-1c`).
      */
     fun activityDocsNotifications(): List<FfiAlkemioNotificationItem> = listOf(
@@ -1459,6 +1565,8 @@ object DemoFixtureFactory {
             "phone-activity-detail-office",
             "phone-activity-briefing",
             "phone-activity-docs",
+            "phone-activity-grouped",
+            "phone-activity-grouped-expanded",
             -> MobileRootTab.Activity
             "phone-settings" -> MobileRootTab.Settings
             else -> MobileRootTab.Chats
@@ -1467,15 +1575,18 @@ object DemoFixtureFactory {
             scene == "tablet-activity-detail-memo" ||
             scene == "tablet-activity-briefing" ||
             scene == "tablet-activity-docs" ||
-            scene == "tablet-activity-docs-office"
+            scene == "tablet-activity-docs-office" ||
+            scene == "tablet-activity-grouped"
         val showTabletSpaces = scene == "tablet-spaces-switcher" ||
             scene == "tablet-space-lens" ||
             scene == "tablet-space-poll-selected" ||
             scene == "tablet-space-outline" ||
-            scene == "tablet-space-review-comments"
+            scene == "tablet-space-review-comments" ||
+            scene == "tablet-space-docked-memo"
         val selectedNotifId = when (scene) {
             "tablet-activity-detail-memo" -> "notif-1"
             "tablet-activity-briefing" -> "notif-poll-1"
+            "tablet-activity-grouped" -> "notif-grp-m1"
             "tablet-activity-docs" -> "notif-doc-pdf-1"
             "tablet-activity-docs-office",
             "phone-activity-detail-office",
@@ -1496,6 +1607,7 @@ object DemoFixtureFactory {
             "phone-space-review-comments-peek",
             "phone-space-review-comments-full",
             "tablet-space-review-comments",
+            "tablet-space-docked-memo",
             -> "space-climate-lab"
             else -> null
         }
@@ -1722,6 +1834,10 @@ object DemoFixtureFactory {
             "phone-activity-briefing",
             "tablet-activity-briefing",
             -> briefingNotifications()
+            "phone-activity-grouped",
+            "phone-activity-grouped-expanded",
+            "tablet-activity-grouped",
+            -> groupedActivityNotifications()
             "phone-activity-docs",
             "phone-activity-detail-office",
             "tablet-activity-docs",
@@ -1729,7 +1845,12 @@ object DemoFixtureFactory {
             -> activityDocsNotifications()
             else -> notifications()
         }
-        val activityPolls = if (scene == "phone-activity-briefing" || scene == "tablet-activity-briefing") {
+        val activityPolls = if (scene == "phone-activity-briefing" ||
+            scene == "tablet-activity-briefing" ||
+            scene == "phone-activity-grouped" ||
+            scene == "phone-activity-grouped-expanded" ||
+            scene == "tablet-activity-grouped"
+        ) {
             spacePosts("space-climate-lab")
                 .filter { it.poll != null }
                 .associateBy { it.id }
@@ -1782,12 +1903,13 @@ object DemoFixtureFactory {
             alkemioNotifications = notifications,
             alkemioNotificationsUnreadCount = notifications.count { !it.isRead }.toUInt(),
             selectedNotificationId = selectedNotifId,
-            openMemos = if (scene == "phone-memo" || scene == "tablet-memo") {
+            openMemos = if (scene == "phone-memo" || scene == "tablet-memo" || scene == "tablet-space-docked-memo") {
                 mapOf("doc-memo-policy" to sampleMemoState())
             } else {
                 emptyMap()
             },
             activePhoneMemoId = if (scene == "phone-memo" || scene == "tablet-memo") "doc-memo-policy" else null,
+            dockedSpaceMemoId = if (scene == "tablet-space-docked-memo") "doc-memo-policy" else null,
             openBoards = when (scene) {
                 "tablet-whiteboard-edit" -> mapOf("doc-board-system" to sampleBoardState(editable = true))
                 "phone-whiteboard-viewer",
@@ -1831,6 +1953,12 @@ object DemoFixtureFactory {
             },
             activityQueueActive = scene == "tablet-activity-briefing",
             activityPollsByPostId = activityPolls,
+            expandedActivityGroupIds = when (scene) {
+                "phone-activity-grouped-expanded",
+                "tablet-activity-grouped",
+                -> setOf("needs_you:post-callout-1")
+                else -> emptySet()
+            },
             activeWopiDocument = demoWopi,
             activePdfDocument = demoPdf,
             activeCall = activeCall,
@@ -2197,6 +2325,50 @@ object DemoFixtureFactory {
                     canRead = true,
                     canEdit = true,
                     updatedAtMs = BASE_TS_MS - 4_200_000L,
+                ),
+                poll = null,
+                event = null,
+                link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+            FfiPostItem(
+                id = "post-doc-memo-1",
+                spaceId = spaceId,
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "climate-lab-policy-sprint",
+                url = "https://example.org/spaces/climate-lab/posts/climate-lab-policy-sprint",
+                title = "Climate Lab Policy Sprint",
+                tagline = "Shared collaborative Memo capturing 2026 municipal decarbonisation criteria.",
+                description = "Dock directly beside this Space workbench or pop out into a dedicated window.",
+                tags = listOf("Policy", "Memo"),
+                sortOrder = 4,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.DOCUMENT,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = true,
+                author = sofia,
+                createdAtMs = BASE_TS_MS - 32_000_000L,
+                updatedAtMs = BASE_TS_MS - 5_400_000L,
+                reactionTotal = 5u,
+                myReactionEmoji = null,
+                room = null,
+                can = defaultCan,
+                document = FfiSpaceDocumentSummary(
+                    id = "doc-memo-policy",
+                    docType = DocumentKind.MEMO,
+                    engine = "yjs",
+                    title = "Climate Lab Policy Sprint",
+                    url = "https://example.org/climate-lab/collaboration/policy-sprint",
+                    previewUrl = null,
+                    canRead = true,
+                    canEdit = true,
+                    updatedAtMs = BASE_TS_MS - 5_400_000L,
                 ),
                 poll = null,
                 event = null,

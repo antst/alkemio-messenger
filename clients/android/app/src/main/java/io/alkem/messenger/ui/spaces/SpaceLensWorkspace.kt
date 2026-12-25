@@ -115,6 +115,8 @@ fun SpaceLensWorkspace(
     onTogglePollOption: (String, String) -> Unit,
     onSubmitPollVote: (String) -> Unit,
     onOpenDocument: (FfiSpaceDocumentSummary, String?, String?, String?) -> Unit,
+    onDockMemo: ((FfiSpaceDocumentSummary) -> Unit)? = null,
+    dockedMemoContent: (@Composable (Modifier) -> Unit)? = null,
     onOpenLink: (String) -> Unit = {},
     onOpenComments: (FfiPostItem) -> Unit,
     onQuoteInDiscussion: (String, FfiPostItem) -> Unit,
@@ -307,6 +309,7 @@ fun SpaceLensWorkspace(
                         onOpenDocument = { doc ->
                             onOpenDocument(doc, activePost.room?.id, activePost.title, activePost.url)
                         },
+                        onDockMemo = if (!isCompact) onDockMemo else null,
                         onOpenComments = { onOpenComments(activePost) },
                         onQuoteInDiscussion = { excerpt -> onQuoteInDiscussion(excerpt, activePost) },
                         onSelectSpaceLens = onSelectSpaceLens,
@@ -534,6 +537,7 @@ fun SpaceLensWorkspace(
                                         onOpenDocument = { doc ->
                                             onOpenDocument(doc, post.room?.id, post.title, post.url)
                                         },
+                                        onDockMemo = if (!isCompact) onDockMemo else null,
                                         onOpenComments = { onOpenComments(post) },
                                         onQuoteInDiscussion = { excerpt -> onQuoteInDiscussion(excerpt, post) },
                                         onSelectSpaceLens = onSelectSpaceLens,
@@ -546,26 +550,37 @@ fun SpaceLensWorkspace(
                 }
             }
 
-            // Tablet docked right-hand Discussion column (for Post / Response comments)
-            val dockedDiscussion = uiState.activeDiscussion?.takeIf {
-                !isCompact && it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
-            }
-            if (dockedDiscussion != null) {
+            // Tablet optional Docked Memo Split View inside Space Workbench (`WP-M7-1d`)
+            if (!isCompact && dockedMemoContent != null) {
                 VerticalDivider(color = colors.separator)
-                DiscussionPanel(
-                    discussion = dockedDiscussion,
-                    mediaPathCache = uiState.mediaPathCache,
-                    showHeader = true,
-                    showCloseButton = true,
-                    onClose = onCloseDiscussion,
-                    onOpenLink = onOpenLink,
-                    onComposerTextChanged = onDiscussionComposerChanged,
-                    onSend = onSendDiscussionMessage,
-                    onToggleReaction = onToggleDiscussionReaction,
-                    modifier = Modifier
-                        .width(340.dp)
+                dockedMemoContent(
+                    Modifier
+                        .weight(1f)
+                        .widthIn(min = 420.dp)
                         .fillMaxHeight(),
                 )
+            } else {
+                // Tablet docked right-hand Discussion column (for Post / Response comments)
+                val dockedDiscussion = uiState.activeDiscussion?.takeIf {
+                    !isCompact && it.ownerTag != "updates" && it.ownerTag != "wopi" && it.ownerTag != "pdf"
+                }
+                if (dockedDiscussion != null) {
+                    VerticalDivider(color = colors.separator)
+                    DiscussionPanel(
+                        discussion = dockedDiscussion,
+                        mediaPathCache = uiState.mediaPathCache,
+                        showHeader = true,
+                        showCloseButton = true,
+                        onClose = onCloseDiscussion,
+                        onOpenLink = onOpenLink,
+                        onComposerTextChanged = onDiscussionComposerChanged,
+                        onSend = onSendDiscussionMessage,
+                        onToggleReaction = onToggleDiscussionReaction,
+                        modifier = Modifier
+                            .width(340.dp)
+                            .fillMaxHeight(),
+                    )
+                }
             }
         }
 
@@ -710,6 +725,7 @@ private fun SpacePostCard(
     onTogglePollOption: (String) -> Unit,
     onSubmitPoll: () -> Unit,
     onOpenDocument: (FfiSpaceDocumentSummary) -> Unit,
+    onDockMemo: ((FfiSpaceDocumentSummary) -> Unit)? = null,
     onOpenComments: () -> Unit,
     onQuoteInDiscussion: (String) -> Unit,
     onSelectSpaceLens: (String) -> Unit,
@@ -800,11 +816,16 @@ private fun SpacePostCard(
             )
         }
 
-        // Typed Content Module: Document (Memo / Whiteboard / Collabora Office)
+        // Typed Content Module: Document (Memo / Whiteboard / Collabora Office / PDF)
         post.document?.let { doc ->
             SpaceDocumentBanner(
                 doc = doc,
                 onOpen = { onOpenDocument(doc) },
+                onDockMemo = if (doc.docType == DocumentKind.MEMO && onDockMemo != null) {
+                    { onDockMemo(doc) }
+                } else {
+                    null
+                },
             )
         }
 
@@ -1166,6 +1187,7 @@ fun PollCardModule(
 fun SpaceDocumentBanner(
     doc: FfiSpaceDocumentSummary,
     onOpen: () -> Unit,
+    onDockMemo: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -1192,10 +1214,10 @@ fun SpaceDocumentBanner(
         DocumentKind.PDF -> ClarityStrings.pdfKindLabel
         DocumentKind.OTHER -> ClarityStrings.officeTypeText
     }
-    val openLabel = if (doc.docType == DocumentKind.PDF) {
-        ClarityStrings.pdfOpenDocument
-    } else {
-        ClarityStrings.officeOpenDocument
+    val openLabel = when {
+        doc.docType == DocumentKind.PDF -> ClarityStrings.pdfOpenDocument
+        onDockMemo != null && doc.docType == DocumentKind.MEMO -> ClarityStrings.spacesMemoPopout
+        else -> ClarityStrings.officeOpenDocument
     }
 
     Row(
@@ -1216,7 +1238,7 @@ fun SpaceDocumentBanner(
                 .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                 .background(colors.surfaceSelected),
         ) {
-            ClarityIconView(icon = icon, size = 18.dp, tint = colors.accent)
+            ClarityIconView(icon = icon, size = 18.dp, tint = colors.accentText)
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -1233,11 +1255,36 @@ fun SpaceDocumentBanner(
                 color = colors.textSecondary,
             )
         }
-        Text(
-            text = openLabel,
-            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-            color = colors.accent,
-        )
+        if (onDockMemo != null && doc.docType == DocumentKind.MEMO) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable(onClick = onDockMemo),
+            ) {
+                Text(
+                    text = ClarityStrings.spacesMemoDock,
+                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textOnAccent,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.accent)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                )
+            }
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .clickable(onClick = onOpen),
+        ) {
+            Text(
+                text = openLabel,
+                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.accentText,
+            )
+        }
     }
 }
 
@@ -1250,6 +1297,7 @@ private fun PostReaderOrReviewBody(
     onTogglePollOption: (String, String) -> Unit,
     onSubmitPollVote: (String) -> Unit,
     onOpenDocument: (FfiSpaceDocumentSummary) -> Unit,
+    onDockMemo: ((FfiSpaceDocumentSummary) -> Unit)? = null,
     onOpenComments: () -> Unit,
     onQuoteInDiscussion: (String) -> Unit,
     onSelectSpaceLens: (String) -> Unit,
@@ -1369,7 +1417,15 @@ private fun PostReaderOrReviewBody(
                             )
                         }
                         activeResponse.document?.let { doc ->
-                            SpaceDocumentBanner(doc = doc, onOpen = { onOpenDocument(doc) })
+                            SpaceDocumentBanner(
+                                doc = doc,
+                                onOpen = { onOpenDocument(doc) },
+                                onDockMemo = if (doc.docType == DocumentKind.MEMO && onDockMemo != null) {
+                                    { onDockMemo(doc) }
+                                } else {
+                                    null
+                                },
+                            )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             ActionPill(
@@ -1432,7 +1488,15 @@ private fun PostReaderOrReviewBody(
                 )
             }
             post.document?.let { doc ->
-                SpaceDocumentBanner(doc = doc, onOpen = { onOpenDocument(doc) })
+                SpaceDocumentBanner(
+                    doc = doc,
+                    onOpen = { onOpenDocument(doc) },
+                    onDockMemo = if (doc.docType == DocumentKind.MEMO && onDockMemo != null) {
+                        { onDockMemo(doc) }
+                    } else {
+                        null
+                    },
+                )
             }
             post.link?.let { link ->
                 OutlinedButton(onClick = { onOpenLink(link.url) }) {
@@ -1638,7 +1702,7 @@ private fun SpaceOutlineContent(
             Text(
                 text = ClarityStrings.spacesSubspaces.uppercase(),
                 style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textTertiary,
+                color = colors.textSecondary,
             )
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 detail.subspaces.forEach { sub ->
@@ -1678,7 +1742,7 @@ private fun SpaceOutlineContent(
             Text(
                 text = ClarityStrings.spacesStages.uppercase(),
                 style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textTertiary,
+                color = colors.textSecondary,
             )
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 visibleStages.forEach { stage ->
@@ -1730,7 +1794,7 @@ private fun SpaceOutlineContent(
             Text(
                 text = ClarityStrings.spacesLeads.uppercase(),
                 style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textTertiary,
+                color = colors.textSecondary,
             )
             detail.leads.forEach { lead ->
                 Row(
@@ -1753,7 +1817,7 @@ private fun SpaceOutlineContent(
             Text(
                 text = "${ClarityStrings.spacesMembers.uppercase()} (${members.size})",
                 style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.textTertiary,
+                color = colors.textSecondary,
             )
             members.take(12).forEach { member ->
                 Row(

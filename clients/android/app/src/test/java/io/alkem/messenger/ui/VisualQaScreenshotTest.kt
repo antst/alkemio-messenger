@@ -17,6 +17,7 @@ import io.alkem.messenger.ui.collab.PdfRenderPolicy
 import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
 import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -31,6 +32,8 @@ import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiSecureStore
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Headless native-Skia Compose Visual QA Screenshot Harness (`WP-M5b`).
@@ -48,8 +51,11 @@ class VisualQaScreenshotTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    private val pdftoppmRenderCount = AtomicInteger(0)
+
     @Before
     fun enableSynchronousDecodeForScreenshots() {
+        pdftoppmRenderCount.set(0)
         LocalImageDecodePolicy.allowSynchronousDecodeForTests = true
         PdfRenderPolicy.testFallbackRenderer = { path, pageIndex ->
             renderA4PdfPageBitmapForHostJvm(path, pageIndex)
@@ -212,11 +218,16 @@ class VisualQaScreenshotTest {
             file.absolutePath,
             outPrefix,
         ).redirectErrorStream(true).start()
-        val exitCode = proc.waitFor()
-        if (exitCode != 0) return null
+        val finished = proc.waitFor(15, TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            return null
+        }
+        if (proc.exitValue() != 0) return null
         val pngFile = File("$outPrefix.png")
         if (!pngFile.isFile || pngFile.length() <= 0L) return null
         val bmp = BitmapFactory.decodeFile(pngFile.absolutePath) ?: return null
+        pdftoppmRenderCount.incrementAndGet()
         return totalPages to bmp
     }
 
@@ -257,13 +268,15 @@ class VisualQaScreenshotTest {
         }
         composeRule.waitForIdle()
         if (samplePdf != null) {
-            // Allow IO PdfRenderer open + page render coroutines to post bitmap back to main thread
-            val deadline = System.currentTimeMillis() + 400L
-            while (System.currentTimeMillis() < deadline) {
+            // Allow IO PdfRenderer/pdftoppm open + page render coroutines to post bitmap back to main thread
+            val deadline = System.currentTimeMillis() + 600L
+            while (System.currentTimeMillis() < deadline && pdftoppmRenderCount.get() == 0) {
                 composeRule.waitForIdle()
                 Thread.sleep(20L)
             }
             composeRule.waitForIdle()
+            assertTrue("Expected pdftoppm to rasterize at least 1 real PDF page", pdftoppmRenderCount.get() >= 1)
+            assertEquals("Page 0 must be rendered strictly once on initial mount (zero double-render)", 1, pdftoppmRenderCount.get())
         }
 
         var rendered: Bitmap? = null
@@ -597,4 +610,30 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletActivityDocsOfficeDark() = captureScene("tablet-activity-docs-office", FfiAppearancePreference.DARK, 1280, "tablet-activity-docs-office-dark.png")
+
+    // WP-M7-1d: Grouped Activity Reply Cards, Tablet Docked Memo Split View & Upgraded WCAG Section Headers
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedLight() = captureScene("phone-activity-grouped", FfiAppearancePreference.LIGHT, 393, "phone-activity-grouped-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedExpandedDark() = captureScene("phone-activity-grouped-expanded", FfiAppearancePreference.DARK, 393, "phone-activity-grouped-expanded-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityGroupedLight() = captureScene("tablet-activity-grouped", FfiAppearancePreference.LIGHT, 1280, "tablet-activity-grouped-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityGroupedDark() = captureScene("tablet-activity-grouped", FfiAppearancePreference.DARK, 1280, "tablet-activity-grouped-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceDockedMemoLight() = captureScene("tablet-space-docked-memo", FfiAppearancePreference.LIGHT, 1280, "tablet-space-docked-memo-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceDockedMemoDark() = captureScene("tablet-space-docked-memo", FfiAppearancePreference.DARK, 1280, "tablet-space-docked-memo-dark.png")
 }

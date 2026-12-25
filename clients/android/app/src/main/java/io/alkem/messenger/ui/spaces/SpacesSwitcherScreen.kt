@@ -244,7 +244,7 @@ private fun SwitcherSectionHeader(title: String) {
     Text(
         text = title.uppercase(),
         style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-        color = colors.textTertiary,
+        color = colors.textSecondary,
         modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
     )
 }

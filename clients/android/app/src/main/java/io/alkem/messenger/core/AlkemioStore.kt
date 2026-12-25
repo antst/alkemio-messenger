@@ -616,6 +616,9 @@ data class AlkemioUiState(
     val respondingRequestIds: Set<String> = emptySet(),
     val activityPollsByPostId: Map<String, FfiPostItem> = emptyMap(),
     val completedActivityQueueIds: Set<String> = emptySet(),
+    val expandedActivityGroupIds: Set<String> = emptySet(),
+    // Optional Tablet Docked Memo split view inside Space Workbench (WP-M7-1d)
+    val dockedSpaceMemoId: String? = null,
     // Isolated Collabora Office (WOPI) WebView & Native PDF Viewer overlays
     val activeWopiDocument: ActiveWopiDocumentState? = null,
     val activePdfDocument: ActivePdfDocumentState? = null,
@@ -1292,6 +1295,9 @@ class AlkemioStore(
             notificationDwellJob?.cancel()
             notificationDwellJob = null
         }
+        if (tab != MobileRootTab.Spaces && _uiState.value.dockedSpaceMemoId != null) {
+            closeDockedSpaceMemo()
+        }
         if (prevTab != tab && _uiState.value.activeDiscussion != null) {
             releaseActiveRoomInterestAsync()
             _uiState.update {
@@ -1327,6 +1333,9 @@ class AlkemioStore(
         if (section != TabletPrimarySection.Activity) {
             notificationDwellJob?.cancel()
             notificationDwellJob = null
+        }
+        if (section != TabletPrimarySection.Spaces && _uiState.value.dockedSpaceMemoId != null) {
+            closeDockedSpaceMemo()
         }
         if (prevSection != section && _uiState.value.activeDiscussion != null) {
             releaseActiveRoomInterestAsync()
@@ -7127,6 +7136,9 @@ class AlkemioStore(
         returnTitle: String? = null,
         openSpacesSection: Boolean = true,
     ) {
+        if (_uiState.value.dockedSpaceMemoId != null) {
+            closeDockedSpaceMemo()
+        }
         releaseActiveRoomInterestAsync()
         spaceLoadJob?.cancel()
         spacePostsJob?.cancel()
@@ -7248,14 +7260,21 @@ class AlkemioStore(
     }
 
     fun clearSpaceLens() {
+        if (_uiState.value.dockedSpaceMemoId != null) {
+            closeDockedSpaceMemo()
+        }
         releaseActiveRoomInterestAsync()
         spaceLoadJob?.cancel()
         spacePostsJob?.cancel()
         postResponsesJob?.cancel()
+        if (_uiState.value.dockedSpaceMemoId != null) {
+            closeDockedSpaceMemo()
+        }
         spaceMembersJob?.cancel()
         _uiState.update {
             it.copy(
                 activeSpaceLensId = null,
+                dockedSpaceMemoId = null,
                 activeSpaceDetail = null,
                 activeSpaceMembers = emptyList(),
                 activeSpaceScope = SpaceScope.ALL,
@@ -8194,9 +8213,139 @@ class AlkemioStore(
         _uiState.update { it.copy(activityQueueActive = false, activityQueueIndex = 0) }
     }
 
+    fun toggleActivityGroupExpanded(groupId: String) {
+        _uiState.update { st ->
+            val next = if (groupId in st.expandedActivityGroupIds) {
+                st.expandedActivityGroupIds - groupId
+            } else {
+                st.expandedActivityGroupIds + groupId
+            }
+            st.copy(expandedActivityGroupIds = next)
+        }
+    }
+
+    /**
+     * Marks every unread notification in a grouped Activity card read in one batch call.
+     */
+    fun markActivityGroupRead(itemIds: List<String>) {
+        if (itemIds.isEmpty()) return
+        val targetSet = itemIds.toSet()
+        val unreadIds = _uiState.value.alkemioNotifications
+            .filter { it.id in targetSet && !it.isRead }
+            .map { it.id }
+        if (unreadIds.isEmpty()) return
+
+        _uiState.update { st ->
+            val updated = st.alkemioNotifications.map { n ->
+                if (n.id in targetSet) n.copy(isRead = true) else n
+            }
+            st.copy(
+                alkemioNotifications = updated,
+                alkemioNotificationsUnreadCount = updated.count { !it.isRead }.toUInt(),
+            )
+        }
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            val result = withContext(ioDispatcher) { runCatching { gw.markAlkemioNotificationsRead(unreadIds) } }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { serverUnread ->
+                _uiState.update { it.copy(alkemioNotificationsUnreadCount = serverUnread) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
+            }
+        }
+    }
+
+    /**
+     * Opens a Memo inside the Tablet Space Workbench split pane (`WP-M7-1d`), sharing the
+     * native Yjs Memo session and closing any competing right-hand Discussion column.
+     */
+    fun dockSpaceMemo(
+        documentId: String,
+        title: String,
+        browserUrl: String? = null,
+    ) {
+        val prevDocked = _uiState.value.dockedSpaceMemoId
+        if (prevDocked != null && prevDocked != documentId) {
+            closeMemoDocument(prevDocked)
+        }
+        if (_uiState.value.activeDiscussion != null && _uiState.value.activeDiscussion?.ownerTag != "updates") {
+            closeDiscussionRoom()
+        }
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { st ->
+                val demoMemo = st.openMemos[documentId] ?: DemoFixtureFactory.sampleMemoState(
+                    documentId = documentId,
+                    title = title,
+                    browserUrl = browserUrl,
+                )
+                st.copy(
+                    openMemos = st.openMemos + (documentId to demoMemo),
+                    dockedSpaceMemoId = documentId,
+                )
+            }
+            return
+        }
+        openMemoDocument(
+            documentId = documentId,
+            title = title,
+            browserUrl = browserUrl,
+            openInlineInPhoneShell = false,
+        )
+        _uiState.update { it.copy(dockedSpaceMemoId = documentId) }
+    }
+
+    fun closeDockedSpaceMemo() {
+        val dockedId = _uiState.value.dockedSpaceMemoId ?: return
+        _uiState.update { it.copy(dockedSpaceMemoId = null) }
+        closeMemoDocument(dockedId)
+    }
+
+    /**
+     * Promotes the currently docked Memo into the full-screen overlay without dropping its live Yjs session.
+     */
+    fun expandDockedSpaceMemo() {
+        val dockedId = _uiState.value.dockedSpaceMemoId ?: return
+        _uiState.update {
+            it.copy(
+                dockedSpaceMemoId = null,
+                activePhoneMemoId = dockedId,
+            )
+        }
+    }
+
+    /**
+     * Evicts local SQLite state for a Space (and its rooms) via Rust `evictSpaceLocalState`
+     * and clears active UI state if that Space is currently open.
+     */
+    fun evictSpaceLocalState(
+        spaceId: String,
+        spaceRoomIds: List<String> = emptyList(),
+    ) {
+        if (_uiState.value.activeSpaceLensId == spaceId) {
+            clearSpaceLens()
+        }
+        _uiState.update { st ->
+            st.copy(
+                spaces = st.spaces.filterNot { it.id == spaceId },
+                continueWorkingItems = st.continueWorkingItems.filterNot { it.spaceId == spaceId },
+            )
+        }
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        viewModelScope.launch(ioDispatcher) {
+            runCatching { gw.evictSpaceLocalState(spaceId, spaceRoomIds) }
+        }
+    }
+
     // MARK: - Unified Link & Document Router, Native PDF Viewer & Collabora WOPI (WP-M7-1c)
 
     private fun dismissActiveDocumentViewers() {
+        if (_uiState.value.dockedSpaceMemoId != null) {
+            closeDockedSpaceMemo()
+        }
         if (_uiState.value.activeWopiDocument != null) {
             closeWopiDocumentInternal(reopenUpdates = false)
         }
@@ -8771,14 +8920,71 @@ class AlkemioStore(
 
     fun reloadPdfDocument() {
         val current = _uiState.value.activePdfDocument ?: return
-        openPdfDocument(
-            documentId = current.documentId,
-            title = current.title,
-            browserUrl = current.browserUrl,
-            discussionRoomId = current.discussionRoomId,
-            discussionTitle = current.discussionTitle,
-            returnTitle = current.returnTitle,
-        )
+        val documentId = current.documentId
+        val seq = pdfSeq.incrementAndGet()
+        pdfLoadJob?.cancel()
+        pdfLoadJob = null
+
+        _uiState.update { st ->
+            val cur = st.activePdfDocument ?: return@update st
+            if (cur.documentId != documentId) return@update st
+            st.copy(
+                activePdfDocument = cur.copy(
+                    isLoading = true,
+                    errorMessage = null,
+                ),
+            )
+        }
+
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { st ->
+                val cur = st.activePdfDocument ?: return@update st
+                if (cur.documentId != documentId) return@update st
+                st.copy(
+                    activePdfDocument = cur.copy(
+                        isLoading = false,
+                        errorMessage = null,
+                        reloadGeneration = cur.reloadGeneration + 1L,
+                    ),
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        pdfLoadJob = viewModelScope.launch {
+            val result = withContext(ioDispatcher) { runCatching { gw.reloadDocumentPdf(documentId) } }
+            if (sessionEpoch.get() != epoch || pdfSeq.get() != seq) return@launch
+            result.onSuccess { cached ->
+                _uiState.update { st ->
+                    val cur = st.activePdfDocument ?: return@update st
+                    if (cur.documentId != documentId) return@update st
+                    st.copy(
+                        activePdfDocument = cur.copy(
+                            title = cached.title.ifBlank { cur.title },
+                            browserUrl = cached.url ?: cur.browserUrl,
+                            cached = cached,
+                            discussionRoomId = cached.discussionRoomId ?: cur.discussionRoomId,
+                            isLoading = false,
+                            errorMessage = null,
+                            reloadGeneration = cur.reloadGeneration + 1L,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    val cur = st.activePdfDocument ?: return@update st
+                    if (cur.documentId != documentId) return@update st
+                    st.copy(
+                        activePdfDocument = cur.copy(
+                            isLoading = false,
+                            errorMessage = UserFacingError.message(err),
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     fun togglePdfDiscussion(isCompact: Boolean = false) {

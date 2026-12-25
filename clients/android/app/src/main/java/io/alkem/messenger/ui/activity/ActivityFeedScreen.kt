@@ -40,8 +40,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.alkem.messenger.core.ActivityBriefingGroupView
 import io.alkem.messenger.core.ActivityFeedFilter
 import io.alkem.messenger.core.AlkemioUiState
+import io.alkem.messenger.core.formatActivityGroupSummary
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.design.ClarityCountBadge
@@ -83,6 +85,8 @@ fun ActivityFeedScreen(
     onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
     onSubmitPollVote: (postId: String) -> Unit = {},
     onStartQueue: () -> Unit = {},
+    onToggleGroupExpanded: (groupId: String) -> Unit = {},
+    onMarkGroupRead: (itemIds: List<String>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -120,7 +124,7 @@ fun ActivityFeedScreen(
                     Text(
                         text = ClarityStrings.feedMarkAllRead,
                         style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.accent,
+                        color = colors.accentText,
                         maxLines = 1,
                     )
                 }
@@ -291,7 +295,7 @@ fun ActivityFeedScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    if (briefing.needsYou.isNotEmpty()) {
+                    if (briefing.needsYouGroups.isNotEmpty()) {
                         item(key = "section-needs-you") {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -303,7 +307,7 @@ fun ActivityFeedScreen(
                                 Text(
                                     text = ClarityStrings.activityNeedsYou.uppercase(),
                                     style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.accent,
+                                    color = colors.accentText,
                                     modifier = Modifier.weight(1f),
                                 )
                                 Box(
@@ -324,9 +328,9 @@ fun ActivityFeedScreen(
                                 }
                             }
                         }
-                        items(items = briefing.needsYou, key = { "ny-${it.id}" }) { item ->
-                            BriefingNotificationRow(
-                                item = item,
+                        items(items = briefing.needsYouGroups, key = { "ny-${it.groupId}" }) { groupView ->
+                            BriefingGroupOrRow(
+                                groupView = groupView,
                                 uiState = uiState,
                                 isCompact = isCompact,
                                 allowInlinePoll = true,
@@ -336,23 +340,27 @@ fun ActivityFeedScreen(
                                 onRespondInvitation = onRespondInvitation,
                                 onTogglePollOption = onTogglePollOption,
                                 onSubmitPollVote = onSubmitPollVote,
+                                onToggleGroupExpanded = onToggleGroupExpanded,
+                                onMarkGroupRead = onMarkGroupRead,
                             )
                         }
                     }
 
-                    if (briefing.moved.isNotEmpty()) {
+                    if (briefing.movedGroups.isNotEmpty()) {
                         item(key = "section-moved") {
                             BriefingSectionLabel(label = ClarityStrings.activityMoved)
                         }
-                        items(items = briefing.moved, key = { "mv-${it.id}" }) { item ->
-                            BriefingNotificationRow(
-                                item = item,
+                        items(items = briefing.movedGroups, key = { "mv-${it.groupId}" }) { groupView ->
+                            BriefingGroupOrRow(
+                                groupView = groupView,
                                 uiState = uiState,
                                 isCompact = isCompact,
                                 resolveChatRoomId = resolveChatRoomId,
                                 onSelectNotification = onSelectNotification,
                                 onOpenNotification = onOpenNotification,
                                 onRespondInvitation = onRespondInvitation,
+                                onToggleGroupExpanded = onToggleGroupExpanded,
+                                onMarkGroupRead = onMarkGroupRead,
                             )
                         }
                     }
@@ -397,36 +405,40 @@ fun ActivityFeedScreen(
                         }
                     }
 
-                    if (briefing.stillOpen.isNotEmpty()) {
+                    if (briefing.stillOpenGroups.isNotEmpty()) {
                         item(key = "section-still-open") {
                             BriefingSectionLabel(label = ClarityStrings.activityStillOpen)
                         }
-                        items(items = briefing.stillOpen, key = { "so-${it.id}" }) { item ->
-                            BriefingNotificationRow(
-                                item = item,
+                        items(items = briefing.stillOpenGroups, key = { "so-${it.groupId}" }) { groupView ->
+                            BriefingGroupOrRow(
+                                groupView = groupView,
                                 uiState = uiState,
                                 isCompact = isCompact,
                                 resolveChatRoomId = resolveChatRoomId,
                                 onSelectNotification = onSelectNotification,
                                 onOpenNotification = onOpenNotification,
                                 onRespondInvitation = onRespondInvitation,
+                                onToggleGroupExpanded = onToggleGroupExpanded,
+                                onMarkGroupRead = onMarkGroupRead,
                             )
                         }
                     }
 
-                    if (briefing.earlier.isNotEmpty()) {
+                    if (briefing.earlierGroups.isNotEmpty()) {
                         item(key = "section-earlier") {
                             BriefingSectionLabel(label = ClarityStrings.activityEarlier)
                         }
-                        items(items = briefing.earlier, key = { "ea-${it.id}" }) { item ->
-                            BriefingNotificationRow(
-                                item = item,
+                        items(items = briefing.earlierGroups, key = { "ea-${it.groupId}" }) { groupView ->
+                            BriefingGroupOrRow(
+                                groupView = groupView,
                                 uiState = uiState,
                                 isCompact = isCompact,
                                 resolveChatRoomId = resolveChatRoomId,
                                 onSelectNotification = onSelectNotification,
                                 onOpenNotification = onOpenNotification,
                                 onRespondInvitation = onRespondInvitation,
+                                onToggleGroupExpanded = onToggleGroupExpanded,
+                                onMarkGroupRead = onMarkGroupRead,
                             )
                         }
                     }
@@ -509,9 +521,250 @@ private fun BriefingSectionLabel(label: String) {
     Text(
         text = label.uppercase(),
         style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-        color = colors.textTertiary,
+        color = colors.textSecondary,
         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
     )
+}
+
+@Composable
+private fun BriefingGroupOrRow(
+    groupView: ActivityBriefingGroupView,
+    uiState: AlkemioUiState,
+    isCompact: Boolean,
+    allowInlinePoll: Boolean = false,
+    resolveChatRoomId: (FfiAlkemioNotificationItem) -> String?,
+    onSelectNotification: (String) -> Unit,
+    onOpenNotification: (FfiAlkemioNotificationItem) -> Unit,
+    onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit,
+    onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
+    onSubmitPollVote: (postId: String) -> Unit = {},
+    onToggleGroupExpanded: (String) -> Unit,
+    onMarkGroupRead: (List<String>) -> Unit,
+) {
+    if (!groupView.isGrouped) {
+        BriefingNotificationRow(
+            item = groupView.primaryItem,
+            uiState = uiState,
+            isCompact = isCompact,
+            allowInlinePoll = allowInlinePoll,
+            resolveChatRoomId = resolveChatRoomId,
+            onSelectNotification = onSelectNotification,
+            onOpenNotification = onOpenNotification,
+            onRespondInvitation = onRespondInvitation,
+            onTogglePollOption = onTogglePollOption,
+            onSubmitPollVote = onSubmitPollVote,
+        )
+        return
+    }
+
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val group = groupView.group
+    val isExpanded = groupView.groupId in uiState.expandedActivityGroupIds
+    val primary = groupView.primaryItem
+    val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
+    val hasSelectedChild = !isCompact && groupView.items.any { it.id == uiState.selectedNotificationId }
+    val cardBg = if (hasSelectedChild && !isExpanded) colors.surfaceSelected else colors.surfaceCanvas
+    val cardBorder = if (hasSelectedChild && !isExpanded) colors.accent else colors.separator
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        // Main grouped stacked card
+        Column(
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(cardBg)
+                .border(1.dp, cardBorder, cardShape)
+                .clickable { onToggleGroupExpanded(groupView.groupId) }
+                .padding(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                // Overlapped actor avatar stack (up to 3 actors with crisp separation rings) + unread dot
+                Box {
+                    Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
+                        val distinctItems = groupView.items.distinctBy { it.actorName ?: it.id }.take(3)
+                        distinctItems.forEach { member ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .border(1.5.dp, cardBg, CircleShape)
+                                    .padding(1.dp),
+                            ) {
+                                ClarityAvatar(
+                                    monogram = member.actorAvatarMonogram,
+                                    colorIndex = member.actorAvatarColorIndex,
+                                    size = 32.dp,
+                                    localImagePath = member.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
+                                    presenceBorderColor = cardBg,
+                                )
+                            }
+                        }
+                    }
+                    if (group.unreadCount > 0u) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .offset(x = (-1).dp, y = (-1).dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent),
+                        )
+                    }
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = formatActivityGroupSummary(group),
+                            style = type.rowTitle.copy(
+                                fontWeight = if (group.unreadCount > 0u) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = colors.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = formatCompactTimestamp(group.latestCreatedAtMs),
+                            style = type.badge,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                    if (primary.body.isNotBlank()) {
+                        Text(
+                            text = primary.body,
+                            style = type.secondary,
+                            color = colors.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            // Expand / Collapse + Single Mark-All-Read controls (both >= 48 dp touch targets)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable { onToggleGroupExpanded(groupView.groupId) },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surfaceRaised)
+                            .border(1.dp, colors.separator, CircleShape)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        ClarityIconView(
+                            icon = if (isExpanded) ClarityIcon.ActionChevronDown else ClarityIcon.ActionChevronRight,
+                            size = 13.dp,
+                            tint = colors.accentText,
+                        )
+                        Text(
+                            text = if (isExpanded) {
+                                ClarityStrings.activityGroupCollapse
+                            } else {
+                                ClarityStrings.activityGroupExpand.replace("{count}", group.totalCount.toString())
+                            },
+                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accentText,
+                        )
+                    }
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                if (group.unreadCount > 0u) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable { onMarkGroupRead(group.itemIds) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceRaised)
+                                .border(1.dp, colors.separator, CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            ClarityIconView(
+                                icon = ClarityIcon.ActionCheck,
+                                size = 12.dp,
+                                tint = colors.accentText,
+                            )
+                            Text(
+                                text = ClarityStrings.feedMarkRead,
+                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.accentText,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (isExpanded) {
+                HorizontalDivider(color = colors.separator)
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    groupView.items.forEach { child ->
+                        BriefingNotificationRow(
+                            item = child,
+                            uiState = uiState,
+                            isCompact = isCompact,
+                            allowInlinePoll = false,
+                            resolveChatRoomId = resolveChatRoomId,
+                            onSelectNotification = onSelectNotification,
+                            onOpenNotification = onOpenNotification,
+                            onRespondInvitation = onRespondInvitation,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Subtle stacked card depth lip when collapsed
+        if (!isExpanded) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(bottomStart = ClarityRadius.r6.dp, bottomEnd = ClarityRadius.r6.dp))
+                    .background(colors.surfaceRaised)
+                    .border(
+                        width = 0.75.dp,
+                        color = colors.separator,
+                        shape = RoundedCornerShape(bottomStart = ClarityRadius.r6.dp, bottomEnd = ClarityRadius.r6.dp),
+                    ),
+            )
+        }
+    }
 }
 
 @Composable

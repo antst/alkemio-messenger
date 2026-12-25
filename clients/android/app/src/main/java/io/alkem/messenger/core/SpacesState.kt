@@ -2,6 +2,7 @@ package io.alkem.messenger.core
 
 import io.alkem.messenger.design.ClarityStrings
 import uniffi.alkemio_ffi.DocumentKind
+import uniffi.alkemio_ffi.FfiActivityBriefingGroup
 import uniffi.alkemio_ffi.FfiActivityBriefingSection
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiCachedPdfDocument
@@ -113,6 +114,105 @@ object RustSpacesContractHelpers {
             base == FfiActivityBriefingSection.EARLIER && !item.isRead -> FfiActivityBriefingSection.MOVED
             else -> base
         }
+    }
+
+    fun groupActivityBriefingItems(
+        items: List<FfiAlkemioNotificationItem>,
+        answeredRequestIds: List<String>,
+        votedPollPostIds: List<String>,
+        completedQueueItemIds: List<String>,
+    ): List<FfiActivityBriefingGroup> {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.groupActivityBriefingItems(
+                    items = items,
+                    answeredRequestIds = answeredRequestIds,
+                    votedPollPostIds = votedPollPostIds,
+                    completedQueueItemIds = completedQueueItemIds,
+                )
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        val groups = mutableListOf<FfiActivityBriefingGroup>()
+        val indexByKey = mutableMapOf<Pair<FfiActivityBriefingSection, String>, Int>()
+        for (item in items) {
+            val section = classifyActivityBriefingSection(
+                item = item,
+                answeredRequestIds = answeredRequestIds,
+                votedPollPostIds = votedPollPostIds,
+                completedQueueItemIds = completedQueueItemIds,
+            )
+            val postId = item.targetPostId?.takeIf { it.isNotBlank() }
+            if (isGroupableReplyNotification(item) && postId != null) {
+                val key = section to postId
+                val existingIdx = indexByKey[key]
+                if (existingIdx != null) {
+                    val g = groups[existingIdx]
+                    val nextItemIds = g.itemIds + item.id
+                    val nextActors = g.actorNames.toMutableList()
+                    val actor = item.actorName?.trim()?.takeIf { it.isNotEmpty() }
+                    if (actor != null && nextActors.none { it.equals(actor, ignoreCase = true) }) {
+                        nextActors.add(actor)
+                    }
+                    val newerPrimary = item.createdAtMs > g.latestCreatedAtMs
+                    groups[existingIdx] = g.copy(
+                        primaryItemId = if (newerPrimary) item.id else g.primaryItemId,
+                        itemIds = nextItemIds,
+                        actorNames = nextActors,
+                        totalCount = g.totalCount + 1u,
+                        unreadCount = g.unreadCount + if (!item.isRead) 1u else 0u,
+                        latestCreatedAtMs = if (newerPrimary) item.createdAtMs else g.latestCreatedAtMs,
+                        isGrouped = nextItemIds.size >= 2,
+                    )
+                    continue
+                }
+                val actors = listOfNotNull(item.actorName?.trim()?.takeIf { it.isNotEmpty() })
+                val targetTitle = item.documentTarget?.title?.takeIf { it.isNotBlank() }
+                    ?: item.title.takeIf { it.isNotBlank() }
+                indexByKey[key] = groups.size
+                groups.add(
+                    FfiActivityBriefingGroup(
+                        groupId = "${section.name.lowercase()}:$postId",
+                        section = section,
+                        primaryItemId = item.id,
+                        itemIds = listOf(item.id),
+                        targetPostId = postId,
+                        targetTitle = targetTitle,
+                        actorNames = actors,
+                        totalCount = 1u,
+                        unreadCount = if (!item.isRead) 1u else 0u,
+                        latestCreatedAtMs = item.createdAtMs,
+                        isGrouped = false,
+                    ),
+                )
+                continue
+            }
+            val actors = listOfNotNull(item.actorName?.trim()?.takeIf { it.isNotEmpty() })
+            groups.add(
+                FfiActivityBriefingGroup(
+                    groupId = item.id,
+                    section = section,
+                    primaryItemId = item.id,
+                    itemIds = listOf(item.id),
+                    targetPostId = item.targetPostId,
+                    targetTitle = item.title.takeIf { it.isNotBlank() },
+                    actorNames = actors,
+                    totalCount = 1u,
+                    unreadCount = if (!item.isRead) 1u else 0u,
+                    latestCreatedAtMs = item.createdAtMs,
+                    isGrouped = false,
+                ),
+            )
+        }
+        return groups
+    }
+
+    private fun isGroupableReplyNotification(item: FfiAlkemioNotificationItem): Boolean {
+        if (item.invitationAction != null || item.targetPostId.isNullOrBlank()) return false
+        val kindLc = item.kind.trim().lowercase()
+        if (kindLc.contains("poll")) return false
+        return kindLc.contains("comment") || kindLc.contains("reply") || kindLc.contains("mention")
     }
 
     fun evaluatePollSelection(
@@ -317,6 +417,7 @@ data class ActivePdfDocumentState(
     val discussionTitle: String? = null,
     val showDiscussion: Boolean = false,
     val returnTitle: String? = null,
+    val reloadGeneration: Long = 0L,
 ) {
     /** Canonical Alkemio web URL validated through Rust `safeWopiBrowserUrl` (rejects tokens/credentials/non-loopback HTTP). */
     val safeOpenInBrowserUrl: String?
@@ -326,11 +427,29 @@ data class ActivePdfDocumentState(
         )
 }
 
+/**
+ * Resolved UI view model for a grouped or standalone Activity briefing entry backed by
+ * Rust's `FfiActivityBriefingGroup`.
+ */
+data class ActivityBriefingGroupView(
+    val group: FfiActivityBriefingGroup,
+    val items: List<FfiAlkemioNotificationItem>,
+) {
+    val groupId: String get() = group.groupId
+    val isGrouped: Boolean get() = group.isGrouped && items.size >= 2
+    val primaryItem: FfiAlkemioNotificationItem
+        get() = items.firstOrNull { it.id == group.primaryItemId } ?: items.first()
+}
+
 data class ActivityBriefingSections(
     val needsYou: List<FfiAlkemioNotificationItem>,
     val moved: List<FfiAlkemioNotificationItem>,
     val stillOpen: List<FfiAlkemioNotificationItem>,
     val earlier: List<FfiAlkemioNotificationItem>,
+    val needsYouGroups: List<ActivityBriefingGroupView> = emptyList(),
+    val movedGroups: List<ActivityBriefingGroupView> = emptyList(),
+    val stillOpenGroups: List<ActivityBriefingGroupView> = emptyList(),
+    val earlierGroups: List<ActivityBriefingGroupView> = emptyList(),
 ) {
     val hasFreshItems: Boolean
         get() = needsYou.isNotEmpty() || moved.isNotEmpty()
@@ -343,8 +462,44 @@ data class ActivityBriefingSections(
 }
 
 /**
- * Classifies notifications into the calm, finite Activity Briefing structure using Rust's
- * authoritative `classifyActivityBriefingSection` contract.
+ * Formats the generated Clarity summary headline for a grouped Activity reply card.
+ */
+fun formatActivityGroupSummary(group: FfiActivityBriefingGroup): String {
+    val count = group.totalCount.toString()
+    val target = group.targetTitle?.takeIf { it.isNotBlank() } ?: ClarityStrings.spacesScopePosts
+    val actors = group.actorNames.filter { it.isNotBlank() }
+    return when (actors.size) {
+        0 -> ClarityStrings.activityGroupSummarySingleActor
+            .replace("{first}", ClarityStrings.headerUnknownPerson)
+            .replace("{count}", count)
+            .replace("{target}", target)
+        1 -> ClarityStrings.activityGroupSummarySingleActor
+            .replace("{first}", actors[0])
+            .replace("{count}", count)
+            .replace("{target}", target)
+        2 -> ClarityStrings.activityGroupSummaryTwo
+            .replace("{first}", actors[0])
+            .replace("{second}", actors[1])
+            .replace("{count}", count)
+            .replace("{target}", target)
+        3 -> ClarityStrings.activityGroupSummaryThree
+            .replace("{first}", actors[0])
+            .replace("{second}", actors[1])
+            .replace("{count}", count)
+            .replace("{target}", target)
+        else -> ClarityStrings.activityGroupSummaryMany
+            .replace("{first}", actors[0])
+            .replace("{second}", actors[1])
+            .replace("{others}", (actors.size - 2).toString())
+            .replace("{count}", count)
+            .replace("{target}", target)
+    }
+}
+
+/**
+ * Classifies and groups notifications into the calm, finite Activity Briefing structure
+ * using Rust's authoritative `groupActivityBriefingItems` contract (preserving order and
+ * never grouping polls or open invitations).
  */
 fun classifyActivityBriefing(
     items: List<FfiAlkemioNotificationItem>,
@@ -352,28 +507,49 @@ fun classifyActivityBriefing(
     completedQueueIds: Set<String> = emptySet(),
     votedPollPostIds: Set<String> = emptySet(),
 ): ActivityBriefingSections {
+    val answeredList = respondedRequestIds.toList()
+    val votedList = votedPollPostIds.toList()
+    val completedList = completedQueueIds.toList()
+    val itemsById = items.associateBy { it.id }
+
+    val ffiGroups = RustSpacesContractHelpers.groupActivityBriefingItems(
+        items = items,
+        answeredRequestIds = answeredList,
+        votedPollPostIds = votedList,
+        completedQueueItemIds = completedList,
+    )
+
     val needsYou = mutableListOf<FfiAlkemioNotificationItem>()
     val moved = mutableListOf<FfiAlkemioNotificationItem>()
     val stillOpen = mutableListOf<FfiAlkemioNotificationItem>()
     val earlier = mutableListOf<FfiAlkemioNotificationItem>()
 
-    val answeredList = respondedRequestIds.toList()
-    val votedList = votedPollPostIds.toList()
-    val completedList = completedQueueIds.toList()
+    val needsYouGroups = mutableListOf<ActivityBriefingGroupView>()
+    val movedGroups = mutableListOf<ActivityBriefingGroupView>()
+    val stillOpenGroups = mutableListOf<ActivityBriefingGroupView>()
+    val earlierGroups = mutableListOf<ActivityBriefingGroupView>()
 
-    for (item in items) {
-        when (
-            RustSpacesContractHelpers.classifyActivityBriefingSection(
-                item = item,
-                answeredRequestIds = answeredList,
-                votedPollPostIds = votedList,
-                completedQueueItemIds = completedList,
-            )
-        ) {
-            FfiActivityBriefingSection.NEEDS_YOU -> needsYou.add(item)
-            FfiActivityBriefingSection.MOVED -> moved.add(item)
-            FfiActivityBriefingSection.STILL_OPEN -> stillOpen.add(item)
-            FfiActivityBriefingSection.EARLIER -> earlier.add(item)
+    for (g in ffiGroups) {
+        val members = g.itemIds.mapNotNull { itemsById[it] }
+        if (members.isEmpty()) continue
+        val view = ActivityBriefingGroupView(group = g, items = members)
+        when (g.section) {
+            FfiActivityBriefingSection.NEEDS_YOU -> {
+                needsYouGroups.add(view)
+                needsYou.addAll(members)
+            }
+            FfiActivityBriefingSection.MOVED -> {
+                movedGroups.add(view)
+                moved.addAll(members)
+            }
+            FfiActivityBriefingSection.STILL_OPEN -> {
+                stillOpenGroups.add(view)
+                stillOpen.addAll(members)
+            }
+            FfiActivityBriefingSection.EARLIER -> {
+                earlierGroups.add(view)
+                earlier.addAll(members)
+            }
         }
     }
 
@@ -382,6 +558,10 @@ fun classifyActivityBriefing(
         moved = moved,
         stillOpen = stillOpen,
         earlier = earlier,
+        needsYouGroups = needsYouGroups,
+        movedGroups = movedGroups,
+        stillOpenGroups = stillOpenGroups,
+        earlierGroups = earlierGroups,
     )
 }
 
