@@ -5789,6 +5789,7 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
+        let pre_reset_epoch = rt.matrix.room_reset_epoch(room_id).await;
         let read_fence = rt.store.snapshot_room_read_fence(room_id)?;
         let backfill = rt
             .matrix
@@ -5849,6 +5850,20 @@ impl MessengerEngine {
             .filter(|item| page_ids.contains(&item.id) && item.thread_root_id.is_none())
             .collect();
         page.persisted_main_item_ids = persisted_main_item_ids;
+        if let Ok(Some(room)) = rt.store.get_room(room_id)
+            && let Some(last_id) = room.last_message_id
+            && let Ok(Some(msg)) = rt.store.get_message(room_id, last_id)
+        {
+            rt.matrix
+                .sync_reconciled_preview(
+                    room_id,
+                    pre_reset_epoch,
+                    last_id,
+                    room.last_message_preview,
+                    msg.timestamp_ms,
+                )
+                .await;
+        }
         if outcome.preview_cleared
             && let Ok((reset_epoch, cached)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
@@ -5914,6 +5929,7 @@ impl MessengerEngine {
         limit: u32,
     ) -> DomainResult<TimelinePage> {
         let rt = self.require_runtime().await?;
+        let pre_reset_epoch = rt.matrix.room_reset_epoch(room_id).await;
         let read_fence = rt.store.snapshot_room_read_fence(room_id)?;
         let mut page = rt
             .matrix
@@ -5956,6 +5972,20 @@ impl MessengerEngine {
             self.reconcile_notify.notify_one();
         }
         page.items = outcome.items;
+        if let Ok(Some(room)) = rt.store.get_room(room_id)
+            && let Some(last_id) = room.last_message_id
+            && let Ok(Some(msg)) = rt.store.get_message(room_id, last_id)
+        {
+            rt.matrix
+                .sync_reconciled_preview(
+                    room_id,
+                    pre_reset_epoch,
+                    last_id,
+                    room.last_message_preview,
+                    msg.timestamp_ms,
+                )
+                .await;
+        }
         if outcome.preview_cleared
             && let Ok((reset_epoch, cached)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
@@ -9242,6 +9272,7 @@ async fn reconcile_single_room(
     // `(target, dirty_rev)` set BEFORE issuing any HTTP calls so concurrent sync ticks bumping
     // revisions OR leave/rejoin bumping `membership_gen` while this reconcile is in flight
     // are NEVER lost or clobbered when we commit.
+    let pre_reset_epoch = matrix.room_reset_epoch(room_id).await;
     let snapshot = match store.snapshot_dirty_room(room_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -9569,6 +9600,20 @@ async fn reconcile_single_room(
     };
     let queued_edit_refresh =
         queued_edit_refresh || store.has_pending_edit_refreshes().unwrap_or(false);
+    if let Ok(Some(room)) = store.get_room(room_id)
+        && let Some(last_id) = room.last_message_id
+        && let Ok(Some(msg)) = store.get_message(room_id, last_id)
+    {
+        matrix
+            .sync_reconciled_preview(
+                room_id,
+                pre_reset_epoch,
+                last_id,
+                room.last_message_preview,
+                msg.timestamp_ms,
+            )
+            .await;
+    }
     if summary_updated
         && let Ok((reset_epoch, cached)) = store.list_conversations_fenced(&ChatFilter::All, false)
     {

@@ -2917,6 +2917,69 @@ impl MatrixAdapter {
         self.clear_room_in_memory_cache(room_id).await;
     }
 
+    /// Returns the room's current VC conversation reset epoch.
+    pub async fn room_reset_epoch(&self, room_id: RoomId) -> u64 {
+        self.room_reset_epochs
+            .read()
+            .await
+            .get(&room_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Synchronizes the in-memory Sliding Sync preview cache with a server-confirmed
+    /// reconciled/history latest message so subsequent metadata-only ticks (such as
+    /// cross-device `m.fully_read` / receipt projections) never re-emit an older preview.
+    /// Fenced by `expected_reset_epoch` so a concurrent VC reset can never be undone.
+    pub async fn sync_reconciled_preview(
+        &self,
+        room_id: RoomId,
+        expected_reset_epoch: u64,
+        id: MessageId,
+        preview: Option<String>,
+        ts_ms: i64,
+    ) {
+        let cur_epoch = self.room_reset_epoch(room_id).await;
+        if cur_epoch != expected_reset_epoch {
+            return;
+        }
+        let mut guard = self.latest_preview_by_room.write().await;
+        // Re-check reset epoch while holding the preview write lock so an interleaved
+        // `mark_room_reset` cannot be overwritten.
+        if self
+            .room_reset_epochs
+            .read()
+            .await
+            .get(&room_id)
+            .copied()
+            .unwrap_or(0)
+            != expected_reset_epoch
+        {
+            return;
+        }
+        let should_update = guard.get(&room_id).is_none_or(|cur| {
+            ts_ms > cur.ts_ms || (ts_ms == cur.ts_ms && id.0 >= cur.id.0) || cur.id == id
+        });
+        if !should_update {
+            return;
+        }
+        match preview {
+            Some(text) => {
+                guard.insert(
+                    room_id,
+                    LatestPreview {
+                        id,
+                        preview: text,
+                        ts_ms,
+                    },
+                );
+            }
+            None => {
+                guard.remove(&room_id);
+            }
+        }
+    }
+
     /// Returns the set of rooms whose reset epoch advanced since `pre_tick`.
     pub async fn reset_fenced_rooms_since(
         &self,
