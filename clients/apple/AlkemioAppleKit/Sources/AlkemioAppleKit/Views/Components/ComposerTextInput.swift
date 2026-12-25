@@ -1445,6 +1445,7 @@ private struct MacOSSpellCheckProbeView: NSViewRepresentable {
 
     private static func applyRecursive(in root: NSView) {
         if let tv = root as? NSTextView {
+            guard !tv.isFieldEditor else { return }
             if !tv.isContinuousSpellCheckingEnabled {
                 tv.isContinuousSpellCheckingEnabled = true
             }

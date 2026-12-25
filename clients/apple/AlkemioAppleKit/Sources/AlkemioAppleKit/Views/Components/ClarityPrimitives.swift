@@ -53,6 +53,80 @@ public struct ClarityIconButton: View {
     }
 }
 
+/// Shared Clarity icon-only `Menu` button that reliably renders Lucide `ClarityIconView` vectors
+/// on macOS (where AppKit `NSPopUpButton`-backed `.borderlessButton` menus cannot paint custom
+/// SwiftUI `Shape` labels directly) as well as iOS/iPadOS.
+public struct ClarityIconMenu<Content: View>: View {
+    public let icon: ClarityIcon
+    public let size: CGFloat
+    public let lineWidth: CGFloat
+    public let buttonSize: CGFloat
+    public let helpText: String
+    public let foreground: Color
+    public let borderedSurface: Bool
+    private let content: () -> Content
+
+    @State private var isHovered: Bool = false
+
+    public init(
+        icon: ClarityIcon,
+        size: CGFloat = 15,
+        lineWidth: CGFloat = 1.75,
+        buttonSize: CGFloat = 28,
+        helpText: String,
+        foreground: Color = ClarityTokens.Colors.textSecondary,
+        borderedSurface: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.icon = icon
+        self.size = size
+        self.lineWidth = lineWidth
+        self.buttonSize = buttonSize
+        self.helpText = helpText
+        self.foreground = foreground
+        self.borderedSurface = borderedSurface
+        self.content = content
+    }
+
+    public var body: some View {
+        ZStack {
+            Menu {
+                content()
+            } label: {
+                Color.clear
+                    .frame(width: buttonSize, height: buttonSize)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: buttonSize, height: buttonSize)
+
+            ClarityIconView(icon, size: size, lineWidth: lineWidth)
+                .foregroundStyle(foreground)
+                .allowsHitTesting(false)
+        }
+        .frame(width: buttonSize, height: buttonSize)
+        .background(
+            borderedSurface
+                ? ClarityTokens.Colors.surfaceCanvas
+                : (isHovered ? ClarityTokens.Colors.surfaceHover : Color.clear),
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                .strokeBorder(
+                    borderedSurface ? ClarityTokens.Colors.separator : Color.clear,
+                    lineWidth: 1
+                )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(helpText)
+        .accessibilityLabel(helpText)
+    }
+}
+
 /// Shared Clarity unread/count pill badge using `ClarityTokens.Typography.badge`.
 public struct ClarityCountBadge: View {
     public let count: Int

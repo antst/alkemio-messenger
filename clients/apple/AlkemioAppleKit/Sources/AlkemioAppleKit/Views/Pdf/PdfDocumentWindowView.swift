@@ -347,7 +347,13 @@ public struct PdfDocumentWindowView: View {
             }
 
             // Secondary `⋯` menu: manual Reload + Open in browser (`SPACES-UX-CONCEPT.md §3.5`)
-            Menu {
+            ClarityIconMenu(
+                icon: .actionMore,
+                size: 15,
+                lineWidth: 1.85,
+                buttonSize: 28,
+                helpText: "More actions"
+            ) {
                 Button {
                     Task { await store.reloadPdfDocument(documentId: documentId) }
                 } label: {
@@ -360,17 +366,7 @@ public struct PdfDocumentWindowView: View {
                         Label(ClarityStrings.officeOpenInBrowser, systemImage: "arrow.up.right.square")
                     }
                 }
-            } label: {
-                ClarityIconView(.actionMore, size: 15, lineWidth: 1.85)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("More actions")
-            .accessibilityLabel("More actions")
 
             if let meta = discussionMeta {
                 Button {

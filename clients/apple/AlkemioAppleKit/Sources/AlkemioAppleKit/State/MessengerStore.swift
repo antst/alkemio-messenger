@@ -7885,7 +7885,10 @@ public final class MessengerStore {
         showAlkemioNotificationsFeed = (section == .activity)
         syncSpaceLiveContext()
         if section == .spaces {
-            if spaces.isEmpty && !isLoadingSpaces {
+            if spaces.isEmpty, let cached = try? client?.cachedSpaces(), !cached.isEmpty {
+                spaces = cached
+            }
+            if !isLoadingSpaces {
                 Task { await loadSpaces(refreshRemote: true) }
             }
         } else if section == .activity {

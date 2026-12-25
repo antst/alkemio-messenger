@@ -1094,7 +1094,13 @@ public struct InspectorView: View {
             .buttonStyle(.plain)
 
             if canModerateThisMember {
-                Menu {
+                ClarityIconMenu(
+                    icon: .actionMore,
+                    size: 15,
+                    lineWidth: 1.75,
+                    buttonSize: 24,
+                    helpText: "Member actions"
+                ) {
                     if room.canManageRoles {
                         if member.role == .admin {
                             Button("Remove Admin") {
@@ -1136,13 +1142,7 @@ public struct InspectorView: View {
                             )
                         }
                     }
-                } label: {
-                    ClarityIconView(.actionMore, size: 15, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 24, height: 24)
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
             } else {
                 ClarityIconView(.actionChevronRight, size: 12, lineWidth: 1.75)
                     .foregroundStyle(ClarityTokens.Colors.textTertiary)
@@ -1295,12 +1295,9 @@ public struct InspectorView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        ClarityIconView(.actionFolderPlus, size: 12.5, lineWidth: 1.75)
-                        Text("Add to Folder")
-                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                    }
-                    .foregroundStyle(ClarityTokens.Colors.accent)
+                    Label("Add to Folder", systemImage: "folder.badge.plus")
+                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                        .foregroundStyle(ClarityTokens.Colors.accent)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()

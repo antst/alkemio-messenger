@@ -167,116 +167,45 @@ public struct SpacesSwitcherView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     if !store.spacePostDrafts.isEmpty {
-                        sectionBlock(
-                            title: ClarityStrings.format(
+                        sectionHeader(
+                            ClarityStrings.format(
                                 ClarityStrings.spacesDraftsSection,
                                 ["count": "\(store.spacePostDrafts.count)"]
-                            )
-                        ) {
-                            ForEach(store.spacePostDrafts, id: \.id) { draft in
-                                Button {
-                                    store.openExistingPostDraft(draft)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        ClarityIconView(PostDraftKindPresentation.icon(for: draft.kind), size: 14, lineWidth: 1.75)
-                                            .foregroundStyle(ClarityTokens.Colors.accent)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(draft.title.isEmpty ? ClarityStrings.spacesDraftBadge : draft.title)
-                                                .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
-                                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                                .lineLimit(1)
-                                            Text(
-                                                draft.publishState == .failed
-                                                    ? (draft.lastError ?? ClarityStrings.spacesDraftPublishFailed)
-                                                    : ClarityStrings.spacesDraftBadge
-                                            )
-                                            .font(ClarityTokens.Typography.badge.font)
-                                            .foregroundStyle(
-                                                draft.publishState == .failed
-                                                    ? ClarityTokens.Colors.danger
-                                                    : ClarityTokens.Colors.textSecondary
-                                            )
-                                            .lineLimit(1)
-                                        }
-                                        Spacer()
-                                    }
-                                    .padding(10)
-                                    .background(
-                                        ClarityTokens.Colors.surfaceRaised,
-                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    if !filteredContinueWorking.isEmpty {
-                        sectionBlock(title: ClarityStrings.spacesContinueWorking) {
-                            ForEach(filteredContinueWorking, id: \.objectId) { item in
-                                continueWorkingRow(item)
-                            }
-                        }
-                    }
-
-                    if !filteredPinned.isEmpty {
-                        sectionBlock(title: ClarityStrings.spacesPinned) {
-                            ForEach(filteredPinned, id: \.id) { space in
-                                spaceRow(space)
-                            }
-                        }
-                    }
-
-                    // Per SPACES-UX-CONCEPT.md §3.5: Do NOT duplicate pinned Spaces — show
-                    // `Other Spaces` when pins exist, `All my Spaces` only when there are no pins.
-                    let remainingSpaces = filteredPinned.isEmpty ? filteredSpaces : filteredOtherSpaces
-                    if !remainingSpaces.isEmpty {
-                        sectionBlock(
-                            title: filteredPinned.isEmpty
-                                ? ClarityStrings.spacesAllMySpaces
-                                : ClarityStrings.spacesOtherSpaces
-                        ) {
-                            ForEach(remainingSpaces, id: \.id) { space in
-                                spaceRow(space)
-                            }
-                        }
-                    }
-
-                    if let forum = store.platformForum, forum.canRead {
-                        sectionBlock(title: ClarityStrings.spacesForumTitle) {
+                            ),
+                            isFirst: true
+                        )
+                        ForEach(store.spacePostDrafts, id: \.id) { draft in
                             Button {
-                                Task { await store.openPlatformForum() }
+                                store.openExistingPostDraft(draft)
                             } label: {
-                                HStack(spacing: 10) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                            .fill(ClarityTokens.Colors.accent.opacity(0.12))
-                                            .frame(width: 32, height: 32)
-                                        ClarityIconView(.navChats, size: 15, lineWidth: 1.75)
-                                            .foregroundStyle(ClarityTokens.Colors.accent)
-                                    }
+                                HStack(spacing: 8) {
+                                    ClarityIconView(PostDraftKindPresentation.icon(for: draft.kind), size: 14, lineWidth: 1.75)
+                                        .foregroundStyle(ClarityTokens.Colors.accent)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(ClarityStrings.spacesForumTitle)
-                                            .font(ClarityTokens.Typography.rowTitle.font.weight(.medium))
+                                        Text(draft.title.isEmpty ? ClarityStrings.spacesDraftBadge : draft.title)
+                                            .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
                                             .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                        Text("\(forum.categories.filter { !$0.archived }.count) categories")
-                                            .font(ClarityTokens.Typography.caption.font)
-                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                            .lineLimit(1)
+                                        Text(
+                                            draft.publishState == .failed
+                                                ? (draft.lastError ?? ClarityStrings.spacesDraftPublishFailed)
+                                                : ClarityStrings.spacesDraftBadge
+                                        )
+                                        .font(ClarityTokens.Typography.badge.font)
+                                        .foregroundStyle(
+                                            draft.publishState == .failed
+                                                ? ClarityTokens.Colors.danger
+                                                : ClarityTokens.Colors.textSecondary
+                                        )
+                                        .lineLimit(1)
                                     }
                                     Spacer()
-                                    ClarityIconView(.actionChevronRight, size: 12, lineWidth: 1.75)
-                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
+                                .padding(10)
                                 .background(
-                                    store.isPlatformForumActive ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+                                    ClarityTokens.Colors.surfaceRaised,
                                     in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
                                 )
                                 .overlay(
@@ -287,6 +216,83 @@ public struct SpacesSwitcherView: View {
                             .buttonStyle(.plain)
                         }
                     }
+
+                    if !filteredContinueWorking.isEmpty {
+                        sectionHeader(
+                            ClarityStrings.spacesContinueWorking,
+                            isFirst: store.spacePostDrafts.isEmpty
+                        )
+                        ForEach(filteredContinueWorking, id: \.objectId) { item in
+                            continueWorkingRow(item)
+                        }
+                    }
+
+                    if !filteredPinned.isEmpty {
+                        sectionHeader(
+                            ClarityStrings.spacesPinned,
+                            isFirst: store.spacePostDrafts.isEmpty && filteredContinueWorking.isEmpty
+                        )
+                        ForEach(filteredPinned, id: \.id) { space in
+                            spaceRow(space)
+                        }
+                    }
+
+                    // Per SPACES-UX-CONCEPT.md §3.5: Do NOT duplicate pinned Spaces — show
+                    // `Other Spaces` when pins exist, `All my Spaces` only when there are no pins.
+                    let remainingSpaces = filteredPinned.isEmpty ? filteredSpaces : filteredOtherSpaces
+                    if !remainingSpaces.isEmpty {
+                        sectionHeader(
+                            filteredPinned.isEmpty
+                                ? ClarityStrings.spacesAllMySpaces
+                                : ClarityStrings.spacesOtherSpaces,
+                            isFirst: store.spacePostDrafts.isEmpty && filteredContinueWorking.isEmpty && filteredPinned.isEmpty
+                        )
+                        ForEach(remainingSpaces, id: \.id) { space in
+                            spaceRow(space)
+                        }
+                    }
+
+                    if let forum = store.platformForum, forum.canRead {
+                        sectionHeader(
+                            ClarityStrings.spacesForumTitle,
+                            isFirst: store.spacePostDrafts.isEmpty && filteredContinueWorking.isEmpty && filteredPinned.isEmpty && remainingSpaces.isEmpty
+                        )
+                        Button {
+                            Task { await store.openPlatformForum() }
+                        } label: {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                        .fill(ClarityTokens.Colors.accent.opacity(0.12))
+                                        .frame(width: 32, height: 32)
+                                    ClarityIconView(.navChats, size: 15, lineWidth: 1.75)
+                                        .foregroundStyle(ClarityTokens.Colors.accent)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ClarityStrings.spacesForumTitle)
+                                        .font(ClarityTokens.Typography.rowTitle.font.weight(.medium))
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    Text("\(forum.categories.filter { !$0.archived }.count) categories")
+                                        .font(ClarityTokens.Typography.caption.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                }
+                                Spacer()
+                                ClarityIconView(.actionChevronRight, size: 12, lineWidth: 1.75)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                store.isPlatformForumActive ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+                                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, ClarityTokens.Space.s12)
                 .padding(.vertical, ClarityTokens.Space.s12)
@@ -294,17 +300,12 @@ public struct SpacesSwitcherView: View {
         }
     }
 
-    private func sectionBlock<Content: View>(
-        title: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
-                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                .padding(.horizontal, 4)
-            content()
-        }
+    private func sectionHeader(_ title: String, isFirst: Bool = false) -> some View {
+        Text(title.uppercased())
+            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            .padding(.horizontal, 4)
+            .padding(.top, isFirst ? 0 : 8)
     }
 
     private func continueWorkingRow(_ item: FfiContinueWorkingItem) -> some View {
