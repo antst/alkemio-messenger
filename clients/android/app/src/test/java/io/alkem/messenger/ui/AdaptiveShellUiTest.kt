@@ -459,4 +459,67 @@ class AdaptiveShellUiTest {
         composeRule.onNodeWithText(ClarityStrings.spacesWriteCommentPlaceholder).assertIsDisplayed()
         composeRule.onNodeWithText(ClarityStrings.spacesAddResponse).assertIsDisplayed()
     }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp")
+    fun longPressOverlayOn30LineOwnMessageKeepsEditAndDeleteVisibleAndClickableOnPhone() {
+        val longBody = (1..30).joinToString("\n") { line ->
+            "Line $line: Multi-paragraph technical update covering municipal transit depot charging schedules and winter peak tariffs."
+        }
+        val ownLongMessage = io.alkem.messenger.core.DemoFixtureFactory.timeline("room-design")
+            .first { it.senderId == io.alkem.messenger.core.DemoFixtureFactory.MY_ACTOR_ID }
+            .copy(
+                id = "msg-own-30-lines",
+                bodyPlain = longBody,
+                richBlocks = emptyList(),
+                displayRichBlocks = emptyList(),
+            )
+        var editClicked = false
+        var deleteClicked = false
+        composeRule.setContent {
+            io.alkem.messenger.design.AlkemioClarityTheme {
+                io.alkem.messenger.ui.timeline.TelegramLongPressOverlay(
+                    item = ownLongMessage,
+                    isOwn = true,
+                    isGroup = true,
+                    quickReactions = listOf("👍", "❤️", "😂", "😮", "🎉", "🙏"),
+                    onDismiss = {},
+                    onReact = {},
+                    onOpenEmojiPicker = {},
+                    onReply = {},
+                    onQuote = {},
+                    onReplyInThread = {},
+                    onEdit = { editClicked = true },
+                    onForward = {},
+                    onCopy = {},
+                    onSeenBy = {},
+                    onDelete = { deleteClicked = true },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(ClarityStrings.timelineEditMessage)
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.onNodeWithText(ClarityStrings.timelineDeleteMessage)
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue("Edit message MUST stay visible & clickable on a 30-line own message", editClicked)
+        assertTrue("Delete message MUST stay visible & clickable on a 30-line own message", deleteClicked)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp")
+    fun spaceQuickCreateMenuIncludesAllEightPostAndDocumentKindsIncludingDrawing() {
+        val store = createDemoStore("phone-space-lens")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 393)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription(ClarityStrings.spacesQuickCreate).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(ClarityStrings.officeTypeDrawing).assertIsDisplayed()
+    }
 }

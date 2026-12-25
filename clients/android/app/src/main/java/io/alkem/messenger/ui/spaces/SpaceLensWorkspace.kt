@@ -845,6 +845,7 @@ private fun SpaceLensCompactHeader(
                             FfiPostDraftKind.OFFICE_TEXT to ClarityStrings.spacesCreateOfficeDoc,
                             FfiPostDraftKind.OFFICE_SHEET to ClarityStrings.spacesCreateOfficeSheet,
                             FfiPostDraftKind.OFFICE_SLIDES to ClarityStrings.spacesCreateOfficeSlides,
+                            FfiPostDraftKind.OFFICE_DRAWING to ClarityStrings.officeTypeDrawing,
                         ).forEach { (kind, label) ->
                             DropdownMenuItem(
                                 text = { Text(label, style = type.bodySmall, color = colors.textPrimary) },
