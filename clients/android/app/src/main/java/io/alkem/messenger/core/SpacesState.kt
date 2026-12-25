@@ -5,11 +5,16 @@ import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiActivityBriefingGroup
 import uniffi.alkemio_ffi.FfiActivityBriefingSection
 import uniffi.alkemio_ffi.FfiActivityBriefingSummary
+import uniffi.alkemio_ffi.FfiActivityFeedTapAction
+import uniffi.alkemio_ffi.FfiActivityFeedTapInput
 import uniffi.alkemio_ffi.FfiActivityGroupReasonKind
+import uniffi.alkemio_ffi.FfiActivityOpenTargetAction
+import uniffi.alkemio_ffi.FfiActivityOpenTargetInput
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiAlkemioSearchBucket
 import uniffi.alkemio_ffi.FfiCachedPdfDocument
 import uniffi.alkemio_ffi.FfiDockedMemoLayoutMode
+import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 import uniffi.alkemio_ffi.FfiPollChoiceHintKind
 import uniffi.alkemio_ffi.FfiPollContentView
 import uniffi.alkemio_ffi.FfiPollResultsVisibility
@@ -382,6 +387,79 @@ object RustSpacesContractHelpers {
             }
         }
         return hasOpenUnvotedPoll && canVote
+    }
+
+    fun resolveActivityFeedTap(input: FfiActivityFeedTapInput): FfiActivityFeedTapAction {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.resolveActivityFeedTap(input)
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        return resolveActivityFeedTapKotlinFallback(input)
+    }
+
+    internal fun resolveActivityFeedTapKotlinFallback(
+        input: FfiActivityFeedTapInput,
+    ): FfiActivityFeedTapAction {
+        if (input.forceBrowser) {
+            return if (input.hasHttpUrl) {
+                FfiActivityFeedTapAction.OPEN_BROWSER
+            } else {
+                FfiActivityFeedTapAction.SELECT_OR_PUSH_DETAIL
+            }
+        }
+        if (input.isCompactPhone) {
+            if (input.hasNativeDocumentTarget) {
+                return FfiActivityFeedTapAction.OPEN_DOCUMENT
+            }
+            if (input.hasMatchedChatRoom) {
+                return FfiActivityFeedTapAction.OPEN_CHAT_ROOM
+            }
+        }
+        return FfiActivityFeedTapAction.SELECT_OR_PUSH_DETAIL
+    }
+
+    fun resolveActivityOpenTarget(input: FfiActivityOpenTargetInput): FfiActivityOpenTargetAction {
+        if (!nativeUnavailable) {
+            try {
+                return uniffi.alkemio_ffi.resolveActivityOpenTarget(input)
+            } catch (_: LinkageError) {
+                nativeUnavailable = true
+            }
+        }
+        return resolveActivityOpenTargetKotlinFallback(input)
+    }
+
+    internal fun resolveActivityOpenTargetKotlinFallback(
+        input: FfiActivityOpenTargetInput,
+    ): FfiActivityOpenTargetAction {
+        if (input.forceBrowser) {
+            return if (input.hasHttpUrl) {
+                FfiActivityOpenTargetAction.OPEN_BROWSER
+            } else {
+                FfiActivityOpenTargetAction.NONE
+            }
+        }
+        if (input.hasNativeDocumentTarget) {
+            return FfiActivityOpenTargetAction.OPEN_DOCUMENT
+        }
+        if (input.hasMatchedChatRoom) {
+            return FfiActivityOpenTargetAction.OPEN_CHAT_ROOM
+        }
+        if (input.hasCommentDeepLink &&
+            (input.experimentalSpacesEnabled || input.supportsStandaloneCommentSheet)
+        ) {
+            return FfiActivityOpenTargetAction.OPEN_COMMENT_DEEP_LINK
+        }
+        if (input.hasSpaceTarget && input.experimentalSpacesEnabled) {
+            return FfiActivityOpenTargetAction.OPEN_SPACE
+        }
+        if (input.hasHttpUrl) {
+            return FfiActivityOpenTargetAction.OPEN_BROWSER
+        }
+        return FfiActivityOpenTargetAction.NONE
     }
 
     internal fun groupActivityBriefingItemsKotlinFallback(
@@ -1169,4 +1247,125 @@ fun filterSpacePosts(
         }
         SpaceScope.UPDATES -> emptyList()
     }
+}
+
+/**
+ * Returns the first safe HTTP(S) fallback URL for an Activity notification (`documentTarget.url`
+ * preferred over `browserUrl`), or `null` if neither is a valid HTTP(S) URL with a host.
+ */
+fun safeActivityFallbackUrl(item: FfiAlkemioNotificationItem): String? {
+    val candidates = listOf(item.documentTarget?.url, item.browserUrl)
+    for (raw in candidates) {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) continue
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: continue
+        val scheme = parsed.scheme?.lowercase(java.util.Locale.ROOT) ?: continue
+        if ((scheme == "https" || scheme == "http") && !parsed.host.isNullOrBlank()) {
+            return trimmed
+        }
+    }
+    return null
+}
+
+fun hasNativeDocumentTarget(item: FfiAlkemioNotificationItem): Boolean {
+    val docTarget = item.documentTarget
+    return docTarget != null && docTarget.kind != DocumentKind.OTHER
+}
+
+/**
+ * Resolves the canonical primary tap action for ANY Activity feed card (non-stacked row,
+ * collapsed stacked group card, or expanded stacked child row) via Rust `resolveActivityFeedTap`.
+ */
+fun resolveActivityFeedTapForItem(
+    item: FfiAlkemioNotificationItem,
+    matchedChatRoomId: String?,
+    isCompactPhone: Boolean,
+    forceBrowser: Boolean = false,
+): FfiActivityFeedTapAction = RustSpacesContractHelpers.resolveActivityFeedTap(
+    FfiActivityFeedTapInput(
+        hasNativeDocumentTarget = hasNativeDocumentTarget(item),
+        hasMatchedChatRoom = !matchedChatRoomId.isNullOrBlank(),
+        hasHttpUrl = safeActivityFallbackUrl(item) != null,
+        isCompactPhone = isCompactPhone,
+        forceBrowser = forceBrowser,
+    ),
+)
+
+/**
+ * Resolves the canonical explicit open-target action for an Activity notification via Rust
+ * `resolveActivityOpenTarget`. Defaults `supportsStandaloneCommentSheet = true` because Android's
+ * standalone Discussion sheet opens over Activity even when Experimental Spaces is OFF.
+ */
+fun resolveActivityOpenTargetForItem(
+    item: FfiAlkemioNotificationItem,
+    matchedChatRoomId: String?,
+    experimentalSpacesEnabled: Boolean,
+    supportsStandaloneCommentSheet: Boolean = true,
+    forceBrowser: Boolean = false,
+): FfiActivityOpenTargetAction = RustSpacesContractHelpers.resolveActivityOpenTarget(
+    FfiActivityOpenTargetInput(
+        hasNativeDocumentTarget = hasNativeDocumentTarget(item),
+        hasMatchedChatRoom = !matchedChatRoomId.isNullOrBlank(),
+        hasCommentDeepLink = !item.targetRoomId.isNullOrBlank() && !item.targetMessageId.isNullOrBlank(),
+        hasSpaceTarget = !item.targetSpaceId.isNullOrBlank(),
+        hasHttpUrl = safeActivityFallbackUrl(item) != null,
+        experimentalSpacesEnabled = experimentalSpacesEnabled,
+        supportsStandaloneCommentSheet = supportsStandaloneCommentSheet,
+        forceBrowser = forceBrowser,
+    ),
+)
+
+/**
+ * Dispatches an explicit Activity notification open action according to Rust's
+ * `resolveActivityOpenTarget` priority order (Document -> Chat -> Comment -> Space -> Browser).
+ */
+internal fun dispatchNotificationOpenTarget(
+    item: FfiAlkemioNotificationItem,
+    matchedChatRoomId: String?,
+    experimentalSpacesEnabled: Boolean,
+    forceBrowser: Boolean = false,
+    onOpenDocument: (FfiNotificationDocumentTarget) -> Unit,
+    onOpenChatRoom: (roomId: String, notificationId: String) -> Unit,
+    onOpenCommentDeepLink: (roomId: String, messageId: String, title: String, notificationId: String) -> Unit,
+    onOpenSpace: (spaceId: String, postId: String?, notificationId: String, fallbackUrl: String?) -> Unit,
+    onOpenBrowser: (url: String, forceBrowser: Boolean) -> Unit,
+): FfiActivityOpenTargetAction {
+    val fallbackUrl = safeActivityFallbackUrl(item)
+    val action = resolveActivityOpenTargetForItem(
+        item = item,
+        matchedChatRoomId = matchedChatRoomId,
+        experimentalSpacesEnabled = experimentalSpacesEnabled,
+        supportsStandaloneCommentSheet = true,
+        forceBrowser = forceBrowser,
+    )
+    when (action) {
+        FfiActivityOpenTargetAction.OPEN_DOCUMENT -> {
+            item.documentTarget?.let(onOpenDocument)
+        }
+        FfiActivityOpenTargetAction.OPEN_CHAT_ROOM -> {
+            if (!matchedChatRoomId.isNullOrBlank()) {
+                onOpenChatRoom(matchedChatRoomId, item.id)
+            }
+        }
+        FfiActivityOpenTargetAction.OPEN_COMMENT_DEEP_LINK -> {
+            val roomId = item.targetRoomId
+            val messageId = item.targetMessageId
+            if (!roomId.isNullOrBlank() && !messageId.isNullOrBlank()) {
+                onOpenCommentDeepLink(roomId, messageId, item.title, item.id)
+            }
+        }
+        FfiActivityOpenTargetAction.OPEN_SPACE -> {
+            val spaceId = item.targetSpaceId
+            if (!spaceId.isNullOrBlank()) {
+                onOpenSpace(spaceId, item.targetPostId, item.id, fallbackUrl)
+            }
+        }
+        FfiActivityOpenTargetAction.OPEN_BROWSER -> {
+            if (fallbackUrl != null) {
+                onOpenBrowser(fallbackUrl, forceBrowser)
+            }
+        }
+        FfiActivityOpenTargetAction.NONE -> Unit
+    }
+    return action
 }

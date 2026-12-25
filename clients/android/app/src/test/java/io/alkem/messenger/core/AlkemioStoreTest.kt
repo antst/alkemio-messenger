@@ -7051,4 +7051,254 @@ class AlkemioStoreTest {
         // Dragging built-in "groups" left over built-in "unread"
         assertEquals("unread", io.alkem.messenger.ui.chats.resolveFolderDropTargetId(ids, bounds, "groups", 110f))
     }
+
+    @Test
+    fun rustActivityFeedTapAndOpenTargetContractsMatchDomainParityAndPriority() {
+        // 1. resolveActivityFeedTap: Kotlin fallback matches Rust 1-to-1 across all cases
+        val tapCases = listOf(
+            // Compact phone: native Document -> OPEN_DOCUMENT
+            uniffi.alkemio_ffi.FfiActivityFeedTapInput(
+                hasNativeDocumentTarget = true,
+                hasMatchedChatRoom = false,
+                hasHttpUrl = true,
+                isCompactPhone = true,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityFeedTapAction.OPEN_DOCUMENT,
+            // Compact phone: matched Chat -> OPEN_CHAT_ROOM
+            uniffi.alkemio_ffi.FfiActivityFeedTapInput(
+                hasNativeDocumentTarget = false,
+                hasMatchedChatRoom = true,
+                hasHttpUrl = true,
+                isCompactPhone = true,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityFeedTapAction.OPEN_CHAT_ROOM,
+            // Compact phone: Space comment/reply/mention (no doc, no chat) -> SELECT_OR_PUSH_DETAIL (NEVER browser!)
+            uniffi.alkemio_ffi.FfiActivityFeedTapInput(
+                hasNativeDocumentTarget = false,
+                hasMatchedChatRoom = false,
+                hasHttpUrl = true,
+                isCompactPhone = true,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityFeedTapAction.SELECT_OR_PUSH_DETAIL,
+            // Tablet/Desktop: single tap ALWAYS selects in detail pane unless forceBrowser
+            uniffi.alkemio_ffi.FfiActivityFeedTapInput(
+                hasNativeDocumentTarget = true,
+                hasMatchedChatRoom = true,
+                hasHttpUrl = true,
+                isCompactPhone = false,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityFeedTapAction.SELECT_OR_PUSH_DETAIL,
+            // Explicit forceBrowser opens browser ONLY when HTTP(S) URL exists, else falls back to Detail
+            uniffi.alkemio_ffi.FfiActivityFeedTapInput(
+                hasNativeDocumentTarget = true,
+                hasMatchedChatRoom = false,
+                hasHttpUrl = true,
+                isCompactPhone = false,
+                forceBrowser = true,
+            ) to uniffi.alkemio_ffi.FfiActivityFeedTapAction.OPEN_BROWSER,
+            uniffi.alkemio_ffi.FfiActivityFeedTapInput(
+                hasNativeDocumentTarget = true,
+                hasMatchedChatRoom = false,
+                hasHttpUrl = false,
+                isCompactPhone = false,
+                forceBrowser = true,
+            ) to uniffi.alkemio_ffi.FfiActivityFeedTapAction.SELECT_OR_PUSH_DETAIL,
+        )
+        tapCases.forEach { (input, expected) ->
+            assertEquals(expected, RustSpacesContractHelpers.resolveActivityFeedTap(input))
+            assertEquals(expected, RustSpacesContractHelpers.resolveActivityFeedTapKotlinFallback(input))
+        }
+
+        // 2. resolveActivityOpenTarget: Kotlin fallback matches Rust 1-to-1 across all cases
+        val openCases = listOf(
+            // Native Document beats comment deep-link even when Spaces is OFF
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = true,
+                hasMatchedChatRoom = false,
+                hasCommentDeepLink = true,
+                hasSpaceTarget = true,
+                hasHttpUrl = true,
+                experimentalSpacesEnabled = false,
+                supportsStandaloneCommentSheet = false,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_DOCUMENT,
+            // Matched Chat room beats comment deep-link even when Spaces is OFF & standalone sheet supported
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = false,
+                hasMatchedChatRoom = true,
+                hasCommentDeepLink = true,
+                hasSpaceTarget = false,
+                hasHttpUrl = true,
+                experimentalSpacesEnabled = false,
+                supportsStandaloneCommentSheet = true,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_CHAT_ROOM,
+            // Comment deep-link when Spaces OFF & no standalone sheet -> OPEN_BROWSER
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = false,
+                hasMatchedChatRoom = false,
+                hasCommentDeepLink = true,
+                hasSpaceTarget = true,
+                hasHttpUrl = true,
+                experimentalSpacesEnabled = false,
+                supportsStandaloneCommentSheet = false,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_BROWSER,
+            // Comment deep-link when Spaces OFF & Android standalone sheet supported -> OPEN_COMMENT_DEEP_LINK
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = false,
+                hasMatchedChatRoom = false,
+                hasCommentDeepLink = true,
+                hasSpaceTarget = true,
+                hasHttpUrl = true,
+                experimentalSpacesEnabled = false,
+                supportsStandaloneCommentSheet = true,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_COMMENT_DEEP_LINK,
+            // Space target only: OPEN_SPACE when Spaces ON, OPEN_BROWSER when Spaces OFF
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = false,
+                hasMatchedChatRoom = false,
+                hasCommentDeepLink = false,
+                hasSpaceTarget = true,
+                hasHttpUrl = true,
+                experimentalSpacesEnabled = true,
+                supportsStandaloneCommentSheet = true,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_SPACE,
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = false,
+                hasMatchedChatRoom = false,
+                hasCommentDeepLink = false,
+                hasSpaceTarget = true,
+                hasHttpUrl = true,
+                experimentalSpacesEnabled = false,
+                supportsStandaloneCommentSheet = true,
+                forceBrowser = false,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_BROWSER,
+            // forceBrowser overrides native targets when HTTP(S) URL exists, else NONE
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = true,
+                hasMatchedChatRoom = true,
+                hasCommentDeepLink = true,
+                hasSpaceTarget = true,
+                hasHttpUrl = true,
+                experimentalSpacesEnabled = true,
+                supportsStandaloneCommentSheet = true,
+                forceBrowser = true,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_BROWSER,
+            uniffi.alkemio_ffi.FfiActivityOpenTargetInput(
+                hasNativeDocumentTarget = true,
+                hasMatchedChatRoom = true,
+                hasCommentDeepLink = true,
+                hasSpaceTarget = true,
+                hasHttpUrl = false,
+                experimentalSpacesEnabled = true,
+                supportsStandaloneCommentSheet = true,
+                forceBrowser = true,
+            ) to uniffi.alkemio_ffi.FfiActivityOpenTargetAction.NONE,
+        )
+        openCases.forEach { (input, expected) ->
+            assertEquals(expected, RustSpacesContractHelpers.resolveActivityOpenTarget(input))
+            assertEquals(expected, RustSpacesContractHelpers.resolveActivityOpenTargetKotlinFallback(input))
+        }
+
+        // 3. dispatchNotificationOpenTarget prioritizes OPEN_CHAT_ROOM strictly BEFORE OPEN_COMMENT_DEEP_LINK
+        val dualChatAndCommentItem = uniffi.alkemio_ffi.FfiAlkemioNotificationItem(
+            id = "notif-dual-chat-comment",
+            category = "chat",
+            kind = "mention",
+            title = "Product Design",
+            body = "Mentioned you in chat",
+            actorName = "Alex Rivera",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "AR",
+            actorAvatarColorIndex = 1u.toUByte(),
+            isRead = false,
+            createdAtMs = 1_776_000_000_000L,
+            browserUrl = "https://example.org/rooms/room-design",
+            documentTarget = uniffi.alkemio_ffi.FfiNotificationDocumentTarget(
+                id = "doc-other",
+                kind = uniffi.alkemio_ffi.DocumentKind.OTHER,
+                title = "External Link",
+                url = "javascript:alert(1)",
+            ),
+            targetRoomId = "room-comment-fallback",
+            targetMessageId = "msg-123",
+            targetSpaceId = "space-climate-lab",
+            targetSpaceName = "Climate Lab",
+            briefingSection = uniffi.alkemio_ffi.FfiActivityBriefingSection.NEEDS_YOU,
+        )
+        // DocumentKind.OTHER is NOT a native document target, and javascript: URL is rejected in favor of browserUrl
+        assertFalse(hasNativeDocumentTarget(dualChatAndCommentItem))
+        assertEquals("https://example.org/rooms/room-design", safeActivityFallbackUrl(dualChatAndCommentItem))
+
+        val invoked = mutableListOf<String>()
+        val actionWithChat = dispatchNotificationOpenTarget(
+            item = dualChatAndCommentItem,
+            matchedChatRoomId = "room-design",
+            experimentalSpacesEnabled = false,
+            forceBrowser = false,
+            onOpenDocument = { invoked.add("doc:${it.id}") },
+            onOpenChatRoom = { roomId, notifId -> invoked.add("chat:$roomId:$notifId") },
+            onOpenCommentDeepLink = { roomId, msgId, _, _ -> invoked.add("comment:$roomId:$msgId") },
+            onOpenSpace = { spaceId, _, _, _ -> invoked.add("space:$spaceId") },
+            onOpenBrowser = { url, forced -> invoked.add("browser:$forced:$url") },
+        )
+        assertEquals(uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_CHAT_ROOM, actionWithChat)
+        assertEquals(listOf("chat:room-design:notif-dual-chat-comment"), invoked)
+
+        // Without matched chat room, Android's supportsStandaloneCommentSheet = true opens in-app Discussion
+        invoked.clear()
+        val actionCommentOnly = dispatchNotificationOpenTarget(
+            item = dualChatAndCommentItem,
+            matchedChatRoomId = null,
+            experimentalSpacesEnabled = false,
+            forceBrowser = false,
+            onOpenDocument = { invoked.add("doc:${it.id}") },
+            onOpenChatRoom = { roomId, _ -> invoked.add("chat:$roomId") },
+            onOpenCommentDeepLink = { roomId, msgId, _, _ -> invoked.add("comment:$roomId:$msgId") },
+            onOpenSpace = { spaceId, _, _, _ -> invoked.add("space:$spaceId") },
+            onOpenBrowser = { url, forced -> invoked.add("browser:$forced:$url") },
+        )
+        assertEquals(uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_COMMENT_DEEP_LINK, actionCommentOnly)
+        assertEquals(listOf("comment:room-comment-fallback:msg-123"), invoked)
+
+        // Space-only target with Spaces OFF -> OPEN_BROWSER; with Spaces ON -> OPEN_SPACE
+        val spaceOnlyItem = dualChatAndCommentItem.copy(
+            id = "notif-space-only",
+            documentTarget = null,
+            targetRoomId = null,
+            targetMessageId = null,
+        )
+        invoked.clear()
+        val actionSpacesOff = dispatchNotificationOpenTarget(
+            item = spaceOnlyItem,
+            matchedChatRoomId = null,
+            experimentalSpacesEnabled = false,
+            forceBrowser = false,
+            onOpenDocument = { invoked.add("doc:${it.id}") },
+            onOpenChatRoom = { roomId, _ -> invoked.add("chat:$roomId") },
+            onOpenCommentDeepLink = { _, _, _, _ -> invoked.add("comment") },
+            onOpenSpace = { spaceId, _, _, _ -> invoked.add("space:$spaceId") },
+            onOpenBrowser = { url, forced -> invoked.add("browser:$forced:$url") },
+        )
+        assertEquals(uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_BROWSER, actionSpacesOff)
+        assertEquals(listOf("browser:false:https://example.org/rooms/room-design"), invoked)
+
+        invoked.clear()
+        val actionSpacesOn = dispatchNotificationOpenTarget(
+            item = spaceOnlyItem,
+            matchedChatRoomId = null,
+            experimentalSpacesEnabled = true,
+            forceBrowser = false,
+            onOpenDocument = { invoked.add("doc:${it.id}") },
+            onOpenChatRoom = { roomId, _ -> invoked.add("chat:$roomId") },
+            onOpenCommentDeepLink = { _, _, _, _ -> invoked.add("comment") },
+            onOpenSpace = { spaceId, _, _, _ -> invoked.add("space:$spaceId") },
+            onOpenBrowser = { url, forced -> invoked.add("browser:$forced:$url") },
+        )
+        assertEquals(uniffi.alkemio_ffi.FfiActivityOpenTargetAction.OPEN_SPACE, actionSpacesOn)
+        assertEquals(listOf("space:space-climate-lab"), invoked)
+    }
 }
