@@ -376,8 +376,6 @@ public:
                         const QString &postId,
                         const QString &forumId,
                         std::function<void(BackendResult<Unit>)> cb) override;
-    void startSpaceLiveEvents() override;
-    void stopSpaceLiveEvents() override;
 
     /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
     void shutdownSync();
@@ -405,7 +403,6 @@ private:
     std::shared_ptr<ClientInstance> m_client;
     std::atomic<bool> m_shuttingDown{false};
     std::atomic<bool> m_stopEventPump{false};
-    std::atomic<bool> m_stopSpaceLivePump{true};
     std::unique_ptr<QThread> m_eventThread;
     std::unique_ptr<QThread> m_docEventThread;
     std::unique_ptr<QThread> m_spaceLiveEventThread;

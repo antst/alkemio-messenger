@@ -517,7 +517,6 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_lastLiveForumId.clear();
                         if (m_backend) {
                             m_backend->setLiveContext(QString(), QString(), QString(), [](BackendResult<Unit>) {});
-                            m_backend->stopSpaceLiveEvents();
                         }
                         emit spaceDraftsChanged();
                         emit postComposerChanged();
@@ -630,7 +629,6 @@ AlkemioController::~AlkemioController() {
     m_spaceLiveUpdatedTimer.stop();
     if (m_backend) {
         m_backend->setLiveContext(QString(), QString(), QString(), [](BackendResult<Unit>) {});
-        m_backend->stopSpaceLiveEvents();
     }
     releaseAllRoomInterests();
     closeAllDocumentWindows();
@@ -1938,11 +1936,11 @@ void AlkemioController::updatePreference(const QString &key, const QVariant &val
     m_preferences = next;
     emit preferencesChanged();
     updateAppBadge();
-    if (wasSpacesEnabled != next.experimentalSpacesEnabled) {
-        applyExperimentalSpacesTransition(wasSpacesEnabled, next.experimentalSpacesEnabled);
-    }
 
     flushPendingPreferencesWrite();
+    if (wasSpacesEnabled != m_preferences.experimentalSpacesEnabled) {
+        applyExperimentalSpacesTransition(wasSpacesEnabled, m_preferences.experimentalSpacesEnabled);
+    }
 }
 
 void AlkemioController::flushPendingPreferencesWrite() {
@@ -1968,10 +1966,14 @@ void AlkemioController::flushPendingPreferencesWrite() {
         }
         if (!res.isOk()) {
             self->showErrorToast(*res.error);
+            if (seq == self->m_prefsWriteSeq && self->m_backend) {
+                self->applyLoadedPreferences(self->m_backend->appPreferences());
+            }
             return;
         }
         if (seq == self->m_prefsWriteSeq) {
             self->applyLoadedPreferences(*res.value);
+            self->syncSpaceLiveContext();
         }
     });
 }
@@ -2880,23 +2882,19 @@ void AlkemioController::applyExperimentalSpacesTransition(bool wasEnabled, bool 
             refreshPlatformForum();
             refreshSpaceDrafts();
             refreshActivityOpenPolls();
-            if (m_backend) {
-                m_backend->startSpaceLiveEvents();
-            }
             syncSpaceLiveContext();
         }
         return;
     }
 
-    // Toggled true -> false: immediately tear down all active Space surfaces, live events & forum.
+    // Toggled true -> false: immediately tear down Space Lens docked Memo, Space Workbench
+    // Discussion, dialogs, Forum & Space live context (pop-out PDF/WOPI/Memo document windows
+    // and their own Discussions remain untouched; live Activity bell WS keeps running!).
     closeDockedMemo();
     closeSpaceDiscussion();
     closePostComposer();
     closeSpaceSearch();
     closeSpaceApplyDialog();
-    if (m_backend) {
-        m_backend->stopSpaceLiveEvents();
-    }
     clearSpaceLens();
     closePlatformForum();
     if (m_activeNavSection == QLatin1String("spaces")) {
@@ -3009,13 +3007,12 @@ void AlkemioController::refreshRoomsAndSelection() {
         refreshActivityOpenPolls();
         refreshPlatformForum();
         refreshSpaceDrafts();
-        m_backend->startSpaceLiveEvents();
         syncSpaceLiveContext();
     } else {
-        m_backend->stopSpaceLiveEvents();
         if (m_activeNavSection == QLatin1String("spaces")) {
             setActiveNavSection(QStringLiteral("chats"));
         }
+        syncSpaceLiveContext();
     }
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
@@ -9119,16 +9116,18 @@ void AlkemioController::flashSpaceLiveUpdatedBanner() {
 }
 
 void AlkemioController::handleSpaceLiveEvent(const QString &eventJson, bool refreshAll) {
-    if (m_authState != QLatin1String("ready") || !m_preferences.experimentalSpacesEnabled) {
+    if (m_authState != QLatin1String("ready")) {
         return;
     }
     if (refreshAll) {
         refreshNotificationsFeed(false);
-        if (m_forumActive) {
-            refreshPlatformForum();
-        } else if (!m_activeSpaceLensId.isEmpty()) {
-            fetchActiveSpacePosts(false);
-            fetchActiveSpaceActivity();
+        if (m_preferences.experimentalSpacesEnabled) {
+            if (m_forumActive) {
+                refreshPlatformForum();
+            } else if (!m_activeSpaceLensId.isEmpty()) {
+                fetchActiveSpacePosts(false);
+                fetchActiveSpaceActivity();
+            }
         }
         return;
     }
@@ -9138,11 +9137,17 @@ void AlkemioController::handleSpaceLiveEvent(const QString &eventJson, bool refr
     }
     const QVariantMap ev = doc.object().toVariantMap();
     const QString kind = ev.value(QStringLiteral("kind")).toString();
+    // Always process live Activity unread count changes even when Experimental Spaces is OFF!
     if (kind == QLatin1String("notifications_unread_count_changed")) {
         m_notifications.setUnreadCount(ev.value(QStringLiteral("count")).toInt());
         refreshNotificationsFeed(false);
         emit activityBadgeChanged();
-    } else if (kind == QLatin1String("space_activity_created")) {
+        return;
+    }
+    if (!m_preferences.experimentalSpacesEnabled) {
+        return;
+    }
+    if (kind == QLatin1String("space_activity_created")) {
         const QString sid = ev.value(QStringLiteral("space_id")).toString();
         if (!sid.isEmpty() && sid == m_activeSpaceLensId) {
             const QVariantMap act = ev.value(QStringLiteral("activity")).toMap();

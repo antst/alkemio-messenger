@@ -2813,6 +2813,12 @@ void MockAlkemioBackend::setRoomArchived(const QString &roomId,
 
 void MockAlkemioBackend::updateAppPreferences(const AppPreferencesDto &prefs,
                                               std::function<void(BackendResult<AppPreferencesDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<AppPreferencesDto>::err(err));
+        return;
+    }
     m_preferences = prefs;
     emit appPreferencesChanged(m_preferences);
     cb(BackendResult<AppPreferencesDto>::ok(m_preferences));

@@ -303,13 +303,8 @@ public:
                         const QString &postId,
                         const QString &forumId,
                         std::function<void(BackendResult<Unit>)> cb) override;
-    void startSpaceLiveEvents() override { m_spaceLiveEventsRunning = true; ++m_startSpaceLiveCalls; }
-    void stopSpaceLiveEvents() override { m_spaceLiveEventsRunning = false; ++m_stopSpaceLiveCalls; }
 
     // WP-M7-2 & Experimental Spaces test inspection helpers
-    bool spaceLiveEventsRunning() const { return m_spaceLiveEventsRunning; }
-    int startSpaceLiveCallCount() const { return m_startSpaceLiveCalls; }
-    int stopSpaceLiveCallCount() const { return m_stopSpaceLiveCalls; }
     int listMySpacesCallCount() const { return m_listMySpacesCalls; }
     int platformForumCallCount() const { return m_platformForumCalls; }
     QString lastSubmittedApplicationSpaceId() const { return m_lastApplicationSpaceId; }
@@ -438,9 +433,6 @@ private:
     QString m_lastLiveContextPostId;
     QString m_lastLiveContextForumId;
     QString m_lastSearchQueryJson;
-    bool m_spaceLiveEventsRunning = false;
-    int m_startSpaceLiveCalls = 0;
-    int m_stopSpaceLiveCalls = 0;
     int m_listMySpacesCalls = 0;
     int m_platformForumCalls = 0;
 };

@@ -6985,13 +6985,29 @@ private slots:
         ctrl.setPersistLayoutEnabled(false);
         ctrl.bootstrap();
 
-        // 1. Default OFF on startup: zero Spaces/Forum/Live calls!
+        // 1. Default OFF on startup: zero Spaces/Forum calls, while live Activity bell WS still works!
         QCOMPARE(ctrl.experimentalSpacesEnabled(), false);
         QCOMPARE(ctrl.preferencesMap().value(QStringLiteral("experimentalSpacesEnabled")).toBool(), false);
         QCOMPARE(mock->listMySpacesCallCount(), 0);
         QCOMPARE(mock->platformForumCallCount(), 0);
-        QCOMPARE(mock->startSpaceLiveCallCount(), 0);
-        QCOMPARE(mock->spaceLiveEventsRunning(), false);
+
+        // Live `notifications_unread_count_changed` MUST still update Activity badge & refresh feed when Spaces is OFF!
+        QSignalSpy badgeSpy(&ctrl, &AlkemioController::activityBadgeChanged);
+        int observedLiveUnread = -1;
+        QObject::connect(ctrl.notifications(), &NotificationFeedModel::unreadCountChanged, &ctrl,
+                         [&]() {
+                             if (ctrl.notifications()->unreadCount() == 7) {
+                                 observedLiveUnread = 7;
+                             }
+                         });
+        mock->emitMockSpaceLiveEvent(
+            QStringLiteral(R"({"kind":"notifications_unread_count_changed","count":7})"));
+        QVERIFY(badgeSpy.count() >= 1);
+        QCOMPARE(observedLiveUnread, 7);
+        // Space-specific live events MUST be ignored while Spaces is OFF
+        mock->emitMockSpaceLiveEvent(
+            QStringLiteral(R"({"kind":"post_changed","post":{"id":"post-coastal-callout","title":"Ignored"}})"));
+        QCOMPARE(ctrl.spaceLiveUpdatedVisible(), false);
 
         // 2. Gating when OFF: Spaces navigation & Forum are no-ops; Space/Post links open in browser;
         //    Chat & Document links continue working natively!
@@ -7030,12 +7046,17 @@ private slots:
         QCOMPARE(ctrl.activeSpaceLensId(), QString());
         QVERIFY(platformPtr->lastOpenedUrl.isValid());
 
-        // 3. Toggle false -> true: immediately refreshes Spaces, Forum, drafts, and starts live events
+        // 3. Failed preference save rolls back `experimentalSpacesEnabled` cleanly via transition helper!
+        mock->setNextError(BackendError{ErrorKind::Storage, QStringLiteral("disk full"), 0});
+        ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
+        QCOMPARE(ctrl.experimentalSpacesEnabled(), false);
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+
+        // 4. Toggle false -> true: immediately refreshes Spaces, Forum, drafts, and enables live context
         ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), true);
         QCOMPARE(ctrl.experimentalSpacesEnabled(), true);
         QVERIFY(mock->listMySpacesCallCount() >= 1);
         QVERIFY(mock->platformForumCallCount() >= 1);
-        QCOMPARE(mock->spaceLiveEventsRunning(), true);
         QVERIFY(!ctrl.mySpaces().isEmpty());
 
         // Saving an unrelated preference preserves experimentalSpacesEnabled == true
@@ -7044,7 +7065,18 @@ private slots:
         QCOMPARE(mock->appPreferences().experimentalSpacesEnabled, true);
         QCOMPARE(mock->appPreferences().showLinkPreviews, false);
 
-        // Enter Space, dock a Memo, open Discussion, then toggle true -> false
+        // Open a pop-out PDF document + its own Discussion alongside Space docked Memo & Space Discussion
+        ctrl.openPdfDocument(QStringLiteral("doc-pdf-brief"),
+                             QStringLiteral("Coastal Adaptation Grant Brief.pdf"),
+                             QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief"),
+                             QStringLiteral("room-doc-pdf-brief"));
+        auto *pdfDoc = qobject_cast<PdfDocumentController *>(ctrl.documentController(QStringLiteral("doc-pdf-brief")));
+        QVERIFY(pdfDoc != nullptr);
+        QVERIFY(pdfDoc->discussion() != nullptr);
+        pdfDoc->discussion()->setVisible(true);
+        QCOMPARE(pdfDoc->discussion()->visible(), true);
+
+        // Enter Space, dock a Memo, open Space Discussion, then toggle true -> false
         ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
         QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
         QCOMPARE(ctrl.activeSpaceLensId(), QStringLiteral("space-coastal"));
@@ -7054,17 +7086,20 @@ private slots:
         ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"), QStringLiteral("Evaluation criteria"));
         QCOMPARE(ctrl.spaceDiscussionVisible(), true);
 
-        // 4. Toggle true -> false: closes docked Memo & Discussion, stops live events, clears Space lens,
-        //    closes Forum, and returns from "spaces" to "chats"!
+        // 5. Toggle true -> false: closes Space docked Memo & Space Discussion, clears Space lens,
+        //    closes Forum, returns to "chats", while keeping pop-out PDF & its Discussion open!
         ctrl.updatePreference(QStringLiteral("experimentalSpacesEnabled"), false);
         QCOMPARE(ctrl.experimentalSpacesEnabled(), false);
         QCOMPARE(ctrl.hasDockedMemo(), false);
         QCOMPARE(ctrl.spaceDiscussionVisible(), false);
-        QCOMPARE(mock->spaceLiveEventsRunning(), false);
         QCOMPARE(ctrl.activeSpaceLensId(), QString());
         QCOMPARE(ctrl.forumActive(), false);
         QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
         QCOMPARE(mock->lastLiveContextSpaceId(), QString());
+        // Pop-out PDF document & its attached Discussion remain untouched!
+        QVERIFY(ctrl.documentController(QStringLiteral("doc-pdf-brief")) != nullptr);
+        QCOMPARE(pdfDoc->discussion()->visible(), true);
+        ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
     }
 };
 
