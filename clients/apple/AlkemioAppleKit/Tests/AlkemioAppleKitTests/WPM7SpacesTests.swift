@@ -2314,7 +2314,7 @@ final class WPM7SpacesTests: XCTestCase {
     }
 
     @MainActor
-    func testSpacesRailRetapTogglesSidebarOnlySwitcherKeepingWorkOpen() {
+    func testSpacesRailRetapTogglesSidebarOnlySwitcherKeepingWorkOpen() async {
         let store = MessengerStore(dataDir: NSTemporaryDirectory())
         store.selectNavSection(.spaces)
         store.activeSpaceLensId = "space-1"
@@ -2337,6 +2337,16 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertTrue(store.isSpacesSectionActive)
         XCTAssertFalse(store.showSpaceSwitcherSidebar)
         XCTAssertEqual(store.activeSpaceLensId, "space-1")
+
+        // Exiting via the Space header `‹` chevron (`selectSpaceLens(nil)`) is a true exit:
+        // switching to Chats and back to Spaces stays on the All Spaces Switcher.
+        await store.selectSpaceLens(nil)
+        XCTAssertNil(store.activeSpaceLensId)
+        XCTAssertNil(store.selectedSpacePostId)
+        store.selectNavSection(.chats)
+        store.handleSpacesRailTap()
+        XCTAssertTrue(store.isSpacesSectionActive)
+        XCTAssertNil(store.activeSpaceLensId)
     }
 
     @MainActor

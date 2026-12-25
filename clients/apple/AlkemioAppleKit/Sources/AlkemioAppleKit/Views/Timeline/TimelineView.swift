@@ -79,6 +79,20 @@ public struct TimelineView: View {
     }
 
     public var body: some View {
+        timelineContent
+            .onChange(of: isSurfaceVisible) { _, visible in
+                if !visible {
+                    reactionPopoverTarget = nil
+                    emojiPickerTarget = nil
+                    readByPopoverTarget = nil
+                    hoveredRow = nil
+                    isPointerInHoverToolbar = false
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var timelineContent: some View {
         if let room = store.selectedRoom, !store.pendingUnreadOpenAwaitingRealSummary {
             VStack(spacing: 0) {
                 if showHeader {

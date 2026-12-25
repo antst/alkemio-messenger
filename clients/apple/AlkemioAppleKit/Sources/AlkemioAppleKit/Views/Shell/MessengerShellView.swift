@@ -275,8 +275,14 @@ public struct MessengerShellView: View {
                                 // are explicitly marked `isHidden`, resign first responder, and block
                                 // auto read-receipt acknowledgement via `isSurfaceVisible: false`.
                                 HStack(spacing: 0) {
-                                    sidebarForCurrentSection
-                                        .frame(width: sidebarWidth)
+                                    Group {
+                                        if store.selectedNavSection == .calendar {
+                                            sidebarForCurrentSection
+                                        } else {
+                                            ChatListView(store: store)
+                                        }
+                                    }
+                                    .frame(width: sidebarWidth)
 
                                     ClarityPaneResizeHandle(
                                         width: $sidebarWidth,
@@ -301,6 +307,7 @@ public struct MessengerShellView: View {
                                 }
                                 .opacity(isChatsVisible ? 1 : 0)
                                 .allowsHitTesting(isChatsVisible)
+                                .disabled(!isChatsVisible)
                                 .accessibilityHidden(!isChatsVisible)
                                 .environment(\.alkemioSurfaceVisible, isChatsVisible)
 

@@ -4806,6 +4806,7 @@ public final class MessengerStore {
     public func maybeMarkOpenThreadRead(roomId: String, rootId: String) {
         guard isForegroundActive,
               !isActivitySectionActive,
+              !isSpacesSectionActive,
               callSurfaceMode != .stage,
               let client,
               selectedRoomId == roomId,
@@ -8075,9 +8076,11 @@ public final class MessengerStore {
         guard !unreadIds.isEmpty else { return }
         let previousUnread = alkemioNotificationsUnreadCount
         let unreadIdSet = Set(unreadIds)
-        for idx in alkemioNotifications.indices where unreadIdSet.contains(alkemioNotifications[idx].id) {
-            alkemioNotifications[idx].isRead = true
+        var updated = alkemioNotifications
+        for idx in updated.indices where unreadIdSet.contains(updated[idx].id) {
+            updated[idx].isRead = true
         }
+        alkemioNotifications = updated
         alkemioNotificationsUnreadCount = previousUnread > UInt32(unreadIds.count)
             ? previousUnread - UInt32(unreadIds.count)
             : 0
@@ -8100,9 +8103,11 @@ public final class MessengerStore {
             }
         } catch {
             if sessionEpoch == capturedSession {
-                for idx in alkemioNotifications.indices where unreadIdSet.contains(alkemioNotifications[idx].id) {
-                    alkemioNotifications[idx].isRead = false
+                var rolledBack = alkemioNotifications
+                for idx in rolledBack.indices where unreadIdSet.contains(rolledBack[idx].id) {
+                    rolledBack[idx].isRead = false
                 }
+                alkemioNotifications = rolledBack
                 alkemioNotificationsUnreadCount = previousUnread
                 errorBanner = describeError(error)
             }
@@ -8115,9 +8120,11 @@ public final class MessengerStore {
         guard !unreadIds.isEmpty else { return }
         let previousUnread = alkemioNotificationsUnreadCount
         let unreadIdSet = Set(unreadIds)
-        for idx in alkemioNotifications.indices {
-            alkemioNotifications[idx].isRead = true
+        var updated = alkemioNotifications
+        for idx in updated.indices {
+            updated[idx].isRead = true
         }
+        alkemioNotifications = updated
         alkemioNotificationsUnreadCount = 0
         let capturedSession = sessionEpoch
         let clientBox = ClientBox(client)
@@ -8138,9 +8145,11 @@ public final class MessengerStore {
             }
         } catch {
             if sessionEpoch == capturedSession {
-                for idx in alkemioNotifications.indices where unreadIdSet.contains(alkemioNotifications[idx].id) {
-                    alkemioNotifications[idx].isRead = false
+                var rolledBack = alkemioNotifications
+                for idx in rolledBack.indices where unreadIdSet.contains(rolledBack[idx].id) {
+                    rolledBack[idx].isRead = false
                 }
+                alkemioNotifications = rolledBack
                 alkemioNotificationsUnreadCount = previousUnread
                 errorBanner = describeError(error)
             }
