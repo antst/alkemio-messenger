@@ -22,6 +22,15 @@ public enum SpaceWorkingScope: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Queued replacement iOS `.fullScreenCover` target presented immediately upon the prior cover's
+/// `onDismiss` callback (event-driven, zero sleep/race).
+public enum PendingMobileDocumentCover: Equatable, Sendable {
+    case memo(String)
+    case whiteboard(String)
+    case wopi(String)
+    case pdf(String)
+}
+
 /// Compact single-line Return Strip target when drilled deep from a conversation or post.
 public struct SpaceReturnTarget: Equatable, Sendable {
     public let title: String

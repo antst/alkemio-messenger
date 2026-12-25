@@ -31,10 +31,16 @@ public struct MessengerShellView: View {
     }
 
     private let fixedCallElapsedSeconds: UInt64?
+    private let initialExpandedActivityGroupIds: Set<String>
 
-    public init(store: MessengerStore, fixedCallElapsedSeconds: UInt64? = nil) {
+    public init(
+        store: MessengerStore,
+        fixedCallElapsedSeconds: UInt64? = nil,
+        initialExpandedActivityGroupIds: Set<String> = []
+    ) {
         self.store = store
         self.fixedCallElapsedSeconds = fixedCallElapsedSeconds
+        self.initialExpandedActivityGroupIds = initialExpandedActivityGroupIds
     }
 
     #if os(macOS)
@@ -243,7 +249,8 @@ public struct MessengerShellView: View {
                         AlkemioNotificationsFeedView(
                             store: store,
                             showCloseButton: false,
-                            isCompactPhone: false
+                            isCompactPhone: false,
+                            initialExpandedGroupIds: initialExpandedActivityGroupIds
                         )
                         .frame(width: sidebarWidth)
 

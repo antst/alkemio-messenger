@@ -135,10 +135,7 @@ public struct SpaceWorkingListView: View {
 
     private func returnStrip(_ target: SpaceReturnTarget) -> some View {
         Button {
-            store.spaceReturnTarget = nil
-            if target.title == ClarityStrings.navActivity {
-                store.selectNavSection(.activity)
-            }
+            store.triggerSpaceReturnStrip()
         } label: {
             HStack(spacing: 6) {
                 ClarityIconView(.actionChevronLeft, size: 12, lineWidth: 2.0)

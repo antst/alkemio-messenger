@@ -244,7 +244,10 @@ public struct AlkemioNotificationsFeedView: View {
                 respondedRequestIds: store.respondedRequestIds,
                 votedPollPostIds: store.votedPollPostIds
             )
-            let itemsById = Dictionary(uniqueKeysWithValues: displayedItems.map { ($0.id, $0) })
+            let itemsById = Dictionary(
+                displayedItems.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     if !briefing.needsYouGroups.isEmpty {
@@ -562,18 +565,20 @@ public struct AlkemioNotificationsFeedView: View {
         itemsById: [String: FfiAlkemioNotificationItem]
     ) -> some View {
         let groupItems = group.itemIds.compactMap { itemsById[$0] }
+        let primaryItem = itemsById[group.primaryItemId] ?? groupItems.first
         if !group.isGrouped || groupItems.count < 2 {
-            if let item = groupItems.first ?? itemsById[group.primaryItemId] {
+            if let item = primaryItem {
                 notificationRow(item)
             }
         } else {
-            groupedNotificationCard(group: group, items: groupItems)
+            groupedNotificationCard(group: group, items: groupItems, primaryItem: primaryItem)
         }
     }
 
     private func groupedNotificationCard(
         group: FfiActivityBriefingGroup,
-        items: [FfiAlkemioNotificationItem]
+        items: [FfiAlkemioNotificationItem],
+        primaryItem: FfiAlkemioNotificationItem?
     ) -> some View {
         let isExpanded = expandedGroupIds.contains(group.groupId)
         let hasUnread = group.unreadCount > 0
@@ -593,15 +598,15 @@ public struct AlkemioNotificationsFeedView: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
                     ZStack(alignment: .topLeading) {
-                        HStack(spacing: -8) {
+                        HStack(spacing: -4) {
                             ForEach(uniqueAvatars, id: \.id) { avatarItem in
                                 AvatarView(
                                     monogram: avatarItem.actorAvatarMonogram,
                                     colorIndex: avatarItem.actorAvatarColorIndex,
                                     avatarMxc: avatarItem.actorAvatarMxc,
-                                    size: 28,
+                                    size: 24,
                                     store: store
                                 )
                                 .overlay(
@@ -620,75 +625,86 @@ public struct AlkemioNotificationsFeedView: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(ActivityBriefingGroupFormatter.summary(for: group))
-                                .font(ClarityTokens.Typography.rowTitle.font.weight(hasUnread ? .semibold : .medium))
+                    Spacer(minLength: 4)
+
+                    Text(formatCompactTimestamp(group.latestCreatedAtMs))
+                        .font(ClarityTokens.Typography.badge.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .fixedSize()
+                }
+
+                Text(ActivityBriefingGroupFormatter.summary(for: group))
+                    .font(ClarityTokens.Typography.rowTitle.font.weight(hasUnread ? .semibold : .medium))
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+
+                if let latest = primaryItem ?? items.first, !latest.body.isEmpty {
+                    Text(latest.body)
+                        .font(ClarityTokens.Typography.secondary.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(ClarityTokens.Motion.fast) {
+                            if isExpanded {
+                                expandedGroupIds.remove(group.groupId)
+                            } else {
+                                expandedGroupIds.insert(group.groupId)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            ClarityIconView(
+                                isExpanded ? .actionChevronUp : .actionChevronDown,
+                                size: 11,
+                                lineWidth: 1.85
+                            )
+                            Text(
+                                isExpanded
+                                    ? ClarityStrings.activityGroupCollapse
+                                    : ClarityStrings.format(
+                                        ClarityStrings.activityGroupExpand,
+                                        ["count": "\(group.totalCount)"]
+                                    )
+                            )
+                            .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                        }
+                        .foregroundStyle(ClarityTokens.Colors.accentText)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 4)
+
+                    if !unreadIds.isEmpty {
+                        Button {
+                            Task { await store.markAlkemioNotificationsRead(ids: unreadIds) }
+                        } label: {
+                            Text(ClarityStrings.feedMarkRead)
+                                .font(ClarityTokens.Typography.badge.font.weight(.semibold))
                                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            Spacer(minLength: 4)
-                            Text(formatCompactTimestamp(group.latestCreatedAtMs))
-                                .font(ClarityTokens.Typography.badge.font)
-                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        }
-
-                        if let latest = items.first, !latest.body.isEmpty {
-                            Text(latest.body)
-                                .font(ClarityTokens.Typography.secondary.font)
-                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                 .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    ClarityTokens.Colors.surfaceCanvas,
+                                    in: Capsule(style: .circular)
+                                )
+                                .overlay(
+                                    Capsule(style: .circular)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                )
                         }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                withAnimation(ClarityTokens.Motion.fast) {
-                                    if isExpanded {
-                                        expandedGroupIds.remove(group.groupId)
-                                    } else {
-                                        expandedGroupIds.insert(group.groupId)
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    ClarityIconView(
-                                        isExpanded ? .actionChevronUp : .actionChevronDown,
-                                        size: 11,
-                                        lineWidth: 1.85
-                                    )
-                                    Text(
-                                        isExpanded
-                                            ? ClarityStrings.activityGroupCollapse
-                                            : ClarityStrings.format(
-                                                ClarityStrings.activityGroupExpand,
-                                                ["count": "\(group.totalCount)"]
-                                            )
-                                    )
-                                    .font(ClarityTokens.Typography.badge.font.weight(.semibold))
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                }
-                                .foregroundStyle(ClarityTokens.Colors.accentText)
-                            }
-                            .buttonStyle(.plain)
-
-                            if !unreadIds.isEmpty {
-                                Button {
-                                    Task { await store.markAlkemioNotificationsRead(ids: unreadIds) }
-                                } label: {
-                                    Text(ClarityStrings.feedMarkRead)
-                                        .font(ClarityTokens.Typography.badge.font.weight(.medium))
-                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.top, 2)
+                        .buttonStyle(.plain)
                     }
                 }
+                .padding(.top, 2)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -707,18 +723,24 @@ public struct AlkemioNotificationsFeedView: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
             .onTapGesture {
-                if let primary = items.first {
+                if let primary = primaryItem ?? items.first {
                     store.selectNotification(primary.id, startDwellTimer: true)
                 }
             }
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(items, id: \.id) { item in
-                        notificationRow(item)
+                HStack(alignment: .top, spacing: 8) {
+                    Rectangle()
+                        .fill(ClarityTokens.Colors.separator)
+                        .frame(width: 2)
+                        .padding(.vertical, 4)
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(items, id: \.id) { item in
+                            notificationRow(item)
+                        }
                     }
                 }
-                .padding(.leading, 14)
+                .padding(.leading, 8)
             }
         }
     }

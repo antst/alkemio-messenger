@@ -547,6 +547,11 @@ public final class MessengerStore {
     public var presentedIOSPdfDocId: String?
     /// Optional docked Memo split-view document ID inside the Space Workbench (`WP-M7-1d`, `⌘\`).
     public var dockedSpaceMemoId: String?
+    /// Active pop-out / full-screen Memo document IDs so docked and pop-out surfaces stay mutually
+    /// exclusive and closing one surface never tears down an active session owned by the other.
+    public var openPopoutMemoIds: Set<String> = []
+    /// Queued replacement iOS `.fullScreenCover` target flushed deterministically from `onDismiss`.
+    public var pendingMobileCover: PendingMobileDocumentCover?
     @ObservationIgnored public var onOpenPdfWindow: ((String) -> Void)?
     @ObservationIgnored public var onClosePdfWindow: ((String) -> Void)?
     /// Brings the main Alkemio macOS window forward when an in-app link is clicked inside a pop-out window.
@@ -7785,7 +7790,7 @@ public final class MessengerStore {
             cancelNotificationDwellTimer()
         }
         if section != .spaces {
-            closeDockedSpaceMemo(closeSession: true)
+            closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
             if spaceDiscussion != nil {
                 Task { @MainActor [weak self] in
                     await self?.closeSpaceDiscussion()
@@ -9164,11 +9169,24 @@ public final class MessengerStore {
     }
 
     public func closeMemoSession(documentId: String) {
+        openPopoutMemoIds.remove(documentId)
         if let session = openMemoSessions.removeValue(forKey: documentId) {
             session.closeWindowNow()
         }
         if activeMobileDocumentId == documentId {
             activeMobileDocumentId = nil
+        }
+    }
+
+    /// Closes a pop-out / full-screen Memo window, preserving the underlying Yjs session if the
+    /// same Memo is currently docked in the Space Workbench.
+    public func closePopoutMemo(documentId: String) {
+        openPopoutMemoIds.remove(documentId)
+        if activeMobileDocumentId == documentId {
+            activeMobileDocumentId = nil
+        }
+        if dockedSpaceMemoId != documentId {
+            closeMemoSession(documentId: documentId)
         }
     }
 
@@ -9238,13 +9256,16 @@ public final class MessengerStore {
         switch kind {
         case .memo:
             let dismissed = dismissActiveMobileDocumentCovers(keepingMemoId: id)
+            // Hand over cleanly from docked split-view without closing the live Yjs session.
+            if dockedSpaceMemoId == id {
+                dockedSpaceMemoId = nil
+            }
             _ = memoSession(for: id, fallbackTitle: title, fallbackUrl: fallbackUrl)
+            openPopoutMemoIds.insert(id)
             if let onOpenDocumentWindow {
                 onOpenDocumentWindow(id)
             } else {
-                presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
-                    self?.activeMobileDocumentId = id
-                }
+                presentMobileCoverAfterDismiss(didDismissPrevious: dismissed, cover: .memo(id))
             }
         case .whiteboard:
             let dismissed = dismissActiveMobileDocumentCovers(keepingBoardId: id)
@@ -9252,16 +9273,10 @@ public final class MessengerStore {
             if let onOpenWhiteboardWindow {
                 onOpenWhiteboardWindow(id)
             } else {
-                presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
-                    self?.activeMobileWhiteboardId = id
-                }
+                presentMobileCoverAfterDismiss(didDismissPrevious: dismissed, cover: .whiteboard(id))
             }
         case .officeText, .officeSheet, .officeSlides, .officeDrawing:
-            let dismissed = dismissActiveMobileDocumentCovers(keepingWopiId: id)
             Task { @MainActor [weak self] in
-                if dismissed {
-                    try? await Task.sleep(nanoseconds: 35_000_000)
-                }
                 await self?.openWopiDocument(
                     documentId: id,
                     webUrl: fallbackUrl,
@@ -9270,11 +9285,7 @@ public final class MessengerStore {
                 )
             }
         case .pdf:
-            let dismissed = dismissActiveMobileDocumentCovers(keepingPdfId: id)
             Task { @MainActor [weak self] in
-                if dismissed {
-                    try? await Task.sleep(nanoseconds: 35_000_000)
-                }
                 await self?.openPdfDocument(
                     documentId: id,
                     webUrl: fallbackUrl,

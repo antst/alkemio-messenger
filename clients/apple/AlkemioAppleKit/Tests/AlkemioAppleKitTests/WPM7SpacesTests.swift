@@ -1152,7 +1152,9 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertEqual(poppedOutMemoIds, ["doc-memo-dock"])
         XCTAssertNotNil(store.openMemoSessions["doc-memo-dock"], "Pop-out must preserve live Yjs session")
 
-        // Re-dock and verify Space switch tears down docked Memo cleanly
+        // Close pop-out, then re-dock and verify Space switch tears down docked Memo cleanly
+        store.closePopoutMemo(documentId: "doc-memo-dock")
+        XCTAssertNil(store.openMemoSessions["doc-memo-dock"])
         store.dockSpaceMemo(documentId: "doc-memo-dock", title: "Field Notes")
         await store.selectSpaceLens("space-2")
         XCTAssertNil(store.dockedSpaceMemoId, "Space switch must close docked Memo")
@@ -1252,13 +1254,12 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertTrue(didDismiss)
         XCTAssertNil(store.activeMobileDocumentId)
 
-        var presented = false
-        store.presentMobileCoverAfterDismiss(didDismissPrevious: true) {
-            presented = true
-        }
-        XCTAssertFalse(presented, "Replacement cover must wait for the next tick after dismissing previous cover")
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertTrue(presented, "Replacement cover must present on the next tick")
+        store.presentMobileCoverAfterDismiss(didDismissPrevious: true, cover: .whiteboard("board-b"))
+        XCTAssertNil(store.activeMobileWhiteboardId, "Replacement cover must queue until prior cover's onDismiss")
+        XCTAssertEqual(store.pendingMobileCover, .whiteboard("board-b"))
+        store.flushPendingMobileCoverIfNeeded()
+        XCTAssertEqual(store.activeMobileWhiteboardId, "board-b")
+        XCTAssertNil(store.pendingMobileCover)
     }
 
     // MARK: - Env-Gated Real NSWindow Visual QA Capture (`ALKEMIO_CAPTURE_WPM7_QA=1`)
@@ -1998,26 +1999,16 @@ final class WPM7SpacesTests: XCTestCase {
             filename: "02-activity-grouped-collapsed-dark.png"
         )
 
-        // 2. Grouped Activity Reply Cards — Expanded (Light & Dark)
-        let expandedFeed = HStack(spacing: 0) {
-            AlkemioNotificationsFeedView(
-                store: store,
-                showCloseButton: false,
-                initialExpandedGroupIds: groupedId.map { [$0] } ?? []
-            )
-            .frame(width: 340)
-            Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-            ActivityDetailCanvasView(store: store)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+        // 2. Grouped Activity Reply Cards — Expanded (Light & Dark, full 3-column shell matching 01/02)
+        let expandedIds: Set<String> = groupedId.map { [$0] } ?? []
         try await captureWindowPNG(
-            expandedFeed,
+            MessengerShellView(store: store, initialExpandedActivityGroupIds: expandedIds),
             size: desktopSize,
             appearance: .aqua,
             filename: "03-activity-grouped-expanded-light.png"
         )
         try await captureWindowPNG(
-            expandedFeed,
+            MessengerShellView(store: store, initialExpandedActivityGroupIds: expandedIds),
             size: desktopSize,
             appearance: .darkAqua,
             filename: "04-activity-grouped-expanded-dark.png"
@@ -2059,7 +2050,7 @@ final class WPM7SpacesTests: XCTestCase {
             revision: 3,
             segments: [.flow(flow: flow)],
             collaborators: [
-                Collaborator(clientId: 1, name: "Elena Novak", color: "#0B7285", selection: nil),
+                Collaborator(clientId: 1, name: "Elena Novak", color: "#E2673E", selection: nil),
                 Collaborator(clientId: 2, name: "Liam Brooks", color: "#6D28D9", selection: nil),
             ],
             canUndo: true,
@@ -2102,7 +2093,7 @@ final class WPM7SpacesTests: XCTestCase {
             infoHandler: { _ in memoInfo },
             renameHandler: { _, _ in },
             deleteHandler: { _ in },
-            identityProvider: { CollabIdentity(name: "Elena Novak", color: "#0B7285") }
+            identityProvider: { CollabIdentity(name: "Elena Novak", color: "#E2673E") }
         )
         store.openMemoSessions["doc-memo-qa"] = dockedSession
         store.dockedSpaceMemoId = "doc-memo-qa"
@@ -2121,6 +2112,161 @@ final class WPM7SpacesTests: XCTestCase {
         )
     }
     #endif
+
+    // MARK: - WP-M7-1d Round 2 Regression Tests
+
+    @MainActor
+    func testDockedMemoAndPopOutAreMutuallyExclusiveWithLiveHandover() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        var openedPopoutIds: [String] = []
+        store.onOpenDocumentWindow = { openedPopoutIds.append($0) }
+
+        store.dockSpaceMemo(documentId: "memo-handover", title: "Field Notes")
+        let session = store.openMemoSessions["memo-handover"]
+        XCTAssertEqual(store.dockedSpaceMemoId, "memo-handover")
+        XCTAssertNotNil(session)
+
+        // Opening the same Memo in a pop-out window hands over cleanly without closing the session.
+        store.openDocument(id: "memo-handover", kind: .memo)
+        XCTAssertNil(store.dockedSpaceMemoId)
+        XCTAssertTrue(store.openPopoutMemoIds.contains("memo-handover"))
+        XCTAssertEqual(openedPopoutIds, ["memo-handover"])
+        XCTAssertTrue(store.openMemoSessions["memo-handover"] === session)
+        XCTAssertFalse(session?.isClosed ?? true)
+
+        // Attempting to dock while already open in a pop-out focuses the pop-out instead of duplicating.
+        store.dockSpaceMemo(documentId: "memo-handover", title: "Field Notes")
+        XCTAssertNil(store.dockedSpaceMemoId)
+        XCTAssertEqual(openedPopoutIds, ["memo-handover", "memo-handover"])
+
+        // Closing the pop-out cleans up the session.
+        store.closePopoutMemo(documentId: "memo-handover")
+        XCTAssertFalse(store.openPopoutMemoIds.contains("memo-handover"))
+        XCTAssertNil(store.openMemoSessions["memo-handover"])
+    }
+
+    @MainActor
+    func testDockedMemoWithUnsavedEditsPromotesToPopOutOnSpaceOrSectionSwitch() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        var openedPopoutIds: [String] = []
+        store.onOpenDocumentWindow = { openedPopoutIds.append($0) }
+        store.selectNavSection(.spaces)
+        store.activeSpaceLensId = "space-1"
+
+        let unsavedStatus = CollabStatus(
+            phase: .live,
+            save: .saving,
+            banner: .editsNotSaved,
+            editable: true,
+            viewOnly: false,
+            hasUnsavedEdits: true,
+            users: 1
+        )
+        let session = MemoDocumentSession(
+            documentId: "memo-dirty",
+            initialStatus: unsavedStatus,
+            openHandler: { _, _, _ in throw FfiError.Unauthenticated(message: "unused") },
+            infoHandler: { _ in nil },
+            renameHandler: { _, _ in },
+            deleteHandler: { _ in },
+            identityProvider: { CollabIdentity(name: "Elena Novak", color: "#E2673E") }
+        )
+        XCTAssertTrue(session.requiresUnsavedCloseConfirmation)
+        store.openMemoSessions["memo-dirty"] = session
+        store.dockedSpaceMemoId = "memo-dirty"
+
+        // Switching section must promote to pop-out instead of silently closing and dropping edits!
+        store.selectNavSection(.chats)
+        XCTAssertNil(store.dockedSpaceMemoId)
+        XCTAssertEqual(openedPopoutIds, ["memo-dirty"])
+        XCTAssertTrue(store.openPopoutMemoIds.contains("memo-dirty"))
+        XCTAssertTrue(store.openMemoSessions["memo-dirty"] === session)
+        XCTAssertFalse(session.isClosed)
+    }
+
+    @MainActor
+    func testReturnStripShortcutIsScopedStrictlyToActiveSpaceLens() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.selectNavSection(.chats)
+        store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+
+        // In Chats, triggerSpaceReturnStrip MUST return false so Ctrl+Tab cycles chat folders!
+        XCTAssertFalse(store.triggerSpaceReturnStrip())
+        XCTAssertNotNil(store.spaceReturnTarget)
+        XCTAssertEqual(store.selectedNavSection, .chats)
+
+        // In Spaces Switcher (no activeSpaceLensId), triggerSpaceReturnStrip also returns false.
+        store.selectNavSection(.spaces)
+        store.activeSpaceLensId = nil
+        XCTAssertFalse(store.triggerSpaceReturnStrip())
+
+        // Inside an active Space Lens, triggerSpaceReturnStrip executes and clears the target.
+        store.activeSpaceLensId = "space-1"
+        XCTAssertTrue(store.triggerSpaceReturnStrip())
+        XCTAssertNil(store.spaceReturnTarget)
+        XCTAssertEqual(store.selectedNavSection, .activity)
+    }
+
+    @MainActor
+    func testPendingMobileCoverFlushesDeterministicallyOnDismiss() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        // Present Memo cover first.
+        store.presentMobileCoverAfterDismiss(didDismissPrevious: false, cover: .memo("memo-1"))
+        XCTAssertEqual(store.activeMobileDocumentId, "memo-1")
+        XCTAssertNil(store.pendingMobileCover)
+
+        // Dismiss Memo cover and queue PDF cover.
+        let didDismiss = store.dismissActiveMobileDocumentCovers(keepingPdfId: "pdf-2")
+        XCTAssertTrue(didDismiss)
+        XCTAssertNil(store.activeMobileDocumentId)
+        store.presentMobileCoverAfterDismiss(didDismissPrevious: didDismiss, cover: .pdf("pdf-2"))
+        XCTAssertNil(store.presentedIOSPdfDocId)
+        XCTAssertEqual(store.pendingMobileCover, .pdf("pdf-2"))
+
+        // SwiftUI `onDismiss` callback flushes immediately with zero sleep.
+        store.flushPendingMobileCoverIfNeeded()
+        XCTAssertNil(store.pendingMobileCover)
+        XCTAssertEqual(store.presentedIOSPdfDocId, "pdf-2")
+    }
+
+    @MainActor
+    func testDockingSpaceMemoClosesActiveSpaceDiscussion() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.spaceDiscussion = SpaceDiscussionContext(
+            roomId: "room-comments-1",
+            roomKind: .comments,
+            title: "Comments"
+        )
+        store.dockSpaceMemo(documentId: "memo-split", title: "Notes")
+        await Task.yield()
+        XCTAssertEqual(store.dockedSpaceMemoId, "memo-split")
+        XCTAssertNil(store.spaceDiscussion)
+    }
+
+    func testDuplicateNotificationIdsDoNotCrashBriefingLookup() {
+        let item1 = makeNotification(
+            id: "dup-1",
+            category: "COMMENT",
+            kind: "COMMENT_CREATED",
+            title: "First copy",
+            isRead: false,
+            postId: "post-1",
+            briefingSection: .moved
+        )
+        let item2 = makeNotification(
+            id: "dup-1",
+            category: "COMMENT",
+            kind: "COMMENT_CREATED",
+            title: "Duplicate copy",
+            isRead: false,
+            postId: "post-1",
+            briefingSection: .moved
+        )
+        let items = [item1, item2]
+        let itemsById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        XCTAssertEqual(itemsById.count, 1)
+        XCTAssertEqual(itemsById["dup-1"]?.title, "First copy")
+    }
 
     // MARK: - Helpers
 

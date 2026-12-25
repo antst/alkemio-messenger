@@ -326,7 +326,7 @@ struct AlkemioMacApp: App {
             if let documentId, !documentId.isEmpty {
                 MemoEditorWindowView(
                     session: store.memoSession(for: documentId),
-                    onClose: { store.closeMemoSession(documentId: documentId) }
+                    onClose: { store.closePopoutMemo(documentId: documentId) }
                 )
                 .frame(minWidth: 520, minHeight: 420)
                 .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))

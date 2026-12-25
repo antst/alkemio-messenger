@@ -119,7 +119,7 @@ public struct MemoEditorWindowView: View {
             }
         )
         #endif
-        .focusedSceneValue(\.activeMemoSession, session)
+        .focusedSceneValue(\.activeMemoSession, isDocked ? nil : session)
         .task(id: session.documentId) {
             session.ensureOpened()
         }
@@ -158,9 +158,12 @@ public struct MemoEditorWindowView: View {
         } message: {
             Text(ClarityStrings.docUnsavedBody)
         }
-        // Memo-scoped shortcuts (never clash with global main-window shortcuts)
+        // Memo-scoped shortcuts (only mounted for dedicated pop-out/full-screen windows so a
+        // docked Space Memo never hijacks main-window ⌘K, ⌘F, ⌘Z, ⌘B, ⌘I, ⌘U, or ⌘E).
         .background {
-            memoScopedShortcutTriggers
+            if !isDocked {
+                memoScopedShortcutTriggers
+            }
         }
     }
 
@@ -172,18 +175,20 @@ public struct MemoEditorWindowView: View {
     // MARK: - 52 pt Clarity Header
 
     private var memoHeader: some View {
-        HStack(spacing: ClarityTokens.Space.s12) {
+        HStack(spacing: isDocked ? ClarityTokens.Space.s8 : ClarityTokens.Space.s12) {
             #if os(iOS)
-            Button {
-                requestClose()
-            } label: {
-                ClarityIconView(.actionClose, size: 17, lineWidth: 1.9)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
+            if !isDocked {
+                Button {
+                    requestClose()
+                } label: {
+                    ClarityIconView(.actionClose, size: 17, lineWidth: 1.9)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close")
             #endif
 
             ClarityIconView(.docMemo, size: 18, lineWidth: 1.75)
@@ -214,15 +219,16 @@ public struct MemoEditorWindowView: View {
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .lineLimit(1)
             }
+            .layoutPriority(1)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
             // Presence stack
             if !session.snapshot.collaborators.isEmpty {
                 Button {
                     showPresencePopover.toggle()
                 } label: {
-                    HStack(spacing: -6) {
+                    HStack(spacing: -4) {
                         ForEach(Array(session.snapshot.collaborators.prefix(4)), id: \.clientId) { collab in
                             Circle()
                                 .fill(MemoFlowRenderer.color(fromHex: collab.color, isDark: colorScheme == .dark))
@@ -252,28 +258,19 @@ public struct MemoEditorWindowView: View {
 
             // Honest status pill
             statusPillView
+                .fixedSize()
 
-            if isDocked {
-                if let onPopOut {
-                    ClarityIconButton(
-                        icon: .docPopOut,
-                        size: 14,
-                        buttonSize: 28,
-                        helpText: ClarityStrings.spacesMemoPopout
-                    ) {
-                        onPopOut()
-                    }
+            if isDocked, let onPopOut {
+                Button(action: onPopOut) {
+                    Image(systemName: "arrow.up.forward.square")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
-                if let onClose {
-                    ClarityIconButton(
-                        icon: .actionClose,
-                        size: 13.5,
-                        buttonSize: 28,
-                        helpText: ClarityStrings.inspectorClose
-                    ) {
-                        onClose()
-                    }
-                }
+                .buttonStyle(.plain)
+                .help(ClarityStrings.spacesMemoPopout)
+                .accessibilityLabel(ClarityStrings.spacesMemoPopout)
             }
 
             // Floating format palette toggle
@@ -319,8 +316,19 @@ public struct MemoEditorWindowView: View {
             .popover(isPresented: $showOverflowMenu, arrowEdge: .bottom) {
                 overflowMenuPopover
             }
+
+            if isDocked && onClose != nil {
+                ClarityIconButton(
+                    icon: .actionClose,
+                    size: 13.5,
+                    buttonSize: 28,
+                    helpText: ClarityStrings.inspectorClose
+                ) {
+                    requestClose()
+                }
+            }
         }
-        .padding(.horizontal, ClarityTokens.Space.s16)
+        .padding(.horizontal, isDocked ? ClarityTokens.Space.s12 : ClarityTokens.Space.s16)
         .frame(height: ClarityTokens.Layout.headerHeight)
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
@@ -930,6 +938,9 @@ public struct MemoEditorWindowView: View {
 
     private func performClose() {
         onClose?()
+        // When docked inside the main Space Workbench, only close the split pane via `onClose`;
+        // never call `dismiss()` or `hostWindow?.close()` on the main window.
+        guard !isDocked else { return }
         #if os(macOS)
         // R3 #6: Actually close the pop-out NSWindow on "Discard & Close" and Delete instead of
         // leaving an empty window behind.

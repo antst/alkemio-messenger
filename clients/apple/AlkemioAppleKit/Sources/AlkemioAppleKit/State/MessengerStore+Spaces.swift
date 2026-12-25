@@ -57,21 +57,44 @@ extension MessengerStore {
         return didDismiss
     }
 
-    /// Sequences a replacement iOS `.fullScreenCover` presentation on the next tick when another
-    /// cover was just dismissed so SwiftUI never drops the replacement cover.
-    func presentMobileCoverAfterDismiss(
+    /// Presents a mobile `.fullScreenCover` immediately when no prior cover was dismissed, or queues
+    /// it in `pendingMobileCover` so the prior cover's real SwiftUI `onDismiss` callback presents it
+    /// deterministically (zero timer/sleep race).
+    public func presentMobileCoverAfterDismiss(
         didDismissPrevious: Bool,
-        present: @escaping @MainActor () -> Void
+        cover: PendingMobileDocumentCover
     ) {
-        guard didDismissPrevious else {
-            present()
-            return
+        if didDismissPrevious {
+            pendingMobileCover = cover
+        } else {
+            pendingMobileCover = nil
+            applyMobileCover(cover)
         }
-        let capturedSession = sessionEpoch
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 35_000_000)
-            guard let self, self.sessionEpoch == capturedSession else { return }
-            present()
+    }
+
+    /// Invoked from each iOS `.fullScreenCover`'s `onDismiss` callback to present any queued
+    /// replacement cover cleanly once the outgoing cover finishes dismissing.
+    public func flushPendingMobileCoverIfNeeded() {
+        guard activeMobileDocumentId == nil,
+              activeMobileWhiteboardId == nil,
+              presentedIOSWopiDocId == nil,
+              presentedIOSPdfDocId == nil,
+              let next = pendingMobileCover
+        else { return }
+        pendingMobileCover = nil
+        applyMobileCover(next)
+    }
+
+    private func applyMobileCover(_ cover: PendingMobileDocumentCover) {
+        switch cover {
+        case .memo(let id):
+            activeMobileDocumentId = id
+        case .whiteboard(let id):
+            activeMobileWhiteboardId = id
+        case .wopi(let id):
+            presentedIOSWopiDocId = id
+        case .pdf(let id):
+            presentedIOSPdfDocId = id
         }
     }
 
@@ -280,7 +303,7 @@ extension MessengerStore {
         let capturedSession = sessionEpoch
 
         // Release any active Space discussion / updates RoomInterest leases and docked Memo before switching lens.
-        closeDockedSpaceMemo(closeSession: true)
+        closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
         await closeSpaceDiscussion()
         guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
 
@@ -610,6 +633,12 @@ extension MessengerStore {
         let myEpoch = spaceDiscussionEpoch
         let capturedSession = sessionEpoch
 
+        // Keep docked Memo and Post Comments mutually exclusive so Column 3 never overflows
+        // on 820 pt macOS or iPad widths (promoting unsaved docked edits to pop-out safely).
+        if kind != .updates, dockedSpaceMemoId != nil {
+            closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
+        }
+
         var initialItems: [FfiTimelineItem] = []
         if let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) {
             initialItems = cached
@@ -822,9 +851,7 @@ extension MessengerStore {
             #if os(macOS)
             onOpenWopiWindow?(documentId)
             #else
-            presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
-                self?.presentedIOSWopiDocId = documentId
-            }
+            presentMobileCoverAfterDismiss(didDismissPrevious: dismissed, cover: .wopi(documentId))
             #endif
             // Clicking an already-open document brings the existing window forward without re-minting.
             if !forceReload && wopiSessionsByDocId[documentId] != nil {
@@ -1059,9 +1086,7 @@ extension MessengerStore {
         #if os(macOS)
         onOpenPdfWindow?(documentId)
         #else
-        presentMobileCoverAfterDismiss(didDismissPrevious: dismissed) { [weak self] in
-            self?.presentedIOSPdfDocId = documentId
-        }
+        presentMobileCoverAfterDismiss(didDismissPrevious: dismissed, cover: .pdf(documentId))
         #endif
         if !forceReload && pdfDocumentsByDocId[documentId] != nil {
             return
@@ -1314,7 +1339,9 @@ extension MessengerStore {
         pdfDiscussionEpochsByDocId.removeAll()
         pdfOpenEpochsByDocId.removeAll()
         presentedIOSPdfDocId = nil
-        closeDockedSpaceMemo(closeSession: true)
+        pendingMobileCover = nil
+        openPopoutMemoIds.removeAll()
+        closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: false)
     }
 
     // MARK: - Docked Memo Split View (`WP-M7-1d`, `⌘\`) & Spaces Keyboard Commands
@@ -1324,17 +1351,38 @@ extension MessengerStore {
         title: String? = nil,
         fallbackUrl: String? = nil
     ) {
+        // Mutually exclusive dock vs pop-out: if already open in a pop-out window, focus it
+        // instead of attaching a duplicate surface to the same MemoDocumentSession.
+        if openPopoutMemoIds.contains(documentId) {
+            onOpenDocumentWindow?(documentId)
+            return
+        }
         if let existing = dockedSpaceMemoId, existing != documentId {
-            closeMemoSession(documentId: existing)
+            closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
+        }
+        if spaceDiscussion != nil {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
         }
         _ = memoSession(for: documentId, fallbackTitle: title, fallbackUrl: fallbackUrl)
         dockedSpaceMemoId = documentId
     }
 
-    public func closeDockedSpaceMemo(closeSession: Bool = true) {
+    public func closeDockedSpaceMemo(
+        closeSession: Bool = true,
+        promoteIfUnsaved: Bool = false
+    ) {
         guard let docId = dockedSpaceMemoId else { return }
+        if promoteIfUnsaved,
+           let session = openMemoSessions[docId],
+           session.requiresUnsavedCloseConfirmation
+        {
+            popOutDockedSpaceMemo()
+            return
+        }
         dockedSpaceMemoId = nil
-        if closeSession {
+        if closeSession && !openPopoutMemoIds.contains(docId) {
             closeMemoSession(documentId: docId)
         }
     }
@@ -1347,11 +1395,11 @@ extension MessengerStore {
         openDocument(id: docId, kind: .memo)
     }
 
-    /// Toggles the docked Memo split pane (`⌘\`): closes if open, otherwise docks the active post's
-    /// Memo attachment if present.
+    /// Toggles the docked Memo split pane (`⌘\`): closes if open (promoting to pop-out if unsaved
+    /// edits exist), otherwise docks the active post's Memo attachment if present.
     public func toggleDockedSpaceMemo() {
         if dockedSpaceMemoId != nil {
-            closeDockedSpaceMemo(closeSession: true)
+            closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
             return
         }
         if let post = selectedSpacePost,
@@ -1377,10 +1425,13 @@ extension MessengerStore {
     }
 
     /// Context-routed `⌃Tab` (`spaces_return_strip` vs Chat folder cycling).
+    /// Scoped strictly to an active Space Lens so `⌃Tab` in Chats always cycles folders.
     /// Returns `true` if a Return strip action was triggered.
     @discardableResult
     public func triggerSpaceReturnStrip() -> Bool {
-        guard let target = spaceReturnTarget else { return false }
+        guard isSpacesSectionActive, activeSpaceLensId != nil, let target = spaceReturnTarget else {
+            return false
+        }
         spaceReturnTarget = nil
         if let roomId = target.roomId {
             selectNavSection(.chats)
@@ -1434,8 +1485,6 @@ extension MessengerStore {
             exitReviewMode()
         } else if activeSpaceLensId != nil {
             Task { await self.selectSpaceLens(nil) }
-        } else if spaceReturnTarget != nil {
-            _ = triggerSpaceReturnStrip()
         }
     }
 

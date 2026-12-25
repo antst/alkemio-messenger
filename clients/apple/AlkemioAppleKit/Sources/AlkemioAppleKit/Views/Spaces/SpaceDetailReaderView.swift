@@ -56,9 +56,9 @@ public struct SpaceDetailReaderView: View {
                     session: store.memoSession(for: dockedMemoId),
                     isDocked: true,
                     onPopOut: { store.popOutDockedSpaceMemo() },
-                    onClose: { store.closeDockedSpaceMemo(closeSession: true) }
+                    onClose: { store.closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: false) }
                 )
-                .frame(minWidth: 380, idealWidth: 460, maxHeight: .infinity)
+                .frame(minWidth: 320, idealWidth: 440, maxHeight: .infinity)
             }
 
             if !isCompactPhone,

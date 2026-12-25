@@ -97,6 +97,35 @@ public struct PdfDocumentWindowView: View {
                 headerBar
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
 
+                if let err = errorMessage, cachedPdf != nil {
+                    HStack(spacing: 8) {
+                        ClarityIconView(.statusAlert, size: 13.5, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.warning)
+                        Text(err)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(2)
+                        Spacer(minLength: 6)
+                        Button(ClarityStrings.officeReload) {
+                            Task { await store.reloadPdfDocument(documentId: documentId) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Button {
+                            store.pdfErrorByDocId[documentId] = nil
+                        } label: {
+                            ClarityIconView(.actionClose, size: 11, lineWidth: 1.9)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(ClarityStrings.inspectorClose)
+                    }
+                    .padding(.horizontal, ClarityTokens.Space.s16)
+                    .padding(.vertical, 6)
+                    .background(ClarityTokens.Colors.warning.opacity(0.14))
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                }
+
                 if let toast = saveToastMessage {
                     HStack(spacing: 8) {
                         ClarityIconView(.actionCheck, size: 13.5, lineWidth: 1.75)
