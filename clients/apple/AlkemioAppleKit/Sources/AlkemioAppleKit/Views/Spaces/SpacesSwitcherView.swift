@@ -33,6 +33,10 @@ public struct SpacesSwitcherView: View {
         filteredSpaces.filter { $0.isPinnedLocal }
     }
 
+    private var filteredOtherSpaces: [FfiSpaceSummary] {
+        filteredSpaces.filter { !$0.isPinnedLocal }
+    }
+
     private var filteredContinueWorking: [FfiContinueWorkingItem] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return store.continueWorkingItems }
@@ -172,9 +176,16 @@ public struct SpacesSwitcherView: View {
                         }
                     }
 
-                    if !filteredSpaces.isEmpty {
-                        sectionBlock(title: ClarityStrings.spacesAllMySpaces) {
-                            ForEach(filteredSpaces, id: \.id) { space in
+                    // Per SPACES-UX-CONCEPT.md §3.5: Do NOT duplicate pinned Spaces — show
+                    // `Other Spaces` when pins exist, `All my Spaces` only when there are no pins.
+                    let remainingSpaces = filteredPinned.isEmpty ? filteredSpaces : filteredOtherSpaces
+                    if !remainingSpaces.isEmpty {
+                        sectionBlock(
+                            title: filteredPinned.isEmpty
+                                ? ClarityStrings.spacesAllMySpaces
+                                : ClarityStrings.spacesOtherSpaces
+                        ) {
+                            ForEach(remainingSpaces, id: \.id) { space in
                                 spaceRow(space)
                             }
                         }

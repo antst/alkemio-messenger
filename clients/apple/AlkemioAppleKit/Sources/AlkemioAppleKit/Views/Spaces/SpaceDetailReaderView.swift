@@ -15,6 +15,7 @@ public struct SpaceDetailReaderView: View {
     @Bindable var store: MessengerStore
     @Environment(\.openURL) private var openURL
     private let isCompactPhone: Bool
+    private let windowWidthLogical: UInt32
     private let onBack: (() -> Void)?
 
     @State private var pollSelectionsByPostId: [String: SpacePollSelectionState] = [:]
@@ -23,51 +24,134 @@ public struct SpaceDetailReaderView: View {
     public init(
         store: MessengerStore,
         isCompactPhone: Bool = false,
+        windowWidthLogical: UInt32 = 1640,
         initialPollSelections: [String: [String]] = [:],
         onBack: (() -> Void)? = nil
     ) {
         self.store = store
         self.isCompactPhone = isCompactPhone
+        self.windowWidthLogical = windowWidthLogical
         self._pollSelectionsByPostId = State(
             initialValue: initialPollSelections.mapValues { SpacePollSelectionState(selectedOptionIds: $0) }
         )
         self.onBack = onBack
     }
 
-    public var body: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if store.reviewModePostId != nil {
-                    reviewModeCanvas
-                } else if let post = store.selectedSpacePost {
-                    postHeader(for: post)
-                    Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
-                    postReaderBody(for: post)
-                } else {
-                    emptySpaceCanvas
+    private var dockedLayoutMode: FfiDockedMemoLayoutMode? {
+        guard !isCompactPhone, store.dockedSpaceMemoId != nil else { return nil }
+        return resolveDockedMemoLayout(windowWidthLogical: windowWidthLogical)
+    }
+
+    private var isPostDiscussionOpen: Bool {
+        guard let d = store.spaceDiscussion, d.roomKind != .updates else { return false }
+        return true
+    }
+
+    private var activePostDiscussionCount: Int? {
+        if let d = store.spaceDiscussion, d.roomKind != .updates {
+            return d.items.count
+        }
+        return nil
+    }
+
+    private func toggleActivePostDiscussion() {
+        let targetPost = (store.reviewModePostId != nil ? store.selectedReviewResponse : nil) ?? store.selectedSpacePost
+        guard let post = targetPost, let room = post.room, post.commentsEnabled else { return }
+        if store.spaceDiscussion?.roomId == room.id {
+            Task { await store.closeSpaceDiscussion() }
+            showMobileDiscussionSheet = false
+        } else {
+            Task {
+                await store.openSpaceDiscussion(
+                    roomId: room.id,
+                    kind: room.kind,
+                    title: post.title,
+                    canSend: room.canCreateMessage
+                )
+                if isCompactPhone {
+                    showMobileDiscussionSheet = true
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(ClarityTokens.Colors.surfaceCanvas)
+        }
+    }
 
-            if !isCompactPhone, let dockedMemoId = store.dockedSpaceMemoId {
-                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-                MemoEditorWindowView(
-                    session: store.memoSession(for: dockedMemoId),
-                    isDocked: true,
-                    onPopOut: { store.popOutDockedSpaceMemo() },
-                    onClose: { store.closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: false) }
-                )
-                .frame(minWidth: 320, idealWidth: 440, maxHeight: .infinity)
+    public var body: some View {
+        let layoutMode = dockedLayoutMode
+        let usesReferenceStrip = (layoutMode == .referenceStripSideDiscussion || layoutMode == .referenceStripOverlayDrawer)
+        let usesOverlayDiscussion = (layoutMode == .referenceStripOverlayDrawer)
+
+        ZStack(alignment: .trailing) {
+            HStack(spacing: 0) {
+                if !usesReferenceStrip {
+                    VStack(spacing: 0) {
+                        if store.reviewModePostId != nil {
+                            reviewModeCanvas
+                        } else if let post = store.selectedSpacePost {
+                            postHeader(for: post)
+                            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                            postReaderBody(for: post)
+                        } else {
+                            emptySpaceCanvas
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(ClarityTokens.Colors.surfaceCanvas)
+                }
+
+                if !isCompactPhone, let dockedMemoId = store.dockedSpaceMemoId {
+                    if !usesReferenceStrip {
+                        Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                    }
+                    VStack(spacing: 0) {
+                        if usesReferenceStrip, let refPost = store.selectedSpacePost {
+                            dockedReferenceStrip(for: refPost)
+                            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                        }
+                        MemoEditorWindowView(
+                            session: store.memoSession(for: dockedMemoId),
+                            isDocked: true,
+                            discussionCount: activePostDiscussionCount,
+                            isDiscussionOpen: isPostDiscussionOpen,
+                            onToggleDiscussion: (store.selectedSpacePost?.room != nil && store.selectedSpacePost?.commentsEnabled == true)
+                                ? { toggleActivePostDiscussion() }
+                                : nil,
+                            onPopOut: { store.popOutDockedSpaceMemo() },
+                            onClose: { store.closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: false) }
+                        )
+                    }
+                    .frame(
+                        minWidth: usesReferenceStrip ? 420 : 340,
+                        idealWidth: usesReferenceStrip ? nil : 440,
+                        maxWidth: usesReferenceStrip ? .infinity : nil,
+                        maxHeight: .infinity
+                    )
+                }
+
+                if !isCompactPhone,
+                   !usesOverlayDiscussion,
+                   let discussion = store.spaceDiscussion,
+                   discussion.roomKind != .updates
+                {
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                    SpaceDiscussionDrawerView(store: store, discussion: discussion)
+                        .frame(width: 320)
+                }
             }
 
+            // `<1000 pt` tier (`referenceStripOverlayDrawer`): attached Discussion slides over the Memo
+            // while preserving thread, open state, and draft (`SPACES-UX-CONCEPT.md §2`).
             if !isCompactPhone,
+               usesOverlayDiscussion,
                let discussion = store.spaceDiscussion,
                discussion.roomKind != .updates
             {
-                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                Color.black.opacity(0.22)
+                    .onTapGesture {
+                        Task { await store.closeSpaceDiscussion() }
+                    }
                 SpaceDiscussionDrawerView(store: store, discussion: discussion)
                     .frame(width: 320)
+                    .shadow(color: .black.opacity(0.2), radius: 12, x: -4, y: 0)
             }
         }
         .sheet(isPresented: $showMobileDiscussionSheet, onDismiss: {
@@ -79,6 +163,33 @@ public struct SpaceDetailReaderView: View {
                     .presentationDragIndicator(.visible)
             }
         }
+    }
+
+    /// One-line reference strip above docked Memo at `<1340 pt` (`SPACES-UX-CONCEPT.md §2`).
+    private func dockedReferenceStrip(for post: FfiPostItem) -> some View {
+        HStack(spacing: 8) {
+            ClarityIconView(.navSpaces, size: 12.5, lineWidth: 1.75)
+                .foregroundStyle(ClarityTokens.Colors.accent)
+            Text(
+                ClarityStrings.format(
+                    ClarityStrings.spacesMemoFromReference,
+                    ["title": post.title]
+                )
+            )
+            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+            .lineLimit(1)
+            Spacer(minLength: 4)
+            Button(ClarityStrings.spacesBackToPost) {
+                store.closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
+            }
+            .buttonStyle(.plain)
+            .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+            .foregroundStyle(ClarityTokens.Colors.accentText)
+        }
+        .padding(.horizontal, ClarityTokens.Space.s12)
+        .padding(.vertical, 7)
+        .background(ClarityTokens.Colors.surfaceRaised)
     }
 
     // MARK: - Empty Canvas
@@ -141,7 +252,10 @@ public struct SpaceDetailReaderView: View {
                 } label: {
                     HStack(spacing: 5) {
                         ClarityIconView(.navSpaces, size: 13.5, lineWidth: 1.75)
-                        Text("\(ClarityStrings.spacesReviewMode) (\(post.responseCount))")
+                        let responseLabel = post.responseCount == 1
+                            ? ClarityStrings.spacesResponsesOne
+                            : ClarityStrings.format(ClarityStrings.spacesResponsesMany, ["count": "\(post.responseCount)"])
+                        Text("\(ClarityStrings.spacesReviewMode) · \(responseLabel)")
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     }
                     .foregroundStyle(ClarityTokens.Colors.accent)
@@ -348,11 +462,18 @@ public struct SpaceDetailReaderView: View {
         }
     }
 
-    // MARK: - Inline Poll Card (Explicit Submit, Min/Max Enforced)
+    // MARK: - Inline Poll Card (Explicit Submit, Min/Max + `resultsVisibility` Enforced)
 
     private func pollCard(post: FfiPostItem, poll: FfiPollContentView) -> some View {
         let state = pollSelectionsByPostId[post.id]
             ?? SpacePollSelectionState(selectedOptionIds: poll.myVotes)
+        let hasVoted = !poll.myVotes.isEmpty || store.votedPollPostIds.contains(post.id)
+        let visibility = poll.resultsVisibility ?? .visible
+        let showTotal = shouldShowPollTotal(
+            hasVoted: hasVoted,
+            resultsVisibility: visibility,
+            hasTotal: poll.totalVotes != nil
+        )
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -374,6 +495,11 @@ public struct SpaceDetailReaderView: View {
 
             ForEach(poll.options.sorted { $0.sortOrder < $1.sortOrder }, id: \.id) { option in
                 let isSelected = state.selectedOptionIds.contains(option.id)
+                let showOptionResults = shouldShowPollResults(
+                    hasVoted: hasVoted,
+                    resultsVisibility: visibility,
+                    hasOptionCounts: option.votes != nil || option.percentage != nil
+                )
                 Button {
                     guard poll.status == .open else { return }
                     var updated = state
@@ -394,7 +520,7 @@ public struct SpaceDetailReaderView: View {
                             .foregroundStyle(ClarityTokens.Colors.textPrimary)
                             .multilineTextAlignment(.leading)
                         Spacer()
-                        if let pct = option.percentage {
+                        if showOptionResults, let pct = option.percentage {
                             Text("\(pct)%")
                                 .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
@@ -420,7 +546,7 @@ public struct SpaceDetailReaderView: View {
 
             if poll.status == .open {
                 HStack {
-                    if let total = poll.totalVotes {
+                    if showTotal, let total = poll.totalVotes {
                         Text(
                             total == 1
                                 ? ClarityStrings.spacesPollVotesOne
@@ -429,6 +555,10 @@ public struct SpaceDetailReaderView: View {
                                     ["count": "\(total)"]
                                 )
                         )
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    } else if !hasVoted && visibility == .hidden {
+                        Text(ClarityStrings.spacesPollResultsHidden)
                             .font(ClarityTokens.Typography.caption.font)
                             .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
@@ -489,9 +619,11 @@ public struct SpaceDetailReaderView: View {
 
             if !isCompactPhone && doc.docType == .memo {
                 let isDockedHere = (store.dockedSpaceMemoId == doc.id)
+                // Per SPACES-UX-CONCEPT.md §2: `Open beside` is default (filled);
+                // while docked `Showing beside ✓` replaces it; `Open in window` is secondary.
                 Button {
                     if isDockedHere {
-                        store.closeDockedSpaceMemo(closeSession: true)
+                        store.closeDockedSpaceMemo(closeSession: true, promoteIfUnsaved: true)
                     } else {
                         store.dockSpaceMemo(
                             documentId: doc.id,
@@ -500,42 +632,61 @@ public struct SpaceDetailReaderView: View {
                         )
                     }
                 } label: {
-                    Text(ClarityStrings.spacesMemoDock)
+                    Text(isDockedHere ? ClarityStrings.spacesMemoShowingBeside : ClarityStrings.spacesMemoOpenBeside)
                         .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                         .foregroundStyle(
-                            isDockedHere ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textPrimary
+                            isDockedHere ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textOnAccent
                         )
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background(
-                            isDockedHere ? ClarityTokens.Colors.accent.opacity(0.1) : ClarityTokens.Colors.surfaceCanvas,
+                            isDockedHere ? ClarityTokens.Colors.accent.opacity(0.10) : ClarityTokens.Colors.accent,
                             in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                                 .strokeBorder(
-                                    isDockedHere ? ClarityTokens.Colors.accent.opacity(0.5) : ClarityTokens.Colors.separator,
+                                    isDockedHere ? ClarityTokens.Colors.accent.opacity(0.45) : Color.clear,
                                     lineWidth: 1
                                 )
                         )
                 }
                 .buttonStyle(.plain)
-            }
 
-            Button {
-                launchDocument(doc, from: post)
-            } label: {
-                Text(doc.docType == .memo && !isCompactPhone ? ClarityStrings.spacesMemoPopout : openLabel(for: doc.docType))
-                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                    .foregroundStyle(ClarityTokens.Colors.textOnAccent)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(
-                        ClarityTokens.Colors.accent,
-                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                    )
+                Button {
+                    launchDocument(doc, from: post)
+                } label: {
+                    Text(ClarityStrings.spacesMemoPopout)
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            ClarityTokens.Colors.surfaceCanvas,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    launchDocument(doc, from: post)
+                } label: {
+                    Text(openLabel(for: doc.docType))
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            ClarityTokens.Colors.accent,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(12)
         .background(
@@ -620,98 +771,154 @@ public struct SpaceDetailReaderView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Review Mode (Callout Responses Queue + Reader)
+    // MARK: - Unified Qt-Pattern Review Mode Canvas (`§3.1 #8`, `§3.2`, `§3.3`)
 
     private var reviewModeCanvas: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    store.exitReviewMode()
-                } label: {
-                    HStack(spacing: 4) {
-                        ClarityIconView(.actionChevronLeft, size: 14, lineWidth: 2.0)
-                        Text(ClarityStrings.spacesBackToPost)
-                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                    }
-                    .foregroundStyle(ClarityTokens.Colors.accent)
-                }
-                .buttonStyle(.plain)
+        let callout = store.selectedSpacePost
+        let calloutId = callout?.id ?? store.reviewModePostId ?? ""
+        let isParentExpanded = store.isReviewParentExpanded(forCalloutId: calloutId)
+        let currentIdx = (store.selectedReviewResponseId.flatMap { id in
+            store.reviewResponses.firstIndex(where: { $0.id == id })
+        } ?? 0) + (store.reviewResponses.isEmpty ? 0 : 1)
+        let totalCount = max(store.reviewResponses.count, Int(callout?.responseCount ?? 0))
 
-                Spacer()
-
-                let totalCount = max(store.reviewResponses.count, Int(store.selectedSpacePost?.responseCount ?? 0))
-                Text(
-                    totalCount == 1
-                        ? ClarityStrings.spacesResponsesOne
-                        : ClarityStrings.format(
-                            ClarityStrings.spacesResponsesMany,
-                            ["count": "\(totalCount)"]
-                        )
-                )
-                    .font(ClarityTokens.Typography.caption.font)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-            }
-            .padding(.horizontal, ClarityTokens.Space.s16)
-            .frame(height: ClarityTokens.Layout.headerHeight)
-
-            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
-
-            HStack(spacing: 0) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(store.reviewResponses, id: \.id) { response in
-                            let isSelected = (store.selectedReviewResponseId == response.id)
-                            Button {
-                                store.selectedReviewResponseId = response.id
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(response.title)
-                                        .font(ClarityTokens.Typography.secondary.font.weight(isSelected ? .semibold : .medium))
-                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                        .lineLimit(2)
-                                    if let author = response.author {
-                                        Text(author.displayName)
-                                            .font(ClarityTokens.Typography.caption.font)
-                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
-                                .background(
-                                    isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
-                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+        return VStack(spacing: 0) {
+            // Collapsed 1-line parent reference strip (`Responding to: … ⌄`), expanding inline
+            // up to 40% height and remembered per callout (`SPACES-UX-CONCEPT.md §3.1 #8, §3.2`).
+            if let callout {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        withAnimation(ClarityTokens.Motion.fast) {
+                            store.setReviewParentExpanded(!isParentExpanded, forCalloutId: calloutId)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            ClarityIconView(.navSpaces, size: 13, lineWidth: 1.75)
+                                .foregroundStyle(ClarityTokens.Colors.accent)
+                            Text(
+                                ClarityStrings.format(
+                                    ClarityStrings.spacesRespondingTo,
+                                    ["title": callout.title]
                                 )
-                            }
-                            .buttonStyle(.plain)
+                            )
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(1)
+                            Spacer(minLength: 4)
+                            ClarityIconView(
+                                isParentExpanded ? .actionChevronUp : .actionChevronDown,
+                                size: 11.5,
+                                lineWidth: 1.85
+                            )
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         }
-                        if store.reviewResponsesHasMore {
-                            Button {
-                                Task { await store.loadMoreReviewResponses() }
-                            } label: {
-                                Text(ClarityStrings.feedLoadMore)
-                                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                                    .foregroundStyle(ClarityTokens.Colors.accent)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.isLoadingMoreReviewResponses)
-                        }
+                        .contentShape(Rectangle())
                     }
-                    .padding(10)
+                    .buttonStyle(.plain)
+
+                    if isParentExpanded {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if let tagline = callout.tagline, !tagline.isEmpty {
+                                    Text(tagline)
+                                        .font(ClarityTokens.Typography.secondary.font.weight(.medium))
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                }
+                                if let desc = callout.description, !desc.isEmpty {
+                                    Text(desc)
+                                        .font(ClarityTokens.Typography.secondary.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 220)
+                    }
                 }
-                .frame(width: isCompactPhone ? 140 : 220)
-                .background(ClarityTokens.Colors.surfaceSidebar)
+                .padding(.horizontal, ClarityTokens.Space.s16)
+                .padding(.vertical, 10)
+                .background(ClarityTokens.Colors.surfaceRaised)
 
-                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+            }
 
-                if let response = store.selectedReviewResponse {
-                    postReaderBody(for: response)
-                } else {
-                    Text("Select a response to review")
-                        .font(ClarityTokens.Typography.secondary.font)
+            if let response = store.selectedReviewResponse {
+                postReaderBody(for: response)
+            } else {
+                Text("Select a response to review")
+                    .font(ClarityTokens.Typography.secondary.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            // Phone & Portrait Tablet bottom thumb stepping bar + Comments peek strip (`§3.1 #8 & #9`)
+            if isCompactPhone {
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                HStack(spacing: 12) {
+                    Button {
+                        store.stepReviewResponse(delta: -1)
+                    } label: {
+                        HStack(spacing: 4) {
+                            ClarityIconView(.actionChevronLeft, size: 12, lineWidth: 2.0)
+                            Text("Previous")
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        }
+                        .foregroundStyle(currentIdx > 1 ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(currentIdx <= 1)
+
+                    Spacer()
+
+                    Text("\(currentIdx) / \(max(totalCount, currentIdx))")
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    Spacer()
+
+                    Button {
+                        store.stepReviewResponse(delta: 1)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Next")
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                            ClarityIconView(.actionChevronRight, size: 12, lineWidth: 2.0)
+                        }
+                        .foregroundStyle(currentIdx < store.reviewResponses.count ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(currentIdx >= store.reviewResponses.count)
+                }
+                .padding(.horizontal, ClarityTokens.Space.s16)
+                .padding(.vertical, 10)
+                .background(ClarityTokens.Colors.surfaceCanvas)
+
+                if let response = store.selectedReviewResponse, response.room != nil, response.commentsEnabled {
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                    Button {
+                        toggleActivePostDiscussion()
+                    } label: {
+                        HStack(spacing: 8) {
+                            ClarityIconView(.navChats, size: 15, lineWidth: 1.75)
+                                .foregroundStyle(ClarityTokens.Colors.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ClarityStrings.spacesComments)
+                                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                Text("Tap to open discussion")
+                                    .font(ClarityTokens.Typography.badge.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            }
+                            Spacer()
+                            ClarityIconView(.actionChevronUp, size: 13, lineWidth: 1.85)
+                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                        }
+                        .padding(.horizontal, ClarityTokens.Space.s16)
+                        .frame(height: 72)
+                        .background(ClarityTokens.Colors.surfaceRaised)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }

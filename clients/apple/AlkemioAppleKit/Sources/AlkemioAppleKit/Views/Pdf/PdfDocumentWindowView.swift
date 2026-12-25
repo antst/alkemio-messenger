@@ -346,25 +346,31 @@ public struct PdfDocumentWindowView: View {
                 #endif
             }
 
-            ClarityIconButton(
-                icon: .statusRefresh,
-                size: 14,
-                buttonSize: 28,
-                helpText: ClarityStrings.officeReload
-            ) {
-                Task { await store.reloadPdfDocument(documentId: documentId) }
-            }
-
-            if let webUrl = canonicalWebUrl {
-                ClarityIconButton(
-                    icon: .messageExternalLink,
-                    size: 14,
-                    buttonSize: 28,
-                    helpText: ClarityStrings.officeOpenInBrowser
-                ) {
-                    MessengerStore.openExternalURLInOS(webUrl)
+            // Secondary `⋯` menu: manual Reload + Open in browser (`SPACES-UX-CONCEPT.md §3.5`)
+            Menu {
+                Button {
+                    Task { await store.reloadPdfDocument(documentId: documentId) }
+                } label: {
+                    Label(ClarityStrings.officeReload, systemImage: "arrow.clockwise")
                 }
+                if let webUrl = canonicalWebUrl {
+                    Button {
+                        MessengerStore.openExternalURLInOS(webUrl)
+                    } label: {
+                        Label(ClarityStrings.officeOpenInBrowser, systemImage: "arrow.up.right.square")
+                    }
+                }
+            } label: {
+                ClarityIconView(.actionMore, size: 15, lineWidth: 1.85)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More actions")
+            .accessibilityLabel("More actions")
 
             if let meta = discussionMeta {
                 Button {

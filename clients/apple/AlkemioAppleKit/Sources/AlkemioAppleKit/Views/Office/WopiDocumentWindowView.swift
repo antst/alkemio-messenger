@@ -188,26 +188,32 @@ public struct WopiDocumentWindowView: View {
 
             Spacer(minLength: 8)
 
-            ClarityIconButton(
-                icon: .statusRefresh,
-                size: 14,
-                buttonSize: 28,
-                helpText: ClarityStrings.officeReload
-            ) {
-                Task { await store.openWopiDocument(documentId: documentId, forceReload: true) }
-            }
-
-            // NEVER pass `session.editorUrl` (which embeds the WOPI token) to the OS browser!
-            if let webUrl = canonicalWebUrl {
-                ClarityIconButton(
-                    icon: .messageExternalLink,
-                    size: 14,
-                    buttonSize: 28,
-                    helpText: ClarityStrings.officeOpenInBrowser
-                ) {
-                    MessengerStore.openExternalURLInOS(webUrl)
+            // Secondary `⋯` menu: manual Reload + Open in browser (`SPACES-UX-CONCEPT.md §3.5`)
+            Menu {
+                Button {
+                    Task { await store.openWopiDocument(documentId: documentId, forceReload: true) }
+                } label: {
+                    Label(ClarityStrings.officeReload, systemImage: "arrow.clockwise")
                 }
+                // NEVER pass `session.editorUrl` (which embeds the WOPI token) to the OS browser!
+                if let webUrl = canonicalWebUrl {
+                    Button {
+                        MessengerStore.openExternalURLInOS(webUrl)
+                    } label: {
+                        Label(ClarityStrings.officeOpenInBrowser, systemImage: "arrow.up.right.square")
+                    }
+                }
+            } label: {
+                ClarityIconView(.actionMore, size: 15, lineWidth: 1.85)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More actions")
+            .accessibilityLabel("More actions")
 
             if let meta = discussionMeta {
                 Button {
@@ -268,16 +274,32 @@ public struct WopiDocumentWindowView: View {
                 Text(ClarityStrings.officeLoadFailed)
                     .font(ClarityTokens.Typography.rowTitle.font)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                Text(err)
-                    .font(ClarityTokens.Typography.caption.font)
+                Text(ClarityStrings.officeFallbackUnavailable)
+                    .font(ClarityTokens.Typography.secondary.font)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
-                Button(ClarityStrings.officeReload) {
-                    Task { await store.openWopiDocument(documentId: documentId, forceReload: true) }
+                    .frame(maxWidth: 380)
+                if !err.isEmpty {
+                    Text(err)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                HStack(spacing: 10) {
+                    if let webUrl = canonicalWebUrl {
+                        Button(ClarityStrings.officeOpenInBrowser) {
+                            MessengerStore.openExternalURLInOS(webUrl)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button(ClarityStrings.officeReload) {
+                        Task { await store.openWopiDocument(documentId: documentId, forceReload: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let session {

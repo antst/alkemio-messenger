@@ -211,101 +211,116 @@ public struct MessengerShellView: View {
                 // - `.stage`: full `CallStageView` overlay (zero shell banner, zero duplicate header)
                 // - `.minimizedCard`: compact `MinimizedCallSidebarCard` pinned at bottom of `ChatListView`
                 // - `.hidden`: normal workspace (plus optional floating top-right `IncomingCallOverlayCard`)
-                HStack(spacing: 0) {
-                    NavigationRailView(store: store)
-                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                GeometryReader { windowGeo in
+                    let windowWidthLogical = UInt32(max(320, Int(windowGeo.size.width.rounded())))
+                    let dockedMemoMode: FfiDockedMemoLayoutMode? = store.dockedSpaceMemoId != nil
+                        ? resolveDockedMemoLayout(windowWidthLogical: windowWidthLogical)
+                        : nil
+                    let hideSpacesSidebarForDockedMemo = (dockedMemoMode != nil && dockedMemoMode != .fullWorkbench)
 
-                    if store.callSurfaceMode == .stage {
-                        // Docked Call: Col 1 (Chat List sidebar) stays visible beside Col 2 (CallStageView)
-                        // plus toggleable Col 3 (In-Call Chat pane for `activeCall.roomId`).
-                        sidebarForCurrentSection
-                            .frame(width: sidebarWidth)
+                    HStack(spacing: 0) {
+                        NavigationRailView(store: store)
+                        Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
 
-                        ClarityPaneResizeHandle(
-                            width: $sidebarWidth,
-                            range: 240...360,
-                            direction: 1
-                        )
+                        if store.callSurfaceMode == .stage {
+                            // Docked Call: Col 1 (Chat List sidebar) stays visible beside Col 2 (CallStageView)
+                            // plus toggleable Col 3 (In-Call Chat pane for `activeCall.roomId`).
+                            sidebarForCurrentSection
+                                .frame(width: sidebarWidth)
 
-                        CallStageView(
-                            store: store,
-                            isUndocked: false,
-                            fixedElapsedSeconds: fixedCallElapsedSeconds
-                        )
-                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-
-                        if store.isCallChatVisible {
                             ClarityPaneResizeHandle(
-                                width: $inspectorWidth,
-                                range: 280...400,
-                                direction: -1
+                                width: $sidebarWidth,
+                                range: 240...360,
+                                direction: 1
                             )
-                            InCallChatPane(store: store)
-                                .frame(width: inspectorWidth)
-                        }
-                    } else if store.isActivitySectionActive {
-                        // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas) —
-                        // switching from Chats to Activity never leaves a stale chat timeline visible.
-                        AlkemioNotificationsFeedView(
-                            store: store,
-                            showCloseButton: false,
-                            isCompactPhone: false,
-                            initialExpandedGroupIds: initialExpandedActivityGroupIds
-                        )
-                        .frame(width: sidebarWidth)
 
-                        ClarityPaneResizeHandle(
-                            width: $sidebarWidth,
-                            range: 240...360,
-                            direction: 1
-                        )
+                            CallStageView(
+                                store: store,
+                                isUndocked: false,
+                                fixedElapsedSeconds: fixedCallElapsedSeconds
+                            )
+                                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
 
-                        ActivityDetailCanvasView(store: store)
-                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                            .background(ClarityTokens.Colors.surfaceCanvas)
-                    } else if store.isSpacesSectionActive {
-                        // WP-M7-1b: Spaces Switcher & Scoped Space Lens own Column 2 + Column 3.
-                        Group {
-                            if store.activeSpaceLensId == nil {
-                                SpacesSwitcherView(store: store, isCompactPhone: false)
-                            } else {
-                                SpaceWorkingListView(store: store, isCompactPhone: false)
+                            if store.isCallChatVisible {
+                                ClarityPaneResizeHandle(
+                                    width: $inspectorWidth,
+                                    range: 280...400,
+                                    direction: -1
+                                )
+                                InCallChatPane(store: store)
+                                    .frame(width: inspectorWidth)
                             }
-                        }
-                        .frame(width: sidebarWidth)
-
-                        ClarityPaneResizeHandle(
-                            width: $sidebarWidth,
-                            range: 240...360,
-                            direction: 1
-                        )
-
-                        SpaceDetailReaderView(store: store, isCompactPhone: false)
-                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                            .background(ClarityTokens.Colors.surfaceCanvas)
-                    } else {
-                        sidebarForCurrentSection
+                        } else if store.isActivitySectionActive {
+                            // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas) —
+                            // switching from Chats to Activity never leaves a stale chat timeline visible.
+                            AlkemioNotificationsFeedView(
+                                store: store,
+                                showCloseButton: false,
+                                isCompactPhone: false,
+                                initialExpandedGroupIds: initialExpandedActivityGroupIds
+                            )
                             .frame(width: sidebarWidth)
 
-                        ClarityPaneResizeHandle(
-                            width: $sidebarWidth,
-                            range: 240...360,
-                            direction: 1
-                        )
+                            ClarityPaneResizeHandle(
+                                width: $sidebarWidth,
+                                range: 240...360,
+                                direction: 1
+                            )
 
-                        TimelineView(store: store)
+                            ActivityDetailCanvasView(store: store)
+                                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                                .background(ClarityTokens.Colors.surfaceCanvas)
+                        } else if store.isSpacesSectionActive {
+                            // WP-M7-1e: Spaces Switcher & Scoped Space Lens own Column 2 + Column 3.
+                            // Auto-hides sidebar at `<1640 pt` when a Memo is docked (`§2`).
+                            if !hideSpacesSidebarForDockedMemo {
+                                Group {
+                                    if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
+                                        SpacesSwitcherView(store: store, isCompactPhone: false)
+                                    } else {
+                                        SpaceWorkingListView(store: store, isCompactPhone: false)
+                                    }
+                                }
+                                .frame(width: sidebarWidth)
+
+                                ClarityPaneResizeHandle(
+                                    width: $sidebarWidth,
+                                    range: 240...360,
+                                    direction: 1
+                                )
+                            }
+
+                            SpaceDetailReaderView(
+                                store: store,
+                                isCompactPhone: false,
+                                windowWidthLogical: windowWidthLogical
+                            )
                             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
                             .background(ClarityTokens.Colors.surfaceCanvas)
+                        } else {
+                            sidebarForCurrentSection
+                                .frame(width: sidebarWidth)
 
-                        if store.inspectorMode != .none {
                             ClarityPaneResizeHandle(
-                                width: $inspectorWidth,
-                                range: 280...400,
-                                direction: -1
+                                width: $sidebarWidth,
+                                range: 240...360,
+                                direction: 1
                             )
-                            InspectorView(store: store)
-                                .frame(width: inspectorWidth)
-                                .background(ClarityTokens.Colors.surfaceSidebar)
+
+                            TimelineView(store: store)
+                                .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                                .background(ClarityTokens.Colors.surfaceCanvas)
+
+                            if store.inspectorMode != .none {
+                                ClarityPaneResizeHandle(
+                                    width: $inspectorWidth,
+                                    range: 280...400,
+                                    direction: -1
+                                )
+                                InspectorView(store: store)
+                                    .frame(width: inspectorWidth)
+                                    .background(ClarityTokens.Colors.surfaceSidebar)
+                            }
                         }
                     }
                 }
@@ -376,6 +391,15 @@ public struct MessengerShellView: View {
                         return true
                     }
                     return false
+                },
+                onReviewStep: { delta in
+                    guard store.isSpacesSectionActive && store.reviewModePostId != nil else { return false }
+                    return store.stepReviewResponse(delta: delta)
+                },
+                onRefreshActivity: {
+                    guard store.isActivitySectionActive else { return false }
+                    Task { await store.loadAlkemioNotifications(reset: true) }
+                    return true
                 }
             )
         )
@@ -640,9 +664,17 @@ private struct SpacesKeyboardShortcutMonitor: NSViewRepresentable {
     let isEnabled: () -> Bool
     let onControlTab: () -> Bool
     let onEscape: () -> Bool
+    let onReviewStep: (Int) -> Bool
+    let onRefreshActivity: () -> Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isEnabled: isEnabled, onControlTab: onControlTab, onEscape: onEscape)
+        Coordinator(
+            isEnabled: isEnabled,
+            onControlTab: onControlTab,
+            onEscape: onEscape,
+            onReviewStep: onReviewStep,
+            onRefreshActivity: onRefreshActivity
+        )
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -655,6 +687,8 @@ private struct SpacesKeyboardShortcutMonitor: NSViewRepresentable {
         context.coordinator.isEnabled = isEnabled
         context.coordinator.onControlTab = onControlTab
         context.coordinator.onEscape = onEscape
+        context.coordinator.onReviewStep = onReviewStep
+        context.coordinator.onRefreshActivity = onRefreshActivity
         context.coordinator.install(hostView: nsView)
     }
 
@@ -666,17 +700,23 @@ private struct SpacesKeyboardShortcutMonitor: NSViewRepresentable {
         var isEnabled: () -> Bool
         var onControlTab: () -> Bool
         var onEscape: () -> Bool
+        var onReviewStep: (Int) -> Bool
+        var onRefreshActivity: () -> Bool
         private weak var hostView: NSView?
         private var monitor: Any?
 
         init(
             isEnabled: @escaping () -> Bool,
             onControlTab: @escaping () -> Bool,
-            onEscape: @escaping () -> Bool
+            onEscape: @escaping () -> Bool,
+            onReviewStep: @escaping (Int) -> Bool,
+            onRefreshActivity: @escaping () -> Bool
         ) {
             self.isEnabled = isEnabled
             self.onControlTab = onControlTab
             self.onEscape = onEscape
+            self.onReviewStep = onReviewStep
+            self.onRefreshActivity = onRefreshActivity
         }
 
         func install(hostView: NSView) {
@@ -703,11 +743,22 @@ private struct SpacesKeyboardShortcutMonitor: NSViewRepresentable {
             if event.keyCode == 48 && flags == .control { // Ctrl+Tab
                 return onControlTab() ? nil : event
             }
+            if flags == .command && event.charactersIgnoringModifiers?.lowercased() == "r" {
+                return onRefreshActivity() ? nil : event
+            }
+            if hostWindow.firstResponder is NSTextView {
+                return event
+            }
             if event.keyCode == 53 && flags.isEmpty { // Escape
-                if hostWindow.firstResponder is NSTextView {
-                    return event
-                }
                 return onEscape() ? nil : event
+            }
+            if flags.isEmpty, let chars = event.charactersIgnoringModifiers?.lowercased() {
+                if chars == "j" {
+                    return onReviewStep(1) ? nil : event
+                }
+                if chars == "k" {
+                    return onReviewStep(-1) ? nil : event
+                }
             }
             return event
         }

@@ -20,6 +20,9 @@ import UIKit
 public struct MemoEditorWindowView: View {
     @Bindable public var session: MemoDocumentSession
     public let isDocked: Bool
+    public let discussionCount: Int?
+    public let isDiscussionOpen: Bool
+    public let onToggleDiscussion: (() -> Void)?
     public let onPopOut: (() -> Void)?
     public let onClose: (() -> Void)?
 
@@ -36,11 +39,17 @@ public struct MemoEditorWindowView: View {
     public init(
         session: MemoDocumentSession,
         isDocked: Bool = false,
+        discussionCount: Int? = nil,
+        isDiscussionOpen: Bool = false,
+        onToggleDiscussion: (() -> Void)? = nil,
         onPopOut: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.session = session
         self.isDocked = isDocked
+        self.discussionCount = discussionCount
+        self.isDiscussionOpen = isDiscussionOpen
+        self.onToggleDiscussion = onToggleDiscussion
         self.onPopOut = onPopOut
         self.onClose = onClose
     }
@@ -223,13 +232,13 @@ public struct MemoEditorWindowView: View {
 
             Spacer(minLength: 4)
 
-            // Presence stack
+            // Presence stack (up to 3 avatars in docked header per SPACES-UX-CONCEPT.md §2)
             if !session.snapshot.collaborators.isEmpty {
                 Button {
                     showPresencePopover.toggle()
                 } label: {
                     HStack(spacing: -4) {
-                        ForEach(Array(session.snapshot.collaborators.prefix(4)), id: \.clientId) { collab in
+                        ForEach(Array(session.snapshot.collaborators.prefix(isDocked ? 3 : 4)), id: \.clientId) { collab in
                             Circle()
                                 .fill(MemoFlowRenderer.color(fromHex: collab.color, isDark: colorScheme == .dark))
                                 .frame(width: 24, height: 24)
@@ -260,21 +269,50 @@ public struct MemoEditorWindowView: View {
             statusPillView
                 .fixedSize()
 
-            if isDocked, let onPopOut {
-                Button(action: onPopOut) {
-                    Image(systemName: "arrow.up.forward.square")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
+            // `Discussion (n)` toggle stays in the docked Memo header at every width (§2)
+            if isDocked, let onToggleDiscussion {
+                Button(action: onToggleDiscussion) {
+                    HStack(spacing: 4) {
+                        ClarityIconView(.navChats, size: 13, lineWidth: 1.75)
+                        Text(
+                            discussionCount.map { "\(ClarityStrings.spacesDiscussion) (\($0))" }
+                                ?? ClarityStrings.spacesDiscussion
+                        )
+                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                    }
+                    .foregroundStyle(isDiscussionOpen ? ClarityTokens.Colors.accentText : ClarityTokens.Colors.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        isDiscussionOpen ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                            .strokeBorder(
+                                isDiscussionOpen ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator,
+                                lineWidth: 1
+                            )
+                    )
                 }
                 .buttonStyle(.plain)
-                .help(ClarityStrings.spacesMemoPopout)
-                .accessibilityLabel(ClarityStrings.spacesMemoPopout)
             }
 
-            // Floating format palette toggle
-            if session.canEdit {
+            if isDocked, let onPopOut {
+                ClarityIconButton(
+                    icon: .docPopOut,
+                    size: 14,
+                    buttonSize: 28,
+                    helpText: ClarityStrings.spacesMemoPopout
+                ) {
+                    onPopOut()
+                }
+            }
+
+            // Floating format palette toggle (in header on pop-out; moved inside `⋯` when docked per §2)
+            if session.canEdit && !isDocked {
                 Button {
                     withAnimation(ClarityTokens.Motion.fast) {
                         session.showFormatPalette.toggle()
@@ -335,6 +373,15 @@ public struct MemoEditorWindowView: View {
 
     private var overflowMenuPopover: some View {
         VStack(alignment: .leading, spacing: 2) {
+            if isDocked && session.canEdit {
+                overflowMenuRow(title: "Formatting (Aa)", icon: .messageEdit) {
+                    showOverflowMenu = false
+                    withAnimation(ClarityTokens.Motion.fast) {
+                        session.showFormatPalette.toggle()
+                    }
+                }
+            }
+
             overflowMenuRow(title: ClarityStrings.memoFind, icon: .actionSearch) {
                 showOverflowMenu = false
                 session.showFindBar.toggle()

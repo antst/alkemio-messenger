@@ -32,25 +32,25 @@ public struct NavigationRailView: View {
                 }
             }
 
-            // Alkemio Spaces section trigger (`WP-M7-1b`, zero rail badge per SPACES-UX-CONCEPT.md)
+            // Alkemio Spaces section trigger (`WP-M7-1e`, §3.2):
+            // - From Chats/Activity: restores last Space lens (or Switcher on cold launch)
+            // - While in Spaces with an active lens: toggles sidebar-only Switcher keeping active work open
             railIconButton(
                 icon: .navSpaces,
                 title: ClarityStrings.navSpaces,
-                isSelected: store.isSpacesSectionActive && store.activeSpaceLensId == nil,
+                isSelected: store.isSpacesSectionActive && (store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar),
                 badgeCount: 0
             ) {
-                store.selectNavSection(.spaces)
-                if store.activeSpaceLensId != nil {
-                    Task { await store.selectSpaceLens(nil) }
-                }
+                store.handleSpacesRailTap()
             }
 
-            // Alkemio Activity section trigger (`WP-UI4` + `ADR-0016` section-owned Column 3)
+            // Alkemio Activity section trigger (`WP-M7-1e`, §3.4):
+            // Badge counts each `Needs you` item once (even inside collapsed groups).
             railIconButton(
                 icon: .navActivity,
                 title: ClarityStrings.navActivity,
                 isSelected: store.isActivitySectionActive,
-                badgeCount: store.alkemioNotificationsUnreadCount
+                badgeCount: store.activityNeedsYouBadgeCount
             ) {
                 store.selectNavSection(.activity)
             }

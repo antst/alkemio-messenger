@@ -165,19 +165,28 @@ public struct ActivityDetailCanvasView: View {
             let briefing = ActivityBriefingSectioning(
                 items: store.alkemioNotifications,
                 respondedRequestIds: store.respondedRequestIds,
-                votedPollPostIds: store.votedPollPostIds
+                votedPollPostIds: store.votedPollPostIds,
+                completedQueueItemIds: store.completedActivityQueueItemIds
             )
             if let pos = briefing.queuePosition(for: item.id), !isCompactPhone {
-                HStack(spacing: 6) {
-                    Text("\(pos.index) of \(pos.total)")
-                        .font(ClarityTokens.Typography.badge.font.weight(.medium))
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                HStack(spacing: 8) {
+                    Text(
+                        ClarityStrings.format(
+                            ClarityStrings.activityQueueHeader,
+                            ["current": "\(pos.index)", "total": "\(pos.total)"]
+                        )
+                    )
+                    .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     let nextId = briefing.nextNeedsYouId(after: item.id)
                     Button {
                         Task {
                             await store.markAlkemioNotificationRead(id: item.id)
+                            store.completeActivityAttention(notificationId: item.id)
                             if let nextId {
                                 store.selectNotification(nextId, startDwellTimer: true)
+                            } else {
+                                store.clearSelectedNotification()
                             }
                         }
                     } label: {
@@ -187,9 +196,9 @@ public struct ActivityDetailCanvasView: View {
                                 : ClarityStrings.activityQueueDone
                         )
                         .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                        .foregroundStyle(ClarityTokens.Colors.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .foregroundStyle(ClarityTokens.Colors.accentText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
                         .background(
                             ClarityTokens.Colors.accent.opacity(0.12),
                             in: Capsule(style: .circular)
@@ -350,8 +359,24 @@ public struct ActivityDetailCanvasView: View {
         }
     }
 
+    private func resolvedSpaceName(for item: FfiAlkemioNotificationItem) -> String? {
+        if let name = item.targetSpaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if let spaceId = item.targetSpaceId,
+           let cached = store.spaces.first(where: { $0.id == spaceId })?.displayName,
+           !cached.isEmpty
+        {
+            return cached
+        }
+        return nil
+    }
+
     @ViewBuilder
     private func actionRow(for item: FfiAlkemioNotificationItem) -> some View {
+        let openInSpaceLabel = ActivityBriefingGroupFormatter.openInSpaceLabel(
+            spaceName: resolvedSpaceName(for: item)
+        )
         HStack(spacing: ClarityTokens.Space.s12) {
             if let inviteAction = item.invitationAction,
                !store.respondedRequestIds.contains(inviteAction.requestId)
@@ -374,6 +399,15 @@ public struct ActivityDetailCanvasView: View {
                         )
                     }
                 }
+                if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                    secondaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
+                        Task {
+                            await store.markAlkemioNotificationRead(id: item.id)
+                            store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                            await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                        }
+                    }
+                }
             } else if let target = item.documentTarget, target.kind != .other {
                 primaryActionButton(
                     title: SpaceDocumentPresentation.openActionLabel(for: target.kind),
@@ -385,20 +419,23 @@ public struct ActivityDetailCanvasView: View {
                         forceBrowser: false
                     )
                 }
-                if let url = resolvedUrl(for: item) {
-                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
-                        Task { await store.markAlkemioNotificationRead(id: item.id) }
-                        MessengerStore.openExternalURLInOS(url)
+                if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                    secondaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
+                        Task {
+                            await store.markAlkemioNotificationRead(id: item.id)
+                            store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                            await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                        }
                     }
                 }
             } else if let roomId = item.targetRoomId, !roomId.isEmpty,
                       let messageId = item.targetMessageId, !messageId.isEmpty
             {
-                primaryActionButton(title: "View comments", icon: .navChats) {
+                primaryActionButton(title: ClarityStrings.spacesComments, icon: .navChats) {
                     Task { await store.openNotificationCommentDeepLink(item) }
                 }
                 if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                    secondaryActionButton(title: ClarityStrings.spacesOpenInSpace, icon: .navSpaces) {
+                    secondaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
                         Task {
                             await store.markAlkemioNotificationRead(id: item.id)
                             store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -407,17 +444,11 @@ public struct ActivityDetailCanvasView: View {
                     }
                 }
             } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                primaryActionButton(title: ClarityStrings.spacesOpenInSpace, icon: .navSpaces) {
+                primaryActionButton(title: openInSpaceLabel, icon: .navSpaces) {
                     Task {
                         await store.markAlkemioNotificationRead(id: item.id)
                         store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
                         await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
-                    }
-                }
-                if let url = resolvedUrl(for: item) {
-                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
-                        Task { await store.markAlkemioNotificationRead(id: item.id) }
-                        MessengerStore.openExternalURLInOS(url)
                     }
                 }
             } else if store.matchedChatRoomId(for: item) != nil {
@@ -428,13 +459,43 @@ public struct ActivityDetailCanvasView: View {
                         forceBrowser: false
                     )
                 }
-            } else if let url = resolvedUrl(for: item) {
-                primaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
-                    Task { await store.markAlkemioNotificationRead(id: item.id) }
-                    MessengerStore.openExternalURLInOS(url)
-                }
             }
+
             Spacer(minLength: 0)
+
+            // Secondary `⋯` menu: `Open in browser ↗` (never filled per SPACES-UX-CONCEPT.md §3.4)
+            if let url = resolvedUrl(for: item) {
+                Menu {
+                    Button {
+                        Task { await store.markAlkemioNotificationRead(id: item.id) }
+                        MessengerStore.openExternalURLInOS(url)
+                    } label: {
+                        Label(ClarityStrings.feedOpenInBrowserAction, systemImage: "arrow.up.right.square")
+                    }
+                    Button {
+                        copyLink(url.absoluteString)
+                    } label: {
+                        Label(ClarityStrings.feedCopyLink, systemImage: "link")
+                    }
+                } label: {
+                    ClarityIconView(.actionMore, size: 15, lineWidth: 1.85)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            ClarityTokens.Colors.surfaceCanvas,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("More actions")
+                .accessibilityLabel("More actions")
+            }
         }
     }
 

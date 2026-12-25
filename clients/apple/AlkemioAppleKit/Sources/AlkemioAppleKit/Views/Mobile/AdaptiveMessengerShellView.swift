@@ -776,7 +776,14 @@ public struct AdaptiveMessengerShellView: View {
                     Button {
                         MobileHaptics.selection()
                         selectedTab = tab
-                        if tab == .activity {
+                        if tab == .spaces {
+                            if isSelected && store.activeSpaceLensId != nil {
+                                compactSpacesPath.removeAll()
+                                Task { await store.selectSpaceLens(nil) }
+                            } else {
+                                store.selectNavSection(.spaces)
+                            }
+                        } else if tab == .activity {
                             store.selectNavSection(.activity)
                         } else if tab == .chats {
                             store.selectNavSection(.chats)
@@ -793,8 +800,8 @@ public struct AdaptiveMessengerShellView: View {
                                 if tab == .chats && store.effectiveBadgeCount > 0 {
                                     ClarityCountBadge(count: Int(store.effectiveBadgeCount), isMuted: false)
                                         .offset(x: 10, y: -5)
-                                } else if tab == .activity && store.alkemioNotificationsUnreadCount > 0 {
-                                    ClarityCountBadge(count: Int(store.alkemioNotificationsUnreadCount), isMuted: false)
+                                } else if tab == .activity && store.activityNeedsYouBadgeCount > 0 {
+                                    ClarityCountBadge(count: Int(store.activityNeedsYouBadgeCount), isMuted: false)
                                         .offset(x: 10, y: -5)
                                 }
                             }
@@ -847,19 +854,35 @@ public struct AdaptiveMessengerShellView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(ClarityTokens.Colors.surfaceCanvas)
                 } else if store.isSpacesSectionActive {
-                    Group {
-                        if store.activeSpaceLensId == nil {
-                            SpacesSwitcherView(store: store, isCompactPhone: false)
-                        } else {
-                            SpaceWorkingListView(store: store, isCompactPhone: false)
+                    GeometryReader { tabletGeo in
+                        let logicalWidth = UInt32(max(600, Int(tabletGeo.size.width.rounded()) + Int(breakpoint.railWidth)))
+                        let dockedMode: FfiDockedMemoLayoutMode? = store.dockedSpaceMemoId != nil
+                            ? resolveDockedMemoLayout(windowWidthLogical: logicalWidth)
+                            : nil
+                        let hideSidebarForMemo = (dockedMode != nil && dockedMode != .fullWorkbench)
+
+                        HStack(spacing: 0) {
+                            if !hideSidebarForMemo {
+                                Group {
+                                    if store.activeSpaceLensId == nil || store.showSpaceSwitcherSidebar {
+                                        SpacesSwitcherView(store: store, isCompactPhone: false)
+                                    } else {
+                                        SpaceWorkingListView(store: store, isCompactPhone: false)
+                                    }
+                                }
+                                .frame(width: breakpoint.sidebarWidth)
+                                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                            }
+
+                            SpaceDetailReaderView(
+                                store: store,
+                                isCompactPhone: false,
+                                windowWidthLogical: logicalWidth
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(ClarityTokens.Colors.surfaceCanvas)
                         }
                     }
-                    .frame(width: breakpoint.sidebarWidth)
-                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-
-                    SpaceDetailReaderView(store: store, isCompactPhone: false)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(ClarityTokens.Colors.surfaceCanvas)
                 } else {
                     ChatListView(store: store)
                         .frame(width: breakpoint.sidebarWidth)
