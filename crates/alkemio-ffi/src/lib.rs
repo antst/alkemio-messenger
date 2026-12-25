@@ -540,6 +540,7 @@ pub struct FfiAppPreferences {
     pub play_sound_in_open_chat: bool,
     pub mute_sounds_in_call: bool,
     pub badge_mode: FfiAppBadgeMode,
+    #[uniffi(default = false)]
     pub experimental_spaces_enabled: bool,
 }
 

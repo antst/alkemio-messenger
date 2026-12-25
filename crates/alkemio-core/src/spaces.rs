@@ -1075,8 +1075,17 @@ impl MessengerEngine {
             let _ = rt.store.record_space_rooms(space_id, &[room_id]);
         }
         let slot_key = format!("watch:{}", room_id.0);
-        self.set_room_interest_slot(&slot_key, watched.then_some(room_id), kind)
-            .await
+        let spaces_enabled = rt
+            .store
+            .get_app_preferences()
+            .map(|p| p.experimental_spaces_enabled)
+            .unwrap_or(false);
+        self.set_room_interest_slot(
+            &slot_key,
+            (watched && spaces_enabled).then_some(room_id),
+            kind,
+        )
+        .await
     }
 
     pub fn is_room_watched(&self, room_id: RoomId) -> DomainResult<bool> {
@@ -1099,7 +1108,17 @@ impl MessengerEngine {
             self.runtime.read().await.clone()
         };
         if let Some(rt) = rt_opt {
-            rt.live_context_tx.send_replace(context);
+            let spaces_enabled = rt
+                .store
+                .get_app_preferences()
+                .map(|p| p.experimental_spaces_enabled)
+                .unwrap_or(false);
+            let effective = if spaces_enabled {
+                context
+            } else {
+                SpaceLiveContext::default()
+            };
+            rt.live_context_tx.send_replace(effective);
         }
         Ok(())
     }
@@ -2063,7 +2082,11 @@ mod tests {
         engine.mark_activity_item_opened(notif_id, false).unwrap();
         assert!(engine.list_opened_activity_item_ids().unwrap().is_empty());
 
-        // 3. Watch room acquires `watch:<roomId>` slot; evicting Space releases it cleanly.
+        // 3. Watch room acquires `watch:<roomId>` slot (when experimental Spaces is enabled);
+        //    evicting Space releases it cleanly.
+        let mut prefs = engine.app_preferences().unwrap();
+        prefs.experimental_spaces_enabled = true;
+        engine.update_app_preferences(prefs).await.unwrap();
         let updates_room = RoomId(Uuid::new_v4());
         engine
             .set_room_watched(updates_room, space_id, RoomKind::Updates, "Updates", true)
@@ -2153,7 +2176,8 @@ mod tests {
 
         let coastal_url = base.join("/coastal").unwrap().to_string();
 
-        // 1. Default is OFF -> Space links resolve to ExternalUrl.
+        // 1. Default is OFF -> Space links resolve to ExternalUrl, and set_live_context /
+        //    set_room_watched do NOT subscribe while Spaces is disabled.
         let mut prefs = engine.app_preferences().unwrap();
         assert!(!prefs.experimental_spaces_enabled);
         let gated = engine.resolve_alkemio_link(&coastal_url).await.unwrap();
@@ -2163,8 +2187,25 @@ mod tests {
                 url: coastal_url.clone()
             }
         );
+        let rt = engine.require_runtime().await.unwrap();
+        engine
+            .set_live_context(SpaceLiveContext {
+                space_id: Some(space_id),
+                post_id: None,
+                forum_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rt.live_context_tx.borrow().space_id, None);
+        let updates_room = RoomId(Uuid::new_v4());
+        engine
+            .set_room_watched(updates_room, space_id, RoomKind::Updates, "Updates", true)
+            .await
+            .unwrap();
+        assert!(engine.is_room_watched(updates_room).unwrap());
+        assert!(rt.matrix.subscribed_room_interests().is_empty());
 
-        // 2. Enabling experimental Spaces unlocks native Space link routing.
+        // 2. Enabling experimental Spaces unlocks native Space link routing AND restores watches.
         prefs.experimental_spaces_enabled = true;
         engine.update_app_preferences(prefs.clone()).await.unwrap();
         let native = engine.resolve_alkemio_link(&coastal_url).await.unwrap();
@@ -2176,14 +2217,13 @@ mod tests {
                 url: Some(coastal_url),
             }
         );
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(updates_room, RoomKind::Updates)]
+        );
 
         // 3. Disabling experimental Spaces clears live context & releases watch slots
         //    without erasing persisted watch rows; re-enabling restores them.
-        let updates_room = RoomId(Uuid::new_v4());
-        engine
-            .set_room_watched(updates_room, space_id, RoomKind::Updates, "Updates", true)
-            .await
-            .unwrap();
         engine
             .set_live_context(SpaceLiveContext {
                 space_id: Some(space_id),
@@ -2192,11 +2232,6 @@ mod tests {
             })
             .await
             .unwrap();
-        let rt = engine.require_runtime().await.unwrap();
-        assert_eq!(
-            rt.matrix.subscribed_room_interests(),
-            vec![(updates_room, RoomKind::Updates)]
-        );
         assert_eq!(rt.live_context_tx.borrow().space_id, Some(space_id));
 
         prefs.experimental_spaces_enabled = false;

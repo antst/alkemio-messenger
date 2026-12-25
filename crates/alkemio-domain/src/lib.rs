@@ -39,7 +39,7 @@ pub use folders::{
     MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MATRIX_FOLDER_TAG_PREFIX, MediaKind, QuickSwitcherItem,
     QuickSwitcherKind, TIMELINE_GROUPING_WINDOW_MS, TimelinePresentation, compute_badge_summary,
     compute_timeline_presentation, folder_id_from_tag, folder_tag_for_id,
-    rank_quick_switcher_items,
+    is_human_custom_folder_title, rank_quick_switcher_items,
 };
 pub use formatting::{
     InlineSpan, MentionRangeTarget, RichBlock, check_markdown_link_ranges,
