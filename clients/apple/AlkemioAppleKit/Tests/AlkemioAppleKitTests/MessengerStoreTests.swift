@@ -346,6 +346,10 @@ class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
     func fetchDocumentPdf(documentUuid: String) async throws -> FfiCachedPdfDocument {
         throw FfiError.InvalidArgument(message: "pdf not mocked")
     }
+    func reloadDocumentPdf(documentUuid: String) async throws -> FfiCachedPdfDocument {
+        throw FfiError.InvalidArgument(message: "pdf reload not mocked")
+    }
+    func evictSpaceLocalState(spaceUuid: String, spaceRoomUuids: [String]) async throws {}
     func listMySpaces() async throws -> [FfiSpaceSummary] { [] }
     func cachedSpaces() throws -> [FfiSpaceSummary] { [] }
     func getSpaceDetail(spaceUuid: String) async throws -> FfiSpaceDetail? { nil }

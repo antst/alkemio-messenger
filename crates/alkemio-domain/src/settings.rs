@@ -347,6 +347,134 @@ pub fn classify_activity_briefing_section(
     }
 }
 
+/// Grouped card representation for the finite Activity briefing (`WP-M7-1d`).
+/// Multiple comment/reply/mention notifications on the same Post within the same briefing
+/// section collapse into one expandable group (`is_grouped == true`), while invitations,
+/// polls, and single items remain standalone (`is_grouped == false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityBriefingGroup {
+    pub group_id: String,
+    pub section: ActivityBriefingSection,
+    pub primary_item_id: Uuid,
+    pub item_ids: Vec<Uuid>,
+    pub target_post_id: Option<Uuid>,
+    pub target_title: Option<String>,
+    pub actor_names: Vec<String>,
+    pub total_count: u32,
+    pub unread_count: u32,
+    pub latest_created_at_ms: i64,
+    pub is_grouped: bool,
+}
+
+fn is_groupable_reply_notification(item: &AlkemioNotificationItem) -> bool {
+    if item.invitation_action.is_some() || item.target_post_id.is_none() {
+        return false;
+    }
+    let kind_lc = item.kind.trim().to_ascii_lowercase();
+    if kind_lc.contains("poll") {
+        return false;
+    }
+    kind_lc.contains("comment") || kind_lc.contains("reply") || kind_lc.contains("mention")
+}
+
+/// Classifies and collapses same-post reply/comment/mention notifications within each briefing
+/// section into expandable [`ActivityBriefingGroup`] entries (preserving newest-first ordering).
+pub fn group_activity_briefing_items(
+    items: &[AlkemioNotificationItem],
+    answered_request_ids: &std::collections::HashSet<Uuid>,
+    voted_poll_post_ids: &std::collections::HashSet<Uuid>,
+    completed_queue_item_ids: &std::collections::HashSet<Uuid>,
+) -> Vec<ActivityBriefingGroup> {
+    use std::collections::HashMap;
+
+    let mut groups: Vec<ActivityBriefingGroup> = Vec::with_capacity(items.len());
+    let mut index_by_key: HashMap<(ActivityBriefingSection, Uuid), usize> = HashMap::new();
+
+    for item in items {
+        let section = classify_activity_briefing_section(
+            item,
+            answered_request_ids,
+            voted_poll_post_ids,
+            completed_queue_item_ids,
+        );
+        if is_groupable_reply_notification(item)
+            && let Some(post_id) = item.target_post_id
+        {
+            let key = (section, post_id);
+            if let Some(&idx) = index_by_key.get(&key) {
+                let g = &mut groups[idx];
+                g.item_ids.push(item.id);
+                g.total_count = g.total_count.saturating_add(1);
+                if !item.is_read {
+                    g.unread_count = g.unread_count.saturating_add(1);
+                }
+                if item.created_at_ms > g.latest_created_at_ms {
+                    g.latest_created_at_ms = item.created_at_ms;
+                    g.primary_item_id = item.id;
+                }
+                if let Some(actor) = item.actor_name.as_deref().map(str::trim)
+                    && !actor.is_empty()
+                    && !g.actor_names.iter().any(|a| a.eq_ignore_ascii_case(actor))
+                {
+                    g.actor_names.push(actor.to_string());
+                }
+                g.is_grouped = g.item_ids.len() > 1;
+                continue;
+            }
+            let mut actor_names = Vec::new();
+            if let Some(actor) = item.actor_name.as_deref().map(str::trim)
+                && !actor.is_empty()
+            {
+                actor_names.push(actor.to_string());
+            }
+            let target_title = item
+                .document_target
+                .as_ref()
+                .map(|d| d.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| (!item.title.trim().is_empty()).then(|| item.title.clone()));
+            let idx = groups.len();
+            index_by_key.insert(key, idx);
+            groups.push(ActivityBriefingGroup {
+                group_id: format!("{:?}:{post_id}", section).to_ascii_lowercase(),
+                section,
+                primary_item_id: item.id,
+                item_ids: vec![item.id],
+                target_post_id: Some(post_id),
+                target_title,
+                actor_names,
+                total_count: 1,
+                unread_count: u32::from(!item.is_read),
+                latest_created_at_ms: item.created_at_ms,
+                is_grouped: false,
+            });
+            continue;
+        }
+
+        let mut actor_names = Vec::new();
+        if let Some(actor) = item.actor_name.as_deref().map(str::trim)
+            && !actor.is_empty()
+        {
+            actor_names.push(actor.to_string());
+        }
+        groups.push(ActivityBriefingGroup {
+            group_id: item.id.to_string(),
+            section,
+            primary_item_id: item.id,
+            item_ids: vec![item.id],
+            target_post_id: item.target_post_id,
+            target_title: (!item.title.trim().is_empty()).then(|| item.title.clone()),
+            actor_names,
+            total_count: 1,
+            unread_count: u32::from(!item.is_read),
+            latest_created_at_ms: item.created_at_ms,
+            is_grouped: false,
+        });
+    }
+
+    groups
+}
+
 /// Non-chat Alkemio in-app notification item resolved from GraphQL `Notification.payload.refs`
 /// (with any notification tied to a locally synced Matrix room deduplicated out).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,5 +893,82 @@ mod tests {
             classify_activity_briefing_section(&invite, &answered, &empty, &empty),
             ActivityBriefingSection::Moved
         );
+    }
+
+    #[test]
+    fn group_activity_briefing_items_collapses_same_post_replies_within_section() {
+        use std::collections::HashSet;
+
+        let post_a = Uuid::new_v4();
+        let post_b = Uuid::new_v4();
+        let make = |kind: &str, actor: &str, post: Option<Uuid>, is_read: bool, ts: i64| {
+            AlkemioNotificationItem {
+                id: Uuid::new_v4(),
+                category: "SPACES".into(),
+                kind: kind.into(),
+                title: "Coastal Proposal".into(),
+                body: "Comment body".into(),
+                actor_name: Some(actor.into()),
+                actor_avatar_mxc: None,
+                actor_avatar_monogram: "A".into(),
+                actor_avatar_color_index: 0,
+                is_read,
+                created_at_ms: ts,
+                browser_url: None,
+                document_target: None,
+                referenced_room_ids: Vec::new(),
+                target_message_id: None,
+                target_space_id: None,
+                target_post_id: post,
+                target_request_id: None,
+                invitation_action: None,
+                briefing_section: ActivityBriefingSection::Earlier,
+            }
+        };
+
+        let c1 = make("comment_created", "Maya Lin", Some(post_a), false, 3000);
+        let c2 = make("reply_created", "Alex Mercer", Some(post_a), false, 2000);
+        let c3 = make("comment_created", "maya lin", Some(post_a), false, 1500);
+        // Same post but already read -> StillOpen (separate section, NOT merged with NeedsYou).
+        let c_read = make("comment_created", "Liam Patel", Some(post_a), true, 1000);
+        // Poll on same post -> NEVER merged with comments.
+        let poll = make("poll_opened", "Nora Chen", Some(post_a), false, 2500);
+        // Single comment on another post -> stays ungrouped.
+        let single = make("comment_created", "Samira", Some(post_b), false, 1200);
+
+        let empty = HashSet::new();
+        let groups = group_activity_briefing_items(
+            &[
+                c1.clone(),
+                c2.clone(),
+                c3.clone(),
+                c_read.clone(),
+                poll.clone(),
+                single.clone(),
+            ],
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(groups.len(), 4);
+
+        let g0 = &groups[0];
+        assert!(g0.is_grouped);
+        assert_eq!(g0.section, ActivityBriefingSection::NeedsYou);
+        assert_eq!(g0.primary_item_id, c1.id);
+        assert_eq!(g0.item_ids, vec![c1.id, c2.id, c3.id]);
+        assert_eq!(g0.total_count, 3);
+        assert_eq!(g0.unread_count, 3);
+        assert_eq!(g0.actor_names, vec!["Maya Lin", "Alex Mercer"]);
+
+        assert!(!groups[1].is_grouped);
+        assert_eq!(groups[1].section, ActivityBriefingSection::StillOpen);
+        assert_eq!(groups[1].primary_item_id, c_read.id);
+
+        assert!(!groups[2].is_grouped);
+        assert_eq!(groups[2].primary_item_id, poll.id);
+
+        assert!(!groups[3].is_grouped);
+        assert_eq!(groups[3].primary_item_id, single.id);
     }
 }

@@ -2671,5 +2671,291 @@ Item {
                 mockPdf.destroy()
             }
         }
+
+        function test_wp_m7_1d_grouped_activity_docked_memo_pdf_reload_and_unambiguous_shortcuts() {
+            // 1. Generated ClarityTokens.accentText token in both Light & Dark modes
+            ClarityTokens.dark = false
+            compare(String(ClarityTokens.accentText).toUpperCase(), "#085968")
+            ClarityTokens.dark = true
+            compare(String(ClarityTokens.accentText).toUpperCase(), "#5CE1F5")
+            ClarityTokens.dark = false
+
+            // 2. Grouped Activity Reply Card: summary formatting, PlainText XSS safety, expand/collapse & single mark-all-read
+            const grpApp = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string selectedNotificationId: ""
+                    property var activityOpenPolls: []
+                    property var lastMarkedReadIds: []
+                    property var notifications: ListModel {
+                        property string filter: "all"
+                        property int unreadCount: 3
+                        property bool loading: false
+                        property bool loadFailed: false
+                        property bool hasNextPage: false
+                        property string lastToggledGroup: ""
+                        property var briefingEntries: [
+                            { entryType: "section", bucket: "moved", count: 3 },
+                            {
+                                entryType: "group",
+                                groupId: "moved:post-coastal-callout",
+                                bucket: "moved",
+                                primaryItemId: "notif-r1",
+                                itemIds: ["notif-r1", "notif-r2", "notif-r3"],
+                                targetPostId: "post-coastal-callout",
+                                targetTitle: "<b>Pilot proposals</b>",
+                                actorNames: ["Sofia Morales", "Maya Lin", "Liam Patel"],
+                                totalCount: 3,
+                                unreadCount: 3,
+                                isRead: false,
+                                timestampText: "1m ago",
+                                isExpanded: false,
+                                primaryItem: {
+                                    notificationId: "notif-r1",
+                                    category: "Comment",
+                                    actorName: "Sofia Morales",
+                                    actorAvatarMonogram: "SM",
+                                    actorAvatarColorIndex: 4
+                                },
+                                children: [
+                                    { notificationId: "notif-r1", actorName: "<b>Sofia</b>", body: "<i>Ready</i>", timestampText: "1m ago" },
+                                    { notificationId: "notif-r2", actorName: "Maya Lin", body: "Added Annex B", timestampText: "2m ago" },
+                                    { notificationId: "notif-r3", actorName: "Liam Patel", body: "Confirmed schedule", timestampText: "3m ago" }
+                                ]
+                            }
+                        ]
+                        function toggleGroupExpanded(gid) {
+                            lastToggledGroup = gid
+                            const next = []
+                            for (let i = 0; i < briefingEntries.length; ++i) {
+                                const e = Object.assign({}, briefingEntries[i])
+                                if (e.groupId === gid) e.isExpanded = !e.isExpanded
+                                next.push(e)
+                            }
+                            briefingEntries = next
+                        }
+                    }
+                    function selectNotification(id) { selectedNotificationId = id }
+                    function markNotificationIdsRead(ids) { lastMarkedReadIds = ids }
+                    function markAllNotificationsRead() {}
+                    function refreshNotificationsFeed(a) {}
+                }
+            `, testRoot)
+            verify(grpApp !== null)
+            const feedComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
+            compare(feedComp.status, Component.Ready)
+            const feedPane = feedComp.createObject(testRoot, { appController: grpApp, width: 340, height: 520 })
+            verify(feedPane !== null)
+            try {
+                waitForRendering(feedPane)
+                tryVerify(() => findChild(feedPane, "activityGroupCard_moved:post-coastal-callout") !== null, 1000)
+                const summaryTxt = findChild(feedPane, "activityGroupSummary_moved:post-coastal-callout")
+                const toggleBtn = findChild(feedPane, "activityGroupToggleBtn_moved:post-coastal-callout")
+                const markReadBtn = findChild(feedPane, "activityGroupMarkReadBtn_moved:post-coastal-callout")
+                const childrenCol = findChild(feedPane, "activityGroupChildren_moved:post-coastal-callout")
+                verify(summaryTxt !== null)
+                verify(toggleBtn !== null)
+                verify(markReadBtn !== null)
+                verify(childrenCol !== null)
+
+                compare(summaryTxt.textFormat, Text.PlainText)
+                verify(summaryTxt.text.indexOf("Sofia Morales, Maya Lin and 1 other") >= 0)
+                verify(summaryTxt.text.indexOf("<b>Pilot proposals</b>") >= 0)
+                compare(toggleBtn.text, "Show 3 updates")
+                compare(childrenCol.visible, false)
+
+                toggleBtn.clicked()
+                compare(grpApp.notifications.lastToggledGroup, "moved:post-coastal-callout")
+                tryVerify(() => findChild(feedPane, "activityGroupChild_notif-r1") !== null, 1000)
+                const toggleAfter = findChild(feedPane, "activityGroupToggleBtn_moved:post-coastal-callout")
+                compare(toggleAfter.text, ClarityStrings.activityGroupCollapse)
+
+                const markBtnAfter = findChild(feedPane, "activityGroupMarkReadBtn_moved:post-coastal-callout")
+                markBtnAfter.clicked()
+                compare(grpApp.lastMarkedReadIds.length, 3)
+            } finally {
+                feedPane.destroy()
+                grpApp.destroy()
+            }
+
+            // 3. Docked Memo Split View inside SpaceWorkCanvas (`Dock memo` + `Open in window` + pop-out promotion)
+            const dockMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string activeSpaceLensId: "space-coastal"
+                    property string spaceScope: "all"
+                    property string spaceUpdatesRoomId: ""
+                    property var spaceUpdatesTimeline: null
+                    property bool spaceReviewMode: false
+                    property bool spaceDiscussionVisible: false
+                    property bool hasDockedMemo: false
+                    property string dockedMemoId: ""
+                    property string dockedMemoTitle: "<b>Policy Sprint</b>"
+                    property var dockedMemoController: null
+                    property int dockCalls: 0
+                    property int popoutCalls: 0
+                    property int closeDockCalls: 0
+                    property var activePostDetail: ({
+                        id: "post-memo-1",
+                        title: "Evaluation criteria",
+                        tagline: "Scoring rubric",
+                        content_kind: "document",
+                        response_count: 0,
+                        room: { id: "room-comments", message_count: 0 },
+                        document: {
+                            id: "doc-memo-1",
+                            doc_type: "memo",
+                            title: "Policy Sprint",
+                            url: "https://alkem.io/coastal/doc-memo-1"
+                        }
+                    })
+                    function dockMemoInSpace(id, t, u, r) { dockCalls += 1; dockedMemoId = id; hasDockedMemo = true }
+                    function popOutDockedMemo() { popoutCalls += 1; hasDockedMemo = false; dockedMemoId = "" }
+                    function closeDockedMemo() { closeDockCalls += 1; hasDockedMemo = false; dockedMemoId = "" }
+                    function openSpaceDocument(id, dt, t, u, r) {}
+                    function evaluatePollSelection(a, b, c, d) { return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" } }
+                }
+            `, testRoot)
+            const spaceComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceWorkCanvas.qml")
+            compare(spaceComp.status, Component.Ready)
+            const spaceCanvas = spaceComp.createObject(testRoot, { appController: dockMock, width: 960, height: 640 })
+            verify(spaceCanvas !== null)
+            try {
+                waitForRendering(spaceCanvas)
+                const dockBtn = findChild(spaceCanvas, "spaceDockMemoBtn")
+                const openBtn = findChild(spaceCanvas, "spaceOpenDocumentBtn")
+                const dockedPane = findChild(spaceCanvas, "spaceDockedMemoPane")
+                const dockedTitle = findChild(spaceCanvas, "spaceDockedMemoTitle")
+                const popoutBtn = findChild(spaceCanvas, "spaceDockedMemoPopoutBtn")
+                const closeBtn = findChild(spaceCanvas, "spaceDockedMemoCloseBtn")
+                verify(dockBtn !== null && openBtn !== null && dockedPane !== null &&
+                       dockedTitle !== null && popoutBtn !== null && closeBtn !== null)
+                compare(dockBtn.visible, true)
+                compare(dockBtn.text, ClarityStrings.spacesMemoDock)
+                compare(openBtn.text, ClarityStrings.spacesMemoPopout)
+                compare(dockedTitle.textFormat, Text.PlainText)
+
+                dockBtn.clicked()
+                compare(dockMock.dockCalls, 1)
+                compare(dockMock.hasDockedMemo, true)
+                compare(dockBtn.active, true)
+                popoutBtn.clicked()
+                compare(dockMock.popoutCalls, 1)
+                closeBtn.clicked()
+                compare(dockMock.closeDockCalls, 1)
+            } finally {
+                spaceCanvas.destroy()
+                dockMock.destroy()
+            }
+
+            // 3b. ui-qa R2 #2: Docked 560 px MemoEditorView toolbar keeps Undo & Redo 100% visible (zero clipping!)
+            const memoToolbarMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool editable: true
+                    property bool canUndo: true
+                    property bool canRedo: true
+                    property var segmentLayout: []
+                    property string findQuery: ""
+                    property int findMatchCount: 0
+                    property int findCurrentIndex: -1
+                    property int activeFindIndex: -1
+                    function undo() {}
+                    function redo() {}
+                }
+            `, testRoot)
+            const memoViewComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Documents/MemoEditorView.qml")
+            compare(memoViewComp.status, Component.Ready)
+            const narrowMemoView = memoViewComp.createObject(testRoot, {
+                docController: memoToolbarMock,
+                width: 560,
+                height: 600
+            })
+            verify(narrowMemoView !== null)
+            try {
+                waitForRendering(narrowMemoView)
+                const pal = findChild(narrowMemoView, "memoFormattingPalette")
+                const undoBtn = findChild(narrowMemoView, "memoUndoBtn")
+                const redoBtn = findChild(narrowMemoView, "memoRedoBtn")
+                verify(pal !== null && undoBtn !== null && redoBtn !== null)
+                compare(undoBtn.visible, true)
+                compare(redoBtn.visible, true)
+                verify(redoBtn.x + redoBtn.width <= pal.width)
+            } finally {
+                narrowMemoView.destroy()
+                memoToolbarMock.destroy()
+            }
+
+            // 4. PDF Reload button + ClarityStrings.pdfSavedTo toast in PdfDocumentWindow
+            const pdfReloadMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string documentId: "doc-pdf-r"
+                    property string title: "Grant Brief.pdf"
+                    property string filename: "grant.pdf"
+                    property string localPath: "/tmp/grant.pdf"
+                    property string lastSavedFilename: "grant-export.pdf"
+                    property bool loading: false
+                    property string errorText: ""
+                    property int pageCount: 2
+                    property int currentPage: 1
+                    property real zoomFactor: 1.0
+                    property int renderRevision: 0
+                    property bool hasWebUrl: true
+                    property bool hasDiscussion: false
+                    property bool discussionVisible: false
+                    property var discussion: null
+                    property int reloadDocCalls: 0
+                    property int clearErrCalls: 0
+                    function reloadDocument() { reloadDocCalls += 1 }
+                    function reloadPdf() {}
+                    function clearError() { clearErrCalls += 1; errorText = "" }
+                    function openInBrowser() {}
+                    function toggleDiscussion() {}
+                    function closeSession() {}
+                }
+            `, testRoot)
+            const pdfComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Documents/PdfDocumentWindow.qml")
+            compare(pdfComp.status, Component.Ready)
+            const pdfWin = pdfComp.createObject(testRoot, { appController: mockApp, docController: pdfReloadMock, documentId: "doc-pdf-r" })
+            verify(pdfWin !== null)
+            try {
+                const reloadBtn = findChild(pdfWin.contentItem, "pdfReloadBtn")
+                const savedToast = findChild(pdfWin.contentItem, "pdfSavedToast")
+                const savedTxt = findChild(pdfWin.contentItem, "pdfSavedToastText")
+                const inlineBanner = findChild(pdfWin.contentItem, "pdfInlineErrorBanner")
+                const inlineDismiss = findChild(pdfWin.contentItem, "pdfInlineDismissBtn")
+                const pageList = findChild(pdfWin.contentItem, "pdfPageListView")
+                verify(reloadBtn !== null && savedToast !== null && savedTxt !== null &&
+                       inlineBanner !== null && inlineDismiss !== null && pageList !== null)
+                compare(savedToast.visible, true)
+                compare(savedTxt.textFormat, Text.PlainText)
+                compare(savedTxt.text, "Saved to grant-export.pdf")
+                reloadBtn.clicked()
+                compare(pdfReloadMock.reloadDocCalls, 1)
+
+                // Opus R2 #4: Reload error with valid PDF keeps live PDF visible + shows dismissible inline banner!
+                pdfReloadMock.errorText = "Temporary network error"
+                compare(pageList.visible, true)
+                compare(inlineBanner.visible, true)
+                inlineDismiss.clicked()
+                compare(pdfReloadMock.clearErrCalls, 1)
+                compare(inlineBanner.visible, false)
+            } finally {
+                pdfWin.destroy()
+                pdfReloadMock.destroy()
+            }
+
+            // 5. Unambiguous Spaces keyboard shortcuts (`ClarityCommands` chord verification)
+            compare(ClarityCommands.chord_spacesOpenOutline, ClarityCommands.chord_toggleChatInfo)
+            compare(ClarityCommands.chord_spacesReturnStrip, ClarityCommands.chord_nextFolder)
+            compare(ClarityCommands.chord_spacesToggleDiscussion, "Ctrl+Shift+D")
+            compare(ClarityCommands.chord_spacesToggleReview, "Ctrl+Shift+R")
+            compare(ClarityCommands.chord_spacesExitReview, "Escape")
+            compare(ClarityCommands.chord_spacesJourneyBack, "Ctrl+[")
+            compare(ClarityCommands.chord_spacesToggleDockedMemo, "Ctrl+\\")
+            compare(ClarityCommands.chord_spacesNextStage, "Alt+Right")
+            compare(ClarityCommands.chord_spacesPrevStage, "Alt+Left")
+        }
     }
 }

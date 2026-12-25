@@ -203,6 +203,10 @@ struct AlkemioMacApp: App {
                     store.onClosePdfWindow = { docId in
                         dismissWindow(id: "pdf-document", value: docId)
                     }
+                    store.onFocusMainWindow = {
+                        openWindow(id: "main")
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                    }
                     store.onOpenCallWindow = {
                         openWindow(id: "call")
                     }
@@ -258,12 +262,63 @@ struct AlkemioMacApp: App {
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(activeMemoSession == nil && store.selectedRoomId == nil)
 
-                Button("Toggle Chat Info") {
+                Button(
+                    store.isSpacesSectionActive && store.activeSpaceLensId != nil
+                        ? ClarityStrings.spacesCmdOutline
+                        : "Toggle Chat Info"
+                ) {
                     openWindow(id: "main")
-                    store.toggleInspector(.roomInfo)
+                    store.toggleContextOutlineOrChatInfo()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
-                .disabled(store.selectedRoomId == nil)
+                .disabled(
+                    !(store.isSpacesSectionActive && store.activeSpaceLensId != nil)
+                        && store.selectedRoomId == nil
+                )
+
+                Divider()
+
+                Button(ClarityStrings.spacesCmdDiscussion) {
+                    openWindow(id: "main")
+                    store.toggleActiveSpaceDiscussion()
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+
+                Button(ClarityStrings.spacesCmdReviewMode) {
+                    openWindow(id: "main")
+                    store.toggleActiveSpaceReviewMode()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+
+                Button(ClarityStrings.spacesCmdDockedMemo) {
+                    openWindow(id: "main")
+                    store.toggleDockedSpaceMemo()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+
+                Button(ClarityStrings.spacesCmdJourneyBack) {
+                    openWindow(id: "main")
+                    store.navigateSpaceBack()
+                }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!store.isSpacesSectionActive)
+
+                Button(ClarityStrings.spacesCmdNextStage) {
+                    openWindow(id: "main")
+                    Task { await store.stepSpaceStage(delta: 1) }
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [.option, .command])
+                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
+
+                Button(ClarityStrings.spacesCmdPrevStage) {
+                    openWindow(id: "main")
+                    Task { await store.stepSpaceStage(delta: -1) }
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [.option, .command])
+                .disabled(!(store.isSpacesSectionActive && store.activeSpaceLensId != nil))
             }
         }
 
@@ -271,7 +326,7 @@ struct AlkemioMacApp: App {
             if let documentId, !documentId.isEmpty {
                 MemoEditorWindowView(
                     session: store.memoSession(for: documentId),
-                    onClose: { store.closeMemoSession(documentId: documentId) }
+                    onClose: { store.closePopoutMemo(documentId: documentId) }
                 )
                 .frame(minWidth: 520, minHeight: 420)
                 .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))

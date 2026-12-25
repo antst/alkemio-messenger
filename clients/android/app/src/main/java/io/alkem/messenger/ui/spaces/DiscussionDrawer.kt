@@ -55,7 +55,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.ActiveDiscussionState
 import io.alkem.messenger.design.ClarityAvatar
-import io.alkem.messenger.design.ClarityColors
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
@@ -441,11 +440,7 @@ private fun DiscussionMessageCard(
         !colors.isDark -> Color(0xFFEBF4F6)
         else -> colors.surfaceSelected
     }
-    val highlightLinkColor = if (isHighlighted && !colors.isDark) {
-        Color(ClarityColors.HighContrastLight.accent)
-    } else {
-        colors.accent
-    }
+    val highlightLinkColor = colors.accentText
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),

@@ -998,6 +998,270 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertFalse(store.pdfLoadingDocIds.contains("doc-pdf-midflight"))
     }
 
+    // MARK: - WP-M7-1d Unit Tests (Grouped Activity, PDF Reload, Docked Memo, Context Shortcuts, Cover Sequencing)
+
+    @MainActor
+    func testGroupedActivityReplyCardsAndBatchMarkRead() async {
+        let postId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        let spaceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        let n1 = makeNotification(
+            id: "11111111-1111-1111-1111-111111111111",
+            category: "COMMENT",
+            kind: "comment_reply",
+            title: "Watershed Proposal",
+            body: "Updated the sensor budget table.",
+            actorName: "Elena Novak",
+            actorColorIndex: 2,
+            isRead: false,
+            spaceId: spaceId,
+            postId: postId
+        )
+        let n2 = makeNotification(
+            id: "22222222-2222-2222-2222-222222222222",
+            category: "COMMENT",
+            kind: "comment_reply",
+            title: "Watershed Proposal",
+            body: "Looks good, let's share with river leads.",
+            actorName: "Liam Brooks",
+            actorColorIndex: 3,
+            isRead: false,
+            spaceId: spaceId,
+            postId: postId
+        )
+        let n3 = makeNotification(
+            id: "33333333-3333-3333-3333-333333333333",
+            category: "COMMENT",
+            kind: "comment_reply",
+            title: "Watershed Proposal",
+            body: "Added October calibration dates.",
+            actorName: "Nora Chen",
+            actorColorIndex: 5,
+            isRead: false,
+            spaceId: spaceId,
+            postId: postId
+        )
+        let inv = makeNotification(
+            id: "44444444-4444-4444-4444-444444444444",
+            category: "INVITATION",
+            kind: "invitation_received",
+            title: "Climate Resilience Lab",
+            body: "Invited you to collaborate.",
+            actorName: "Sofia Lind",
+            isRead: false,
+            spaceId: spaceId,
+            requestId: "55555555-5555-5555-5555-555555555555",
+            invitationAction: FfiInvitationAction(
+                requestId: "55555555-5555-5555-5555-555555555555",
+                spaceId: spaceId,
+                acceptEvent: "ACCEPT",
+                rejectEvent: "REJECT"
+            )
+        )
+
+        let briefing = ActivityBriefingSectioning(items: [n1, n2, n3, inv])
+        let grouped = briefing.needsYouGroups.first(where: { $0.isGrouped })
+        XCTAssertNotNil(grouped, "3 replies on same post must group via Rust groupActivityBriefingItems")
+        XCTAssertEqual(grouped?.itemIds.count, 3)
+        XCTAssertEqual(grouped?.unreadCount, 3)
+        XCTAssertTrue(
+            briefing.needsYouGroups.contains(where: { !$0.isGrouped && $0.primaryItemId == inv.id }),
+            "Open invitation must never be grouped"
+        )
+
+        // Verify ActivityBriefingGroupFormatter across 1, 2, 3, and 4 actors
+        if let g = grouped {
+            let summary = ActivityBriefingGroupFormatter.summary(for: g)
+            XCTAssertTrue(summary.contains("3"), "Summary should include count: \(summary)")
+            XCTAssertTrue(summary.contains("Watershed Proposal"), "Summary should include target title: \(summary)")
+        }
+
+        // Batch mark-all-read on group unread IDs
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+        store.alkemioNotifications = [n1, n2, n3, inv]
+        store.alkemioNotificationsUnreadCount = 4
+        var markedBatch: [String] = []
+        store.alkemioNotificationsMarkReadOverride = { ids in
+            markedBatch = ids
+            return 1
+        }
+        await store.markAlkemioNotificationsRead(ids: [n1.id, n2.id, n3.id])
+        XCTAssertEqual(Set(markedBatch), Set([n1.id, n2.id, n3.id]))
+        XCTAssertEqual(store.alkemioNotificationsUnreadCount, 1)
+        XCTAssertTrue(store.alkemioNotifications.prefix(3).allSatisfy(\.isRead))
+        XCTAssertFalse(store.alkemioNotifications[3].isRead)
+    }
+
+    @MainActor
+    func testPdfReloadCallsReloadDocumentPdfAndBumpsReloadGeneration() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        await store.openPdfDocument(documentId: "doc-pdf-reload")
+        XCTAssertEqual(mock.pdfFetchCallCount, 1)
+        XCTAssertEqual(mock.pdfReloadCallCount, 0)
+        XCTAssertEqual(store.pdfReloadGenerationByDocId["doc-pdf-reload"] ?? 0, 0)
+
+        await store.reloadPdfDocument(documentId: "doc-pdf-reload")
+        XCTAssertEqual(mock.pdfFetchCallCount, 1, "Reload must call reloadDocumentPdf, not fetchDocumentPdf")
+        XCTAssertEqual(mock.pdfReloadCallCount, 1)
+        XCTAssertEqual(store.pdfReloadGenerationByDocId["doc-pdf-reload"], 1)
+
+        await store.reloadPdfDocument(documentId: "doc-pdf-reload")
+        XCTAssertEqual(mock.pdfReloadCallCount, 2)
+        XCTAssertEqual(store.pdfReloadGenerationByDocId["doc-pdf-reload"], 2)
+    }
+
+    @MainActor
+    func testDockedMemoSplitLifecyclePopOutAndTeardown() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        var poppedOutMemoIds: [String] = []
+        store.onOpenDocumentWindow = { poppedOutMemoIds.append($0) }
+
+        // Dock a Memo side-by-side inside Spaces
+        store.dockSpaceMemo(documentId: "doc-memo-dock", title: "Field Notes")
+        XCTAssertEqual(store.dockedSpaceMemoId, "doc-memo-dock")
+        XCTAssertNotNil(store.openMemoSessions["doc-memo-dock"])
+
+        // Pop-out promotes live session without closing it!
+        store.popOutDockedSpaceMemo()
+        XCTAssertNil(store.dockedSpaceMemoId)
+        XCTAssertEqual(poppedOutMemoIds, ["doc-memo-dock"])
+        XCTAssertNotNil(store.openMemoSessions["doc-memo-dock"], "Pop-out must preserve live Yjs session")
+
+        // Close pop-out, then re-dock and verify Space switch tears down docked Memo cleanly
+        store.closePopoutMemo(documentId: "doc-memo-dock")
+        XCTAssertNil(store.openMemoSessions["doc-memo-dock"])
+        store.dockSpaceMemo(documentId: "doc-memo-dock", title: "Field Notes")
+        await store.selectSpaceLens("space-2")
+        XCTAssertNil(store.dockedSpaceMemoId, "Space switch must close docked Memo")
+        XCTAssertNil(store.openMemoSessions["doc-memo-dock"])
+
+        // Re-dock and verify section switch + signOut tear down cleanly
+        store.dockSpaceMemo(documentId: "doc-memo-dock-2", title: "Draft")
+        store.selectNavSection(.chats)
+        XCTAssertNil(store.dockedSpaceMemoId, "Section switch must close docked Memo")
+        XCTAssertNil(store.openMemoSessions["doc-memo-dock-2"])
+
+        store.dockSpaceMemo(documentId: "doc-memo-dock-3", title: "Draft 3")
+        await store.signOut()
+        XCTAssertNil(store.dockedSpaceMemoId, "signOut must close docked Memo")
+        XCTAssertTrue(store.openMemoSessions.isEmpty)
+    }
+
+    @MainActor
+    func testContextRoutedSpacesShortcutsAndNonDocActivityReturnRouting() async {
+        let mock = SpacesMockClient()
+        mock.resolvedLinksByUrl["https://alkem.io/hub/climate-lab/posts/post-poll"] = .post(
+            spaceId: "space-1",
+            postId: "post-poll",
+            title: "Q3 Priority Poll",
+            url: "https://alkem.io/hub/climate-lab/posts/post-poll"
+        )
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        var mainWindowFocusCount = 0
+        store.onFocusMainWindow = { mainWindowFocusCount += 1 }
+
+        // Clicking an in-app Alkemio Post link focuses the main window & navigates to Spaces
+        _ = await store.openLink("https://alkem.io/hub/climate-lab/posts/post-poll")
+        XCTAssertEqual(mainWindowFocusCount, 1, "openLink to Post must bring main macOS window forward")
+        XCTAssertEqual(store.activeSpaceLensId, "space-1")
+
+        // Context-routed Cmd+Shift+I opens Space Outline when in Spaces
+        store.toggleContextOutlineOrChatInfo()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(store.showSpaceOutlineSheet)
+        store.toggleContextOutlineOrChatInfo()
+        XCTAssertFalse(store.showSpaceOutlineSheet)
+
+        // Stage stepping (Opt+Cmd+Right / Opt+Cmd+Left)
+        await store.stepSpaceStage(delta: 1)
+        XCTAssertEqual(store.activeSpaceStageId, "stage-1")
+        await store.stepSpaceStage(delta: 1)
+        XCTAssertEqual(store.activeSpaceStageId, "stage-2")
+        await store.stepSpaceStage(delta: -1)
+        XCTAssertEqual(store.activeSpaceStageId, "stage-1")
+
+        // Context-routed Ctrl+Tab triggers Return strip when active
+        store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+        XCTAssertTrue(store.triggerSpaceReturnStrip())
+        XCTAssertEqual(store.selectedNavSection, .activity)
+        XCTAssertNil(store.spaceReturnTarget)
+
+        // Pressing Return on a non-document Space/Post Activity notification routes in-app when !forceBrowser
+        var browserUrls: [URL] = []
+        let spacePostNotif = makeNotification(
+            id: "99999999-9999-9999-9999-999999999999",
+            category: "POST",
+            kind: "post_created",
+            title: "Q3 Priority Poll",
+            isRead: false,
+            spaceId: "space-1",
+            postId: "post-poll"
+        )
+        store.openNotificationTarget(spacePostNotif, openInBrowser: { browserUrls.append($0) }, forceBrowser: false)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(store.activeSpaceLensId, "space-1")
+        XCTAssertEqual(store.selectedSpacePostId, "post-poll")
+        XCTAssertTrue(browserUrls.isEmpty, "Non-document Space/Post notification must route in-app on Return")
+    }
+
+    @MainActor
+    func testIOSCoverToCoverSwitchSequencesReplacementAfterDismiss() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        store.activeMobileDocumentId = "memo-a"
+        let didDismiss = store.dismissActiveMobileDocumentCovers(keepingBoardId: "board-b")
+        XCTAssertTrue(didDismiss)
+        XCTAssertNil(store.activeMobileDocumentId)
+
+        store.presentMobileCoverAfterDismiss(didDismissPrevious: true, cover: .whiteboard("board-b"))
+        XCTAssertNil(store.activeMobileWhiteboardId, "Replacement cover must queue until prior cover's onDismiss")
+        XCTAssertEqual(store.pendingMobileCover, .whiteboard("board-b"))
+        store.flushPendingMobileCoverIfNeeded()
+        XCTAssertEqual(store.activeMobileWhiteboardId, "board-b")
+        XCTAssertNil(store.pendingMobileCover)
+    }
+
     // MARK: - Env-Gated Real NSWindow Visual QA Capture (`ALKEMIO_CAPTURE_WPM7_QA=1`)
 
     #if os(macOS)
@@ -1588,7 +1852,421 @@ final class WPM7SpacesTests: XCTestCase {
             filename: "06-activity-office-detail-dark.png"
         )
     }
+
+    @MainActor
+    func testCaptureWPM71dVisualQAScreenshots() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_WPM71D_QA"] == "1" else {
+            throw XCTSkip("Set ALKEMIO_CAPTURE_WPM71D_QA=1 to capture WP-M7-1d Visual QA PNGs.")
+        }
+        let outDir = URL(fileURLWithPath: "/tmp/alkemio-wpm71d-apple-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+        store.sessionState = .signedIn
+        store.syncStatus = .syncing
+        await store.loadSpaces(refreshRemote: true)
+
+        let postId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        let spaceId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        let r1 = makeNotification(
+            id: "11111111-1111-1111-1111-111111111111",
+            category: "COMMENT",
+            kind: "comment_reply",
+            title: "Watershed Proposal",
+            body: "Updated the sensor budget table and Q4 telemetry timeline.",
+            actorName: "Elena Novak",
+            actorColorIndex: 2,
+            isRead: false,
+            spaceId: spaceId,
+            postId: postId
+        )
+        let r2 = makeNotification(
+            id: "22222222-2222-2222-2222-222222222222",
+            category: "COMMENT",
+            kind: "comment_reply",
+            title: "Watershed Proposal",
+            body: "Looks good — ready to share with municipal river leads.",
+            actorName: "Liam Brooks",
+            actorColorIndex: 3,
+            isRead: false,
+            spaceId: spaceId,
+            postId: postId
+        )
+        let r3 = makeNotification(
+            id: "33333333-3333-3333-3333-333333333333",
+            category: "COMMENT",
+            kind: "comment_reply",
+            title: "Watershed Proposal",
+            body: "Added October calibration windows for Upper Basin stations.",
+            actorName: "Nora Chen",
+            actorColorIndex: 5,
+            isRead: false,
+            spaceId: spaceId,
+            postId: postId
+        )
+        let inv = makeNotification(
+            id: "44444444-4444-4444-4444-444444444444",
+            category: "INVITATION",
+            kind: "invitation_received",
+            title: "Open Sensor Mesh",
+            body: "Sofia Lind invited you to join Open Sensor Mesh.",
+            actorName: "Sofia Lind",
+            actorColorIndex: 1,
+            isRead: false,
+            spaceId: spaceId,
+            requestId: "55555555-5555-5555-5555-555555555555",
+            invitationAction: FfiInvitationAction(
+                requestId: "55555555-5555-5555-5555-555555555555",
+                spaceId: spaceId,
+                acceptEvent: "ACCEPT",
+                rejectEvent: "REJECT"
+            )
+        )
+        let qaItems = [r1, r2, r3, inv]
+        store.alkemioNotificationsLoaderOverride = { _, _ in
+            FfiAlkemioNotificationsPage(items: qaItems, unreadCount: 4, endCursor: nil, hasNextPage: false)
+        }
+        store.alkemioNotifications = qaItems
+        store.alkemioNotificationsUnreadCount = 4
+        store.selectNavSection(.activity)
+        store.selectNotification(r1.id, startDwellTimer: false)
+
+        let briefing = ActivityBriefingSectioning(items: qaItems)
+        let groupedId = briefing.needsYouGroups.first(where: { $0.isGrouped })?.groupId
+
+        func captureWindowPNG<V: View>(
+            _ view: V,
+            size: CGSize,
+            appearance: NSAppearance.Name,
+            filename: String,
+            settleSeconds: Double = 0.25
+        ) async throws {
+            let colorScheme: ColorScheme = (appearance == .darkAqua) ? .dark : .light
+            let root = view
+                .frame(width: size.width, height: size.height)
+                .preferredColorScheme(colorScheme)
+            let hosting = NSHostingView(rootView: root)
+            hosting.appearance = NSAppearance(named: appearance)
+            hosting.frame = CGRect(origin: .zero, size: size)
+
+            let window = NSWindow(
+                contentRect: CGRect(origin: CGPoint(x: 40, y: 40), size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = hosting
+            window.orderBack(nil)
+            hosting.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
+            hosting.layoutSubtreeIfNeeded()
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                window.orderOut(nil)
+                XCTFail("Failed to allocate bitmap rep for \(filename)")
+                return
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            window.orderOut(nil)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                XCTFail("Failed to encode PNG for \(filename)")
+                return
+            }
+            try png.write(to: outDir.appendingPathComponent(filename))
+        }
+
+        let desktopSize = CGSize(width: 1200, height: 760)
+        // 1. Grouped Activity Reply Cards — Collapsed (Light & Dark)
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize,
+            appearance: .aqua,
+            filename: "01-activity-grouped-collapsed-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize,
+            appearance: .darkAqua,
+            filename: "02-activity-grouped-collapsed-dark.png"
+        )
+
+        // 2. Grouped Activity Reply Cards — Expanded (Light & Dark, full 3-column shell matching 01/02)
+        let expandedIds: Set<String> = groupedId.map { [$0] } ?? []
+        try await captureWindowPNG(
+            MessengerShellView(store: store, initialExpandedActivityGroupIds: expandedIds),
+            size: desktopSize,
+            appearance: .aqua,
+            filename: "03-activity-grouped-expanded-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store, initialExpandedActivityGroupIds: expandedIds),
+            size: desktopSize,
+            appearance: .darkAqua,
+            filename: "04-activity-grouped-expanded-dark.png"
+        )
+
+        // 3. Docked Memo Split View inside Space Workbench (Light & Dark)
+        await store.selectSpaceLens("space-1", initialPostId: "post-poll")
+        store.showSpaceWelcomeSheet = false
+        let heading = "Q3 Watershed Field Notes"
+        let body = "Side-by-side working draft docked inside the Climate Resilience Lab workbench."
+        let bullet1 = "• Confirm North River telemetry thresholds with municipal leads"
+        let bullet2 = "• Attach hydrology audit PDF before Friday review"
+        let flowText = "\(heading)\n\(body)\n\(bullet1)\n\(bullet2)"
+        let emptyAttrs = MemoAttributes(
+            level: nil, start: nil, checked: nil, language: nil, src: nil, alt: nil, title: nil,
+            width: nil, height: nil, colspan: nil, rowspan: nil, colwidth: []
+        )
+        let h1Attrs = MemoAttributes(
+            level: 1, start: nil, checked: nil, language: nil, src: nil, alt: nil, title: nil,
+            width: nil, height: nil, colspan: nil, rowspan: nil, colwidth: []
+        )
+        let p0End = UInt32(heading.utf16.count)
+        let p1Start = p0End + 1
+        let p1End = p1Start + UInt32(body.utf16.count)
+        let p2Start = p1End + 1
+        let p2End = p2Start + UInt32(bullet1.utf16.count)
+        let p3Start = p2End + 1
+        let p3End = p3Start + UInt32(bullet2.utf16.count)
+        let flow = MemoFlow(
+            text: flowText,
+            paragraphs: [
+                MemoParagraph(path: [0], kind: .heading, attributes: h1Attrs, start: 0, end: p0End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: heading, marks: [], attachment: nil, attributes: emptyAttrs)]),
+                MemoParagraph(path: [1], kind: .paragraph, attributes: emptyAttrs, start: p1Start, end: p1End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: body, marks: [], attachment: nil, attributes: emptyAttrs)]),
+                MemoParagraph(path: [2], kind: .paragraph, attributes: emptyAttrs, start: p2Start, end: p2End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: bullet1, marks: [], attachment: nil, attributes: emptyAttrs)]),
+                MemoParagraph(path: [3], kind: .paragraph, attributes: emptyAttrs, start: p3Start, end: p3End, list: [], showMarker: false, quoteDepth: 0, runs: [MemoRun(text: bullet2, marks: [], attachment: nil, attributes: emptyAttrs)]),
+            ]
+        )
+        let liveSnapshot = MemoSnapshot(
+            revision: 3,
+            segments: [.flow(flow: flow)],
+            collaborators: [
+                Collaborator(clientId: 1, name: "Elena Novak", color: "#E2673E", selection: nil),
+                Collaborator(clientId: 2, name: "Liam Brooks", color: "#6D28D9", selection: nil),
+            ],
+            canUndo: true,
+            canRedo: false
+        )
+        let liveStatus = CollabStatus(
+            phase: .live,
+            save: .saved,
+            banner: nil,
+            editable: true,
+            viewOnly: false,
+            hasUnsavedEdits: false,
+            users: 2
+        )
+        let memoMock = DockedMemoSessionMock(
+            documentId: "doc-memo-qa",
+            status: liveStatus,
+            snapshot: liveSnapshot
+        )
+        let memoInfo = FfiDocumentInfo(
+            card: FfiDocumentCard(
+                id: "doc-memo-qa",
+                kind: .memo,
+                title: "Q3 Watershed Field Notes",
+                url: "https://alkem.io/memo/doc-memo-qa",
+                previewUrl: nil,
+                context: "Climate Resilience Lab"
+            ),
+            can: DocumentCan(read: true, edit: true, rename: true, delete: false, share: true, sign: false),
+            updatedAt: "2026-12-25T01:00:00Z",
+            draftExpiresAt: nil
+        )
+        let dockedSession = MemoDocumentSession(
+            documentId: "doc-memo-qa",
+            info: memoInfo,
+            initialStatus: liveStatus,
+            initialSnapshot: liveSnapshot,
+            ffiSession: memoMock,
+            openHandler: { _, _, _ in memoMock },
+            infoHandler: { _ in memoInfo },
+            renameHandler: { _, _ in },
+            deleteHandler: { _ in },
+            identityProvider: { CollabIdentity(name: "Elena Novak", color: "#E2673E") }
+        )
+        store.openMemoSessions["doc-memo-qa"] = dockedSession
+        store.dockedSpaceMemoId = "doc-memo-qa"
+
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: CGSize(width: 1320, height: 760),
+            appearance: .aqua,
+            filename: "05-space-docked-memo-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: CGSize(width: 1320, height: 760),
+            appearance: .darkAqua,
+            filename: "06-space-docked-memo-dark.png"
+        )
+    }
     #endif
+
+    // MARK: - WP-M7-1d Round 2 Regression Tests
+
+    @MainActor
+    func testDockedMemoAndPopOutAreMutuallyExclusiveWithLiveHandover() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        var openedPopoutIds: [String] = []
+        store.onOpenDocumentWindow = { openedPopoutIds.append($0) }
+
+        store.dockSpaceMemo(documentId: "memo-handover", title: "Field Notes")
+        let session = store.openMemoSessions["memo-handover"]
+        XCTAssertEqual(store.dockedSpaceMemoId, "memo-handover")
+        XCTAssertNotNil(session)
+
+        // Opening the same Memo in a pop-out window hands over cleanly without closing the session.
+        store.openDocument(id: "memo-handover", kind: .memo)
+        XCTAssertNil(store.dockedSpaceMemoId)
+        XCTAssertTrue(store.openPopoutMemoIds.contains("memo-handover"))
+        XCTAssertEqual(openedPopoutIds, ["memo-handover"])
+        XCTAssertTrue(store.openMemoSessions["memo-handover"] === session)
+        XCTAssertFalse(session?.isClosed ?? true)
+
+        // Attempting to dock while already open in a pop-out focuses the pop-out instead of duplicating.
+        store.dockSpaceMemo(documentId: "memo-handover", title: "Field Notes")
+        XCTAssertNil(store.dockedSpaceMemoId)
+        XCTAssertEqual(openedPopoutIds, ["memo-handover", "memo-handover"])
+
+        // Closing the pop-out cleans up the session.
+        store.closePopoutMemo(documentId: "memo-handover")
+        XCTAssertFalse(store.openPopoutMemoIds.contains("memo-handover"))
+        XCTAssertNil(store.openMemoSessions["memo-handover"])
+    }
+
+    @MainActor
+    func testDockedMemoWithUnsavedEditsPromotesToPopOutOnSpaceOrSectionSwitch() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        var openedPopoutIds: [String] = []
+        store.onOpenDocumentWindow = { openedPopoutIds.append($0) }
+        store.selectNavSection(.spaces)
+        store.activeSpaceLensId = "space-1"
+
+        let unsavedStatus = CollabStatus(
+            phase: .live,
+            save: .saving,
+            banner: .editsNotSaved,
+            editable: true,
+            viewOnly: false,
+            hasUnsavedEdits: true,
+            users: 1
+        )
+        let session = MemoDocumentSession(
+            documentId: "memo-dirty",
+            initialStatus: unsavedStatus,
+            openHandler: { _, _, _ in throw FfiError.Unauthenticated(message: "unused") },
+            infoHandler: { _ in nil },
+            renameHandler: { _, _ in },
+            deleteHandler: { _ in },
+            identityProvider: { CollabIdentity(name: "Elena Novak", color: "#E2673E") }
+        )
+        XCTAssertTrue(session.requiresUnsavedCloseConfirmation)
+        store.openMemoSessions["memo-dirty"] = session
+        store.dockedSpaceMemoId = "memo-dirty"
+
+        // Switching section must promote to pop-out instead of silently closing and dropping edits!
+        store.selectNavSection(.chats)
+        XCTAssertNil(store.dockedSpaceMemoId)
+        XCTAssertEqual(openedPopoutIds, ["memo-dirty"])
+        XCTAssertTrue(store.openPopoutMemoIds.contains("memo-dirty"))
+        XCTAssertTrue(store.openMemoSessions["memo-dirty"] === session)
+        XCTAssertFalse(session.isClosed)
+    }
+
+    @MainActor
+    func testReturnStripShortcutIsScopedStrictlyToActiveSpaceLens() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.selectNavSection(.chats)
+        store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+
+        // In Chats, triggerSpaceReturnStrip MUST return false so Ctrl+Tab cycles chat folders!
+        XCTAssertFalse(store.triggerSpaceReturnStrip())
+        XCTAssertNotNil(store.spaceReturnTarget)
+        XCTAssertEqual(store.selectedNavSection, .chats)
+
+        // In Spaces Switcher (no activeSpaceLensId), triggerSpaceReturnStrip also returns false.
+        store.selectNavSection(.spaces)
+        store.activeSpaceLensId = nil
+        XCTAssertFalse(store.triggerSpaceReturnStrip())
+
+        // Inside an active Space Lens, triggerSpaceReturnStrip executes and clears the target.
+        store.activeSpaceLensId = "space-1"
+        XCTAssertTrue(store.triggerSpaceReturnStrip())
+        XCTAssertNil(store.spaceReturnTarget)
+        XCTAssertEqual(store.selectedNavSection, .activity)
+    }
+
+    @MainActor
+    func testPendingMobileCoverFlushesDeterministicallyOnDismiss() {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        // Present Memo cover first.
+        store.presentMobileCoverAfterDismiss(didDismissPrevious: false, cover: .memo("memo-1"))
+        XCTAssertEqual(store.activeMobileDocumentId, "memo-1")
+        XCTAssertNil(store.pendingMobileCover)
+
+        // Dismiss Memo cover and queue PDF cover.
+        let didDismiss = store.dismissActiveMobileDocumentCovers(keepingPdfId: "pdf-2")
+        XCTAssertTrue(didDismiss)
+        XCTAssertNil(store.activeMobileDocumentId)
+        store.presentMobileCoverAfterDismiss(didDismissPrevious: didDismiss, cover: .pdf("pdf-2"))
+        XCTAssertNil(store.presentedIOSPdfDocId)
+        XCTAssertEqual(store.pendingMobileCover, .pdf("pdf-2"))
+
+        // SwiftUI `onDismiss` callback flushes immediately with zero sleep.
+        store.flushPendingMobileCoverIfNeeded()
+        XCTAssertNil(store.pendingMobileCover)
+        XCTAssertEqual(store.presentedIOSPdfDocId, "pdf-2")
+    }
+
+    @MainActor
+    func testDockingSpaceMemoClosesActiveSpaceDiscussion() async {
+        let store = MessengerStore(dataDir: NSTemporaryDirectory())
+        store.spaceDiscussion = SpaceDiscussionContext(
+            roomId: "room-comments-1",
+            roomKind: .comments,
+            title: "Comments"
+        )
+        store.dockSpaceMemo(documentId: "memo-split", title: "Notes")
+        await Task.yield()
+        XCTAssertEqual(store.dockedSpaceMemoId, "memo-split")
+        XCTAssertNil(store.spaceDiscussion)
+    }
+
+    func testDuplicateNotificationIdsDoNotCrashBriefingLookup() {
+        let item1 = makeNotification(
+            id: "dup-1",
+            category: "COMMENT",
+            kind: "COMMENT_CREATED",
+            title: "First copy",
+            isRead: false,
+            postId: "post-1",
+            briefingSection: .moved
+        )
+        let item2 = makeNotification(
+            id: "dup-1",
+            category: "COMMENT",
+            kind: "COMMENT_CREATED",
+            title: "Duplicate copy",
+            isRead: false,
+            postId: "post-1",
+            briefingSection: .moved
+        )
+        let items = [item1, item2]
+        let itemsById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        XCTAssertEqual(itemsById.count, 1)
+        XCTAssertEqual(itemsById["dup-1"]?.title, "First copy")
+    }
 
     // MARK: - Helpers
 
@@ -1673,6 +2351,7 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
     var clearAllSlotsCount: Int = 0
     var resolvedLinksByUrl: [String: FfiAlkemioLinkTarget] = [:]
     var pdfFetchCallCount: Int = 0
+    var pdfReloadCallCount: Int = 0
     var pdfFetchGatesByDocId: [String: AsyncGate] = [:]
     var samplePdfPath: String = "/tmp/alkemio-test-sample.pdf"
     var votedPolls: [(postId: String, optionIds: [String])] = []
@@ -1944,6 +2623,18 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
             discussionRoomId: "room-comments-1"
         )
     }
+    override func reloadDocumentPdf(documentUuid: String) async throws -> FfiCachedPdfDocument {
+        pdfReloadCallCount += 1
+        return FfiCachedPdfDocument(
+            documentId: documentUuid,
+            title: "Hydrology Audit 2026.pdf",
+            localPath: samplePdfPath,
+            filename: "hydrology-audit-2026.pdf",
+            sizeBytes: 4096,
+            url: "https://alkem.io/docs/\(documentUuid)",
+            discussionRoomId: "room-comments-1"
+        )
+    }
     override func fetchRoomMessageContext(roomUuid: String, eventUuid: String, limit: UInt32) async throws -> FfiRoomMessageContextPage {
         contextFetches.append((roomUuid, eventUuid))
         return FfiRoomMessageContextPage(
@@ -2104,4 +2795,39 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
     override func cachedTimeline(roomUuid: String, beforeTsMs: Int64?, limit: UInt32) throws -> [FfiTimelineItem] {
         roomUuid == "room-comments-1" ? (sampleMessages + extraLiveMessages) : []
     }
+}
+
+private final class DockedMemoSessionMock: FfiMemoSessionProtocol, @unchecked Sendable {
+    let docId: String
+    let currentStatus: CollabStatus
+    let currentSnapshot: MemoSnapshot
+
+    init(documentId: String, status: CollabStatus, snapshot: MemoSnapshot) {
+        self.docId = documentId
+        self.currentStatus = status
+        self.currentSnapshot = snapshot
+    }
+
+    func sessionId() -> String { "docked-memo-sess-\(docId)" }
+    func documentId() -> String { docId }
+    func status() throws -> CollabStatus { currentStatus }
+    func snapshot() throws -> MemoSnapshot { currentSnapshot }
+    func command(revision: UInt64, command: MemoCommand) throws {}
+    func setSelection(revision: UInt64, value: MemoSelection?) throws {}
+    func takeChanges() throws -> MemoChanges {
+        MemoChanges(
+            revision: currentSnapshot.revision,
+            patches: [],
+            canUndo: currentSnapshot.canUndo,
+            canRedo: currentSnapshot.canRedo
+        )
+    }
+    func park() {}
+    func persist() async throws {}
+    func retry() throws {}
+    func discardLocalEdits() throws {}
+    func reloadSaved() throws {}
+    func exportMarkdown() throws -> String { "# Q3 Watershed Field Notes" }
+    func exportPdf() async throws -> Data { Data("%PDF-1.4".utf8) }
+    func closeWindow() throws {}
 }

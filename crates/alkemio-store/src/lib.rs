@@ -340,6 +340,12 @@ CREATE TABLE IF NOT EXISTS space_lens_state (
     state_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS space_rooms (
+    space_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    PRIMARY KEY (space_id, room_id)
+);
 "#;
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
@@ -3516,52 +3522,7 @@ impl LocalStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room_id.0.to_string();
-        let staged_paths = collect_room_outbox_media_paths_on(&tx, &room_key)?;
-        let deleted_rooms = tx
-            .execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
-            .map_err(sql_err)?;
-        tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
-            .map_err(sql_err)?;
-        tx.execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
-            .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM thread_drafts WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM chat_folder_members WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
-        tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
-            .map_err(sql_err)?;
-        delete_room_sync_state_on(&tx, &room_key)?;
-        tx.execute(
-            "DELETE FROM room_pending_receipts WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM room_peer_reads WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM room_event_timestamps WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM room_missing_events WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
-        tx.execute(
-            "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
+        let (deleted_rooms, staged_paths) = purge_room_rows_on(&tx, &room_key)?;
         tx.commit().map_err(sql_err)?;
         if deleted_rooms > 0 {
             self.room_reset_epoch.fetch_add(1, Ordering::SeqCst);
@@ -8279,6 +8240,45 @@ impl LocalStore {
         Err(sql_err(begin_err))
     }
 
+    /// Removes a specific cached media entry from `media_cache` and unlinks its local file on
+    /// disk (used by PDF `Reload` to recover from corrupt or stale cached downloads).
+    /// Returns `true` if a matching cache row existed and was removed.
+    pub fn invalidate_cached_media(
+        &self,
+        mxc_uri: &str,
+        variant: MediaVariant,
+    ) -> DomainResult<bool> {
+        let key = media_cache_key(mxc_uri, variant);
+        let removed_path = {
+            let mut conn = self.lock()?;
+            if self.is_retired() {
+                return Err(DomainError::Unavailable(
+                    "local store retired by sign-out or shutdown".into(),
+                ));
+            }
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let row: Option<String> = tx
+                .query_row(
+                    "SELECT file_path FROM media_cache WHERE cache_key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let Some(path_str) = row else {
+                return Ok(false);
+            };
+            tx.execute("DELETE FROM media_cache WHERE cache_key = ?1", params![key])
+                .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+            PathBuf::from(path_str)
+        };
+        let _ = fs::remove_file(removed_path);
+        Ok(true)
+    }
+
     /// Looks up a cached media blob and opens a read-only OS file handle to it atomically inside
     /// `BEGIN IMMEDIATE`, refreshing its LRU timestamp.
     ///
@@ -10282,6 +10282,62 @@ fn allocate_membership_gen(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> 
     )
     .map_err(sql_err)?;
     Ok(next)
+}
+
+/// Shared transactional purge for all SQLite rows owned by a single room (`rooms`, `messages`,
+/// `drafts`, `thread_drafts`, `chat_folder_members`, `outbox`, sync/receipt/read markers).
+/// Returns `(deleted_rooms_count, staged_outbox_media_paths)`.
+pub(crate) fn purge_room_rows_on(
+    tx: &rusqlite::Transaction<'_>,
+    room_key: &str,
+) -> DomainResult<(usize, Vec<String>)> {
+    let staged_paths = collect_room_outbox_media_paths_on(tx, room_key)?;
+    let deleted_rooms = tx
+        .execute("DELETE FROM rooms WHERE id = ?1", params![room_key])
+        .map_err(sql_err)?;
+    tx.execute("DELETE FROM messages WHERE room_id = ?1", params![room_key])
+        .map_err(sql_err)?;
+    tx.execute("DELETE FROM drafts WHERE room_id = ?1", params![room_key])
+        .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM thread_drafts WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM chat_folder_members WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute("DELETE FROM outbox WHERE room_id = ?1", params![room_key])
+        .map_err(sql_err)?;
+    delete_room_sync_state_on(tx, room_key)?;
+    tx.execute(
+        "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_peer_reads WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_event_timestamps WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_missing_events WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
+        params![room_key],
+    )
+    .map_err(sql_err)?;
+    Ok((deleted_rooms, staged_paths))
 }
 
 fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> DomainResult<()> {

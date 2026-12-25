@@ -78,6 +78,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.InspectorMode
+import io.alkem.messenger.core.MEMO_HOLDER_PHONE_OVERLAY
 import io.alkem.messenger.core.MobileRootTab
 import io.alkem.messenger.core.SessionState
 import io.alkem.messenger.core.TabletPrimarySection
@@ -338,6 +339,13 @@ private fun SignedInAdaptiveWorkspace(
                 val picked = MediaFileHelper.copyUriToCache(context, uri) ?: return@launch
                 store.stagePickedFileForRoom(targetRoomId, picked)
             }
+        }
+    }
+
+    // Tear down any Tablet docked Memo split view cleanly if the window shrinks to compact width.
+    LaunchedEffect(breakpoint.isCompact, uiState.dockedSpaceMemoId) {
+        if (breakpoint.isCompact && uiState.dockedSpaceMemoId != null) {
+            store.closeDockedSpaceMemo()
         }
     }
 
@@ -672,6 +680,8 @@ private fun SignedInAdaptiveWorkspace(
                                         onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                         onSubmitPollVote = { store.submitPollVote(it) },
                                         onStartQueue = { store.startActivityQueue() },
+                                        onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
+                                        onMarkGroupRead = { store.markActivityGroupRead(it) },
                                     )
                                 }
                             }
@@ -767,7 +777,10 @@ private fun SignedInAdaptiveWorkspace(
                     .navigationBarsPadding()
                     .onPreviewKeyEvent { event ->
                         // Respect command scope: `app` & `activity` shortcuts do not fire while a Memo or Whiteboard is focused.
-                        if (uiState.activePhoneMemoId != null || uiState.activePhoneBoardId != null) {
+                        if (uiState.activePhoneMemoId != null ||
+                            uiState.activePhoneBoardId != null ||
+                            uiState.dockedSpaceMemoId != null
+                        ) {
                             return@onPreviewKeyEvent false
                         }
                         if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -884,6 +897,7 @@ private fun SignedInAdaptiveWorkspace(
                             VerticalDivider(color = colors.separator)
 
                             if (uiState.activeSpaceLensId != null) {
+                                val dockedMemo = uiState.dockedSpaceMemoId?.let { uiState.openMemos[it] }
                                 SpaceLensWorkspace(
                                     uiState = uiState,
                                     isCompact = false,
@@ -910,6 +924,47 @@ private fun SignedInAdaptiveWorkspace(
                                             postBrowserUrl = postUrl,
                                             isTablet = isTabletDevice,
                                         )
+                                    },
+                                    onDockMemo = { doc ->
+                                        store.dockSpaceMemo(
+                                            documentId = doc.id,
+                                            title = doc.title,
+                                            browserUrl = doc.url,
+                                        )
+                                    },
+                                    dockedMemoContent = if (dockedMemo != null) {
+                                        { mod ->
+                                            MemoEditorScreen(
+                                                memo = dockedMemo,
+                                                store = store,
+                                                isTablet = true,
+                                                onClose = { store.closeDockedSpaceMemo() },
+                                                onPopout = {
+                                                    if (uiState.isDemoMode) {
+                                                        store.expandDockedSpaceMemo()
+                                                    } else {
+                                                        val handoverToken = store.popOutDockedSpaceMemo()
+                                                        if (handoverToken != null) {
+                                                            val intent = DocumentActivity.createLaunchIntent(
+                                                                context = context,
+                                                                documentId = dockedMemo.documentId,
+                                                                title = dockedMemo.title,
+                                                                url = dockedMemo.browserUrl,
+                                                                kind = DocumentKind.MEMO,
+                                                                handoverHolderId = handoverToken,
+                                                            )
+                                                            val launched = runCatching { context.startActivity(intent) }.isSuccess
+                                                            if (!launched) {
+                                                                store.promoteMemoHandoverToOverlay(dockedMemo.documentId, handoverToken)
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                modifier = mod,
+                                            )
+                                        }
+                                    } else {
+                                        null
                                     },
                                     onOpenLink = handleOpenLink,
                                     onOpenComments = { post ->
@@ -1000,6 +1055,8 @@ private fun SignedInAdaptiveWorkspace(
                                         onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                         onSubmitPollVote = { store.submitPollVote(it) },
                                         onStartQueue = { store.startActivityQueue() },
+                                        onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
+                                        onMarkGroupRead = { store.markActivityGroupRead(it) },
                                     )
                                 }
 
@@ -1083,6 +1140,8 @@ private fun SignedInAdaptiveWorkspace(
                                     onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
                                     onSubmitPollVote = { store.submitPollVote(it) },
                                     onStartQueue = { store.startActivityQueue() },
+                                    onToggleGroupExpanded = { store.toggleActivityGroupExpanded(it) },
+                                    onMarkGroupRead = { store.markActivityGroupRead(it) },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
                             }
@@ -1388,7 +1447,7 @@ private fun SignedInAdaptiveWorkspace(
                     memo = activeMemo,
                     store = store,
                     isTablet = breakpoint != ClarityBreakpoint.Compact,
-                    onClose = { store.closeMemoDocument(activeMemo.documentId) },
+                    onClose = { store.closeMemoDocument(activeMemo.documentId, surfaceHolder = MEMO_HOLDER_PHONE_OVERLAY) },
                 )
             }
         }
@@ -1445,6 +1504,7 @@ private fun SignedInAdaptiveWorkspace(
                         isDemoMode = uiState.isDemoMode,
                         onClose = { store.closePdfDocument() },
                         onReload = { store.reloadPdfDocument() },
+                        onDismissReloadError = { store.dismissPdfReloadError() },
                         onToggleDiscussion = { store.togglePdfDiscussion(isCompact = breakpoint.isCompact) },
                         onOpenLink = handleOpenLink,
                         onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },

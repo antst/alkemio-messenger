@@ -3,20 +3,21 @@
 use std::collections::HashSet;
 
 use alkemio_domain::{
-    AlkemioLinkTarget, AlkemioNotificationItem, CachedPdfDocument, ContinueWorkingItem, DocumentId,
-    DocumentKind, EventContentView, GalleryImageView, InvitationAction, JoiningSpacePreview,
-    LinkContentView, MessageId, PollChoiceHintKind, PollContentView, PollOptionItem,
-    PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage,
-    PostRoomRef, PostStatus, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
-    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
-    SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceMemberItem, SpaceMemberPage,
-    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
-    WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
+    ActivityBriefingGroup, AlkemioLinkTarget, AlkemioNotificationItem, CachedPdfDocument,
+    ContinueWorkingItem, DocumentId, DocumentKind, EventContentView, GalleryImageView,
+    InvitationAction, JoiningSpacePreview, LinkContentView, MessageId, PollChoiceHintKind,
+    PollContentView, PollOptionItem, PollSelectionEvaluation, PollStatus, PostCan, PostContentKind,
+    PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, ResolvedDocumentTarget, RoomId,
+    RoomKind, RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary,
+    SpaceAudience, SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind, SpaceLensState,
+    SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage,
+    SpaceStatus, SpaceSummary, WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
     classify_activity_briefing_section as domain_classify_activity_briefing_section,
     compute_wopi_refresh_delay_ms as domain_compute_wopi_refresh_delay_ms,
     compute_wopi_retry_delay_ms as domain_compute_wopi_retry_delay_ms,
     evaluate_poll_selection as domain_evaluate_poll_selection,
     evaluate_wopi_navigation as domain_evaluate_wopi_navigation,
+    group_activity_briefing_items as domain_group_activity_briefing_items,
     safe_wopi_browser_url as domain_safe_wopi_browser_url,
 };
 use uuid::Uuid;
@@ -1025,26 +1026,41 @@ impl From<WopiNavigationDecision> for FfiWopiNavigationDecision {
     }
 }
 
-#[uniffi::export]
-pub fn classify_activity_briefing_section(
-    item: FfiAlkemioNotificationItem,
-    answered_request_ids: Vec<String>,
-    voted_poll_post_ids: Vec<String>,
-    completed_queue_item_ids: Vec<String>,
-) -> FfiActivityBriefingSection {
-    let answered: HashSet<Uuid> = answered_request_ids
-        .iter()
-        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
-        .collect();
-    let voted: HashSet<Uuid> = voted_poll_post_ids
-        .iter()
-        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
-        .collect();
-    let completed: HashSet<Uuid> = completed_queue_item_ids
-        .iter()
-        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
-        .collect();
-    let domain_item = AlkemioNotificationItem {
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiActivityBriefingGroup {
+    pub group_id: String,
+    pub section: FfiActivityBriefingSection,
+    pub primary_item_id: String,
+    pub item_ids: Vec<String>,
+    pub target_post_id: Option<String>,
+    pub target_title: Option<String>,
+    pub actor_names: Vec<String>,
+    pub total_count: u32,
+    pub unread_count: u32,
+    pub latest_created_at_ms: i64,
+    pub is_grouped: bool,
+}
+
+impl From<ActivityBriefingGroup> for FfiActivityBriefingGroup {
+    fn from(g: ActivityBriefingGroup) -> Self {
+        Self {
+            group_id: g.group_id,
+            section: g.section.into(),
+            primary_item_id: g.primary_item_id.to_string(),
+            item_ids: g.item_ids.into_iter().map(|id| id.to_string()).collect(),
+            target_post_id: g.target_post_id.map(|id| id.to_string()),
+            target_title: g.target_title,
+            actor_names: g.actor_names,
+            total_count: g.total_count,
+            unread_count: g.unread_count,
+            latest_created_at_ms: g.latest_created_at_ms,
+            is_grouped: g.is_grouped,
+        }
+    }
+}
+
+fn ffi_notification_to_domain(item: FfiAlkemioNotificationItem) -> AlkemioNotificationItem {
+    AlkemioNotificationItem {
         id: Uuid::parse_str(item.id.trim()).unwrap_or_else(|_| Uuid::nil()),
         category: item.category,
         kind: item.kind,
@@ -1085,8 +1101,57 @@ pub fn classify_activity_briefing_section(
             })
         }),
         briefing_section: alkemio_domain::ActivityBriefingSection::Earlier,
-    };
+    }
+}
+
+#[uniffi::export]
+pub fn classify_activity_briefing_section(
+    item: FfiAlkemioNotificationItem,
+    answered_request_ids: Vec<String>,
+    voted_poll_post_ids: Vec<String>,
+    completed_queue_item_ids: Vec<String>,
+) -> FfiActivityBriefingSection {
+    let answered: HashSet<Uuid> = answered_request_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let voted: HashSet<Uuid> = voted_poll_post_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let completed: HashSet<Uuid> = completed_queue_item_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let domain_item = ffi_notification_to_domain(item);
     domain_classify_activity_briefing_section(&domain_item, &answered, &voted, &completed).into()
+}
+
+#[uniffi::export]
+pub fn group_activity_briefing_items(
+    items: Vec<FfiAlkemioNotificationItem>,
+    answered_request_ids: Vec<String>,
+    voted_poll_post_ids: Vec<String>,
+    completed_queue_item_ids: Vec<String>,
+) -> Vec<FfiActivityBriefingGroup> {
+    let answered: HashSet<Uuid> = answered_request_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let voted: HashSet<Uuid> = voted_poll_post_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let completed: HashSet<Uuid> = completed_queue_item_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .collect();
+    let domain_items: Vec<AlkemioNotificationItem> =
+        items.into_iter().map(ffi_notification_to_domain).collect();
+    domain_group_activity_briefing_items(&domain_items, &answered, &voted, &completed)
+        .into_iter()
+        .map(Into::into)
+        .collect()
 }
 
 #[uniffi::export]
@@ -1480,5 +1545,26 @@ impl AlkemioClient {
     ) -> Result<FfiCachedPdfDocument, FfiError> {
         let did = DocumentId(parse_uuid(&document_uuid, "document_uuid")?);
         Ok(self.engine.fetch_document_pdf(did).await?.into())
+    }
+
+    pub async fn reload_document_pdf(
+        &self,
+        document_uuid: String,
+    ) -> Result<FfiCachedPdfDocument, FfiError> {
+        let did = DocumentId(parse_uuid(&document_uuid, "document_uuid")?);
+        Ok(self.engine.reload_document_pdf(did).await?.into())
+    }
+
+    pub async fn evict_space_local_state(
+        &self,
+        space_uuid: String,
+        space_room_uuids: Vec<String>,
+    ) -> Result<(), FfiError> {
+        let sid = parse_uuid(&space_uuid, "space_uuid")?;
+        let mut rooms = Vec::with_capacity(space_room_uuids.len());
+        for raw in space_room_uuids {
+            rooms.push(RoomId(parse_uuid(&raw, "space_room_uuid")?));
+        }
+        Ok(self.engine.evict_space_local_state(sid, &rooms).await?)
     }
 }

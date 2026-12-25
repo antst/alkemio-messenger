@@ -138,14 +138,14 @@ Rectangle {
                             anchors.verticalCenter: parent.verticalCenter
                             iconUrl: root.kindBadgeIcon
                             size: 13
-                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
+                            color: ClarityTokens.accentText
                         }
 
                         Text {
                             objectName: "activityDetailKindBadge"
                             anchors.verticalCenter: parent.verticalCenter
                             text: root.kindBadgeLabel
-                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
+                            color: ClarityTokens.accentText
                             font.pixelSize: ClarityTokens.fontSize_caption
                             font.weight: Font.DemiBold
                         }
@@ -413,7 +413,7 @@ Rectangle {
                                             width: 6
                                             height: 6
                                             radius: 3
-                                            color: ClarityTokens.dark ? "#5CE1F5" : "#085968"
+                                            color: ClarityTokens.accentText
                                         }
 
                                         Text {
@@ -422,7 +422,7 @@ Rectangle {
                                             text: root.isRead ? ClarityStrings.feedStatusRead : ClarityStrings.feedStatusUnread
                                             color: root.isRead
                                                    ? ClarityTokens.textSecondary
-                                                   : (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                                   : ClarityTokens.accentText
                                             font.pixelSize: ClarityTokens.fontSize_caption
                                             font.weight: Font.DemiBold
                                         }

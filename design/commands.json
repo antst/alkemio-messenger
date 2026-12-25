@@ -683,6 +683,78 @@
       "category": "board",
       "macos": "Cmd+Shift+E",
       "desktop": "Ctrl+Shift+E"
+    },
+    {
+      "id": "spaces_open_outline",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_outline",
+      "category": "spaces",
+      "macos": "Cmd+Shift+I",
+      "desktop": "Ctrl+Shift+I"
+    },
+    {
+      "id": "spaces_toggle_discussion",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_discussion",
+      "category": "spaces",
+      "macos": "Cmd+Shift+D",
+      "desktop": "Ctrl+Shift+D"
+    },
+    {
+      "id": "spaces_toggle_review",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_review_mode",
+      "category": "spaces",
+      "macos": "Cmd+Shift+R",
+      "desktop": "Ctrl+Shift+R"
+    },
+    {
+      "id": "spaces_exit_review",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_exit_review",
+      "category": "spaces",
+      "macos": "Escape",
+      "desktop": "Escape"
+    },
+    {
+      "id": "spaces_journey_back",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_journey_back",
+      "category": "spaces",
+      "macos": "Cmd+[",
+      "desktop": "Ctrl+["
+    },
+    {
+      "id": "spaces_return_strip",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_return_strip",
+      "category": "spaces",
+      "macos": "Ctrl+Tab",
+      "desktop": "Ctrl+Tab"
+    },
+    {
+      "id": "spaces_toggle_docked_memo",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_docked_memo",
+      "category": "spaces",
+      "macos": "Cmd+\\",
+      "desktop": "Ctrl+\\"
+    },
+    {
+      "id": "spaces_next_stage",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_next_stage",
+      "category": "spaces",
+      "macos": "Option+Cmd+Right",
+      "desktop": "Alt+Right"
+    },
+    {
+      "id": "spaces_prev_stage",
+      "scope": "spaces",
+      "label_key": "spaces.cmd_prev_stage",
+      "category": "spaces",
+      "macos": "Option+Cmd+Left",
+      "desktop": "Alt+Left"
     }
   ]
 }

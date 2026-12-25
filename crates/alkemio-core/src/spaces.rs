@@ -3,11 +3,11 @@
 use std::sync::atomic::Ordering;
 
 use alkemio_domain::{
-    AlkemioLinkTarget, CachedPdfDocument, ContinueWorkingItem, DocumentId, DocumentKind,
-    DomainError, DomainResult, LocalUrlClassification, MediaVariant, MessageId, PostItem,
-    PostOrder, PostPage, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
-    SpaceActivityItem, SpaceActivityPage, SpaceDetail, SpaceLensState, SpaceMemberPage,
-    SpaceSummary, WopiDocumentSession, WorkObjectKind, classify_local_alkemio_url,
+    AlkemioLinkTarget, CachedPdfDocument, ChatFilter, ContinueWorkingItem, DocumentId,
+    DocumentKind, DomainError, DomainResult, LocalUrlClassification, MediaVariant, MessageId,
+    PostItem, PostOrder, PostPage, ResolvedDocumentTarget, RoomId, RoomKind,
+    RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage, SpaceDetail, SpaceLensState,
+    SpaceMemberPage, SpaceSummary, WopiDocumentSession, WorkObjectKind, classify_local_alkemio_url,
     merge_continue_working_items,
 };
 use uuid::Uuid;
@@ -213,11 +213,19 @@ impl MessengerEngine {
         rt.matrix.fetch_room_context(room_id, event_id, limit).await
     }
 
-    /// Refreshes all Spaces the viewer belongs to from GraphQL, updates the SQLite cache, and
-    /// overlays local pin status.
+    /// Refreshes all Spaces the viewer belongs to from GraphQL, updates the SQLite cache,
+    /// automatically evicts local state/pins/lens/rooms for any departed Space, and overlays
+    /// local pin status.
     pub async fn list_my_spaces(&self) -> DomainResult<Vec<SpaceSummary>> {
         let rt = self.require_runtime().await?;
+        let previous = rt.store.list_cached_spaces().unwrap_or_default();
         let mut spaces = rt.graphql.list_my_spaces().await?;
+        let current_ids: std::collections::HashSet<Uuid> = spaces.iter().map(|s| s.id).collect();
+        for old in previous {
+            if !current_ids.contains(&old.id) {
+                let _ = self.evict_space_local_state(old.id, &[]).await;
+            }
+        }
         rt.store.replace_cached_spaces(&spaces)?;
         let pinned = rt.store.list_pinned_space_ids()?;
         for space in &mut spaces {
@@ -241,12 +249,90 @@ impl MessengerEngine {
         self.require_store()?.list_cached_spaces()
     }
 
+    /// Evicts all local caches, pins, lens state, recent work items, non-conversation rooms/drafts,
+    /// and active `RoomInterest` slots associated with a departed or inaccessible Space.
+    pub async fn evict_space_local_state(
+        &self,
+        space_id: Uuid,
+        space_room_ids: &[RoomId],
+    ) -> DomainResult<()> {
+        let rt_opt = if let Ok(guard) = self.runtime.try_read() {
+            guard.clone()
+        } else {
+            self.runtime.read().await.clone()
+        };
+        let Some(rt) = rt_opt else {
+            return Ok(());
+        };
+        let (evicted_rooms, staged_paths) =
+            rt.store.evict_space_local_state(space_id, space_room_ids)?;
+        let rooms_evicted = !evicted_rooms.is_empty();
+        let rooms_to_release: std::collections::HashSet<RoomId> = evicted_rooms
+            .into_iter()
+            .chain(space_room_ids.iter().copied())
+            .collect();
+
+        // Release any active named RoomInterest slots bound to this Space's rooms.
+        if !rooms_to_release.is_empty() {
+            let mut slots = rt
+                .room_interest_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut leases = rt
+                .room_interest_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let matching_keys: Vec<String> = slots
+                .iter()
+                .filter(|(_, (rid, _))| rooms_to_release.contains(rid))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some((_, lease_id)) = slots.remove(&key)
+                    && let Some(rid) = leases.remove(&lease_id)
+                {
+                    rt.matrix.release_room_interest(rid);
+                }
+            }
+        }
+
+        for path in staged_paths {
+            rt.store.remove_staged_outbox_media(&path);
+        }
+
+        if rooms_evicted
+            && self.ensure_same_runtime(&rt).await.is_ok()
+            && let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+        {
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
+        }
+        Ok(())
+    }
+
     /// Loads full Space orientation details (stages, subspaces, leads, external videoCallUrl,
-    /// membership/wouldJoin consequences, capabilities, and Updates room).
+    /// membership/wouldJoin consequences, capabilities, and Updates room). Automatically evicts
+    /// stale local state ONLY on explicit `NotFound` / `Forbidden` (never on transient `Ok(None)`
+    /// partial-error results).
     pub async fn get_space_detail(&self, space_id: Uuid) -> DomainResult<Option<SpaceDetail>> {
         let rt = self.require_runtime().await?;
-        let mut detail = rt.graphql.get_space_detail(space_id).await?;
+        let mut detail = match rt.graphql.get_space_detail(space_id).await {
+            Ok(Some(d)) => Some(d),
+            Ok(None) => return Ok(None),
+            Err(err @ (DomainError::NotFound(_) | DomainError::Forbidden(_))) => {
+                let _ = self.evict_space_local_state(space_id, &[]).await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(ref mut d) = detail {
+            if let Some(updates_room_id) = d.updates_room_id {
+                let _ = rt
+                    .store
+                    .record_space_rooms(d.summary.id, &[updates_room_id]);
+            }
             let pinned = rt.store.list_pinned_space_ids()?;
             d.summary.is_pinned_local = pinned.contains(&d.summary.id);
             for sub in &mut d.subspaces {
@@ -266,7 +352,8 @@ impl MessengerEngine {
         after: Option<String>,
     ) -> DomainResult<PostPage> {
         let rt = self.require_runtime().await?;
-        rt.graphql
+        let page = rt
+            .graphql
             .list_space_posts(
                 space_id,
                 stage_id,
@@ -275,12 +362,32 @@ impl MessengerEngine {
                 first,
                 after.as_deref(),
             )
-            .await
+            .await?;
+        let mut by_space: std::collections::HashMap<Uuid, Vec<RoomId>> =
+            std::collections::HashMap::new();
+        for post in &page.items {
+            if let Some(ref room) = post.room {
+                by_space
+                    .entry(post.space_id.unwrap_or(space_id))
+                    .or_default()
+                    .push(room.id);
+            }
+        }
+        for (sid, rids) in by_space {
+            let _ = rt.store.record_space_rooms(sid, &rids);
+        }
+        Ok(page)
     }
 
     pub async fn get_post_detail(&self, post_id: Uuid) -> DomainResult<Option<PostItem>> {
         let rt = self.require_runtime().await?;
-        rt.graphql.get_post_detail(post_id).await
+        let post = rt.graphql.get_post_detail(post_id).await?;
+        if let Some(ref item) = post
+            && let (Some(sid), Some(room)) = (item.space_id, item.room.as_ref())
+        {
+            let _ = rt.store.record_space_rooms(sid, &[room.id]);
+        }
+        Ok(post)
     }
 
     pub async fn list_post_responses(
@@ -292,9 +399,21 @@ impl MessengerEngine {
         after: Option<String>,
     ) -> DomainResult<PostPage> {
         let rt = self.require_runtime().await?;
-        rt.graphql
+        let page = rt
+            .graphql
             .list_post_responses(post_id, mine_only, order, first, after.as_deref())
-            .await
+            .await?;
+        let mut by_space: std::collections::HashMap<Uuid, Vec<RoomId>> =
+            std::collections::HashMap::new();
+        for post in &page.items {
+            if let (Some(sid), Some(room)) = (post.space_id, post.room.as_ref()) {
+                by_space.entry(sid).or_default().push(room.id);
+            }
+        }
+        for (sid, rids) in by_space {
+            let _ = rt.store.record_space_rooms(sid, &rids);
+        }
+        Ok(page)
     }
 
     pub async fn vote_poll(&self, post_id: Uuid, option_ids: Vec<Uuid>) -> DomainResult<PostItem> {
@@ -437,6 +556,23 @@ impl MessengerEngine {
         &self,
         document_id: DocumentId,
     ) -> DomainResult<CachedPdfDocument> {
+        self.fetch_document_pdf_inner(document_id, false).await
+    }
+
+    /// Invalidates any locally cached copy of `document_id` and re-downloads fresh verified PDF
+    /// bytes (used by native PDF viewer `Reload` buttons to recover from corrupt or updated files).
+    pub async fn reload_document_pdf(
+        &self,
+        document_id: DocumentId,
+    ) -> DomainResult<CachedPdfDocument> {
+        self.fetch_document_pdf_inner(document_id, true).await
+    }
+
+    async fn fetch_document_pdf_inner(
+        &self,
+        document_id: DocumentId,
+        force_reload: bool,
+    ) -> DomainResult<CachedPdfDocument> {
         let rt = self.require_runtime().await?;
         let target = rt
             .graphql
@@ -453,13 +589,21 @@ impl MessengerEngine {
             .as_deref()
             .ok_or_else(|| DomainError::NotFound("PDF document has no downloadable file".into()))?;
         let cache_key = format!("alkemio-pdf://{}/{}", document_id.0, file_url);
-        let local_path = if let Some(existing) = rt
-            .store
-            .get_cached_media(&cache_key, MediaVariant::Original)?
+        let local_path = if !force_reload
+            && let Some(existing) = rt
+                .store
+                .get_cached_media(&cache_key, MediaVariant::Original)?
         {
             existing
         } else {
+            // Download fresh bytes BEFORE invalidating the previous cached copy so a transient
+            // reload error never destroys the last good verified PDF on disk.
             let bytes = rt.graphql.download_document_pdf_file(file_url).await?;
+            if force_reload {
+                let _ = rt
+                    .store
+                    .invalidate_cached_media(&cache_key, MediaVariant::Original);
+            }
             rt.store
                 .put_cached_media(&cache_key, MediaVariant::Original, &bytes)?
         };
@@ -742,5 +886,603 @@ mod tests {
         assert!(rt.matrix.subscribed_room_interests().is_empty());
         assert!(rt.room_interest_leases.lock().unwrap().is_empty());
         assert!(rt.room_interest_slots.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn evict_space_local_state_releases_active_slots_and_purges_caches() {
+        use alkemio_domain::{
+            ActorId, AuthSession, DeviceId, MatrixIdCodec, SpaceKind, SpaceStatus,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Url::parse("https://alkem.io").unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+
+        let me = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-evict-test".into()),
+                access_token: "tok-evict-test".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let rt = engine.require_runtime().await.unwrap();
+        let space_id = Uuid::new_v4();
+        let updates_room = RoomId(Uuid::new_v4());
+        let other_room = RoomId(Uuid::new_v4());
+
+        rt.store
+            .replace_cached_spaces(&[SpaceSummary {
+                id: space_id,
+                handle: "coastal".into(),
+                display_name: "Coastal".into(),
+                kind: SpaceKind::Space,
+                status: SpaceStatus::Active,
+                member_count: Some(3),
+                ..SpaceSummary::default()
+            }])
+            .unwrap();
+        engine.pin_space(space_id, true).unwrap();
+        engine
+            .set_room_interest_slot("main", Some(updates_room), RoomKind::Updates)
+            .await
+            .unwrap();
+        engine
+            .set_room_interest_slot("wopi:doc1", Some(other_room), RoomKind::Comments)
+            .await
+            .unwrap();
+
+        // Evicting `space_id` with its updates room releases the active `main` slot, purges
+        // pins/caches, and leaves unrelated `wopi:doc1` intact.
+        engine
+            .evict_space_local_state(space_id, &[updates_room])
+            .await
+            .unwrap();
+        assert!(engine.cached_spaces().unwrap().is_empty());
+        assert!(
+            !rt.store
+                .list_pinned_space_ids()
+                .unwrap()
+                .contains(&space_id)
+        );
+        assert_eq!(
+            rt.matrix.subscribed_room_interests(),
+            vec![(other_room, RoomKind::Comments)]
+        );
+    }
+
+    async fn spawn_spaces_http_mock<F>(handler: F) -> Url
+    where
+        F: Fn(&str, &str, &str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = header_str.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..buf.len().min(header_end + content_len)],
+                    )
+                    .to_string();
+                    let (status, content_type, payload) = handler(method, path, &body);
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&payload).await;
+                });
+            }
+        });
+        Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn departed_space_and_forbidden_detail_evict_recorded_rooms_while_ok_none_preserves() {
+        use alkemio_domain::{
+            ActorId, AuthSession, DeviceId, MatrixIdCodec, RoomCapabilities, RoomSummary,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let space_keep = Uuid::new_v4();
+        let space_depart = Uuid::new_v4();
+        let space_forbid = Uuid::new_v4();
+        let updates_room = RoomId(Uuid::new_v4());
+        let comments_room = RoomId(Uuid::new_v4());
+        let dm_room = RoomId(Uuid::new_v4());
+        let post_id = Uuid::new_v4();
+
+        let spaces_phase = Arc::new(AtomicUsize::new(0));
+        let detail_phase = Arc::new(AtomicUsize::new(0));
+        let sp = spaces_phase.clone();
+        let dp = detail_phase.clone();
+
+        let base = spawn_spaces_http_mock(move |_method, path, body| {
+            assert_eq!(path, "/graphql");
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            let query = v["query"].as_str().unwrap_or_default();
+            if query.contains("NativeMySpaces") {
+                let mut edges = vec![serde_json::json!({
+                    "node": {
+                        "id": space_keep,
+                        "handle": "keep-lab",
+                        "url": "/hub/keep-lab",
+                        "kind": "SPACE",
+                        "status": "ACTIVE",
+                        "depth": 0,
+                        "audience": "REGISTERED",
+                        "memberCount": 5,
+                        "about": { "displayName": "Keep Lab" },
+                        "parent": null,
+                        "currentStage": null
+                    }
+                })];
+                if sp.load(Ordering::SeqCst) == 0 {
+                    edges.push(serde_json::json!({
+                        "node": {
+                            "id": space_depart,
+                            "handle": "depart-lab",
+                            "url": "/hub/depart-lab",
+                            "kind": "SPACE",
+                            "status": "ACTIVE",
+                            "depth": 0,
+                            "audience": "REGISTERED",
+                            "memberCount": 2,
+                            "about": { "displayName": "Depart Lab" },
+                            "parent": null,
+                            "currentStage": null
+                        }
+                    }));
+                    edges.push(serde_json::json!({
+                        "node": {
+                            "id": space_forbid,
+                            "handle": "forbid-lab",
+                            "url": "/hub/forbid-lab",
+                            "kind": "SPACE",
+                            "status": "ACTIVE",
+                            "depth": 0,
+                            "audience": "REGISTERED",
+                            "memberCount": 2,
+                            "about": { "displayName": "Forbid Lab" },
+                            "parent": null,
+                            "currentStage": null
+                        }
+                    }));
+                }
+                let payload = serde_json::json!({
+                    "data": {
+                        "spaces": {
+                            "edges": edges,
+                            "pageInfo": { "endCursor": null, "hasNextPage": false }
+                        },
+                        "viewer": { "recentSpaces": [] }
+                    }
+                });
+                (200, "application/json", payload.to_string().into_bytes())
+            } else if query.contains("NativeSpaceDetail") {
+                let id_str = v["variables"]["id"].as_str().unwrap_or_default();
+                if id_str == space_depart.to_string() {
+                    let payload = serde_json::json!({
+                        "data": {
+                            "node": {
+                                "__typename": "Space",
+                                "id": space_depart,
+                                "handle": "depart-lab",
+                                "url": "/hub/depart-lab",
+                                "kind": "SPACE",
+                                "status": "ACTIVE",
+                                "depth": 0,
+                                "audience": "REGISTERED",
+                                "memberCount": 2,
+                                "about": { "displayName": "Depart Lab" },
+                                "parent": null,
+                                "currentStage": null,
+                                "tags": [],
+                                "videoCallUrl": null,
+                                "stages": [],
+                                "subspaces": [],
+                                "leads": [],
+                                "host": null,
+                                "membership": null,
+                                "can": {
+                                    "read": true, "update": false, "createPost": false,
+                                    "createEvent": false, "createDocument": false, "invite": false,
+                                    "readActivity": true, "join": false, "apply": false
+                                }
+                            },
+                            "subtree": { "edges": [{ "node": { "id": updates_room.0 } }] }
+                        }
+                    });
+                    (200, "application/json", payload.to_string().into_bytes())
+                } else if id_str == space_forbid.to_string() {
+                    if dp.load(Ordering::SeqCst) == 0 {
+                        // Transient partial-error `Ok(None)` must NOT evict local pins/cache!
+                        let payload = serde_json::json!({
+                            "data": { "node": null, "subtree": null },
+                            "errors": [{ "message": "temporary resolver glitch" }]
+                        });
+                        (200, "application/json", payload.to_string().into_bytes())
+                    } else {
+                        // Explicit FORBIDDEN (no data) MUST evict!
+                        let payload = serde_json::json!({
+                            "data": null,
+                            "errors": [{
+                                "message": "forbidden",
+                                "extensions": { "code": "FORBIDDEN" }
+                            }]
+                        });
+                        (200, "application/json", payload.to_string().into_bytes())
+                    }
+                } else {
+                    (200, "application/json", b"{\"data\":{\"node\":null}}".to_vec())
+                }
+            } else if query.contains("NativeSpacePosts") {
+                let payload = serde_json::json!({
+                    "data": {
+                        "spacePosts": {
+                            "edges": [{
+                                "node": {
+                                    "id": post_id,
+                                    "handle": "post-1",
+                                    "contentKind": "text",
+                                    "status": "PUBLISHED",
+                                    "url": "/hub/depart-lab/p/1",
+                                    "createdAt": "2026-12-24T12:00:00Z",
+                                    "updatedAt": "2026-12-24T12:00:00Z",
+                                    "about": { "displayName": "Post 1" },
+                                    "space": { "id": space_depart },
+                                    "stage": null,
+                                    "author": null,
+                                    "room": { "id": comments_room.0, "kind": "comments", "messageCount": 1, "can": { "createMessage": true } },
+                                    "reactions": { "total": 0, "myReactionEmoji": null },
+                                    "parentPost": null,
+                                    "responseCount": 0,
+                                    "content": { "__typename": "Other" },
+                                    "can": { "read": true, "update": false, "delete": false, "react": true, "vote": false, "respond": false }
+                                }
+                            }],
+                            "pageInfo": { "endCursor": null, "hasNextPage": false }
+                        }
+                    }
+                });
+                (200, "application/json", payload.to_string().into_bytes())
+            } else {
+                (400, "application/json", b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+
+        let me = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-depart".into()),
+                access_token: "tok-depart".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let rt = engine.require_runtime().await.unwrap();
+        // Initial load caches all 3 spaces.
+        let initial = engine.list_my_spaces().await.unwrap();
+        assert_eq!(initial.len(), 3);
+        engine.pin_space(space_depart, true).unwrap();
+        engine.pin_space(space_forbid, true).unwrap();
+
+        // Discover `updates_room` via `get_space_detail` and `comments_room` via `list_space_posts`.
+        let detail = engine
+            .get_space_detail(space_depart)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.updates_room_id, Some(updates_room));
+        let posts = engine
+            .list_space_posts(space_depart, None, None, PostOrder::Newest, 20, None)
+            .await
+            .unwrap();
+        assert_eq!(posts.items.len(), 1);
+
+        // Cache DM + Updates + Comments rooms locally (with `context: None`, matching prod!).
+        let mk_room = |id: RoomId, kind: RoomKind| RoomSummary {
+            id,
+            matrix_room_id: format!("!{}:alkem.io", id.0),
+            kind,
+            title: "R".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R".into(),
+            avatar_color_index: 0,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: Vec::new(),
+            typing_names: Vec::new(),
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: Vec::new(),
+            active_call_memberships: Vec::new(),
+            folder_ids: Vec::new(),
+            context: None,
+            capabilities: RoomCapabilities::default(),
+        };
+        rt.store
+            .upsert_room(&mk_room(dm_room, RoomKind::Direct))
+            .unwrap();
+        rt.store
+            .upsert_room(&mk_room(updates_room, RoomKind::Updates))
+            .unwrap();
+        rt.store
+            .upsert_room(&mk_room(comments_room, RoomKind::Comments))
+            .unwrap();
+
+        engine
+            .set_room_interest_slot("main", Some(comments_room), RoomKind::Comments)
+            .await
+            .unwrap();
+
+        // 1. Transient `Ok(None)` on `space_forbid` must NOT evict its pin or cache!
+        assert!(
+            engine
+                .get_space_detail(space_forbid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rt.store
+                .list_pinned_space_ids()
+                .unwrap()
+                .contains(&space_forbid)
+        );
+        assert!(
+            engine
+                .cached_spaces()
+                .unwrap()
+                .iter()
+                .any(|s| s.id == space_forbid)
+        );
+
+        // 2. Explicit `Forbidden` on `space_forbid` MUST evict its pin and cache!
+        detail_phase.store(1, Ordering::SeqCst);
+        let err = engine.get_space_detail(space_forbid).await.unwrap_err();
+        assert!(matches!(err, DomainError::Forbidden(_)));
+        assert!(
+            !rt.store
+                .list_pinned_space_ids()
+                .unwrap()
+                .contains(&space_forbid)
+        );
+        assert!(
+            !engine
+                .cached_spaces()
+                .unwrap()
+                .iter()
+                .any(|s| s.id == space_forbid)
+        );
+
+        // 3. `list_my_spaces` departure of `space_depart` automatically purges BOTH `updates_room`
+        //    and `comments_room` (via `space_rooms` with empty explicit room list), releases the
+        //    active `RoomInterest` slot, emits `RoomsUpdated`, and leaves `dm_room` untouched!
+        let mut rx = engine.subscribe();
+        spaces_phase.store(1, Ordering::SeqCst);
+        let remaining = engine.list_my_spaces().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, space_keep);
+        assert!(
+            !rt.store
+                .list_pinned_space_ids()
+                .unwrap()
+                .contains(&space_depart)
+        );
+        assert!(rt.store.get_room(updates_room).unwrap().is_none());
+        assert!(rt.store.get_room(comments_room).unwrap().is_none());
+        assert!(rt.store.get_room(dm_room).unwrap().is_some());
+        assert!(rt.matrix.subscribed_room_interests().is_empty());
+
+        let mut saw_rooms_updated = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::CoreEvent::RoomsUpdated(rooms) = ev {
+                saw_rooms_updated = rooms.iter().any(|r| r.id == dm_room)
+                    && !rooms
+                        .iter()
+                        .any(|r| r.id == updates_room || r.id == comments_room);
+            }
+        }
+        assert!(
+            saw_rooms_updated,
+            "evicting space rooms must publish RoomsUpdated"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_document_pdf_preserves_cache_on_failure_and_replaces_on_success() {
+        use alkemio_domain::{ActorId, AuthSession, DeviceId, MatrixIdCodec};
+        use std::sync::atomic::AtomicUsize;
+
+        let doc_id = DocumentId(Uuid::new_v4());
+        let file_id = Uuid::new_v4();
+        let file_phase = Arc::new(AtomicUsize::new(0));
+        let fp = file_phase.clone();
+
+        let base = spawn_spaces_http_mock(move |_method, path, body| {
+            if path == "/graphql" {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                let query = v["query"].as_str().unwrap_or_default();
+                assert!(query.contains("NativeResolveDocumentTarget"));
+                let payload = serde_json::json!({
+                    "data": {
+                        "node": {
+                            "__typename": "Document",
+                            "id": doc_id.0,
+                            "docType": "PDF",
+                            "engine": "pdf",
+                            "updatedAt": "2026-12-24T12:00:00Z",
+                            "draftExpiresAt": null,
+                            "url": format!("/docs/{}", doc_id.0),
+                            "about": { "displayName": "Quarterly Report" },
+                            "preview": null,
+                            "contentFile": {
+                                "id": file_id,
+                                "url": format!("/api/files/{file_id}"),
+                                "mime": "application/pdf",
+                                "size": 16
+                            },
+                            "can": { "read": true, "edit": false, "rename": false, "delete": false, "share": false, "sign": false }
+                        }
+                    }
+                });
+                (200, "application/json", payload.to_string().into_bytes())
+            } else if path == format!("/api/files/{file_id}") {
+                match fp.load(Ordering::SeqCst) {
+                    0 => (200, "application/pdf", b"%PDF-1.7-v1-body".to_vec()),
+                    1 => (500, "text/plain", b"temporary error".to_vec()),
+                    _ => (200, "application/pdf", b"%PDF-1.7-v2-fresh".to_vec()),
+                }
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            }
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+
+        let me = ActorId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-pdf".into()),
+                access_token: "tok-pdf".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        // 1. Initial fetch caches v1 bytes.
+        let v1 = engine.fetch_document_pdf(doc_id).await.unwrap();
+        assert_eq!(std::fs::read(&v1.local_path).unwrap(), b"%PDF-1.7-v1-body");
+
+        // 2. Failed reload (HTTP 500) returns error AND preserves v1 cached copy on disk!
+        file_phase.store(1, Ordering::SeqCst);
+        let err = engine.reload_document_pdf(doc_id).await.unwrap_err();
+        assert!(matches!(err, DomainError::Unavailable(_)));
+        let still_v1 = engine.fetch_document_pdf(doc_id).await.unwrap();
+        assert_eq!(
+            std::fs::read(&still_v1.local_path).unwrap(),
+            b"%PDF-1.7-v1-body"
+        );
+
+        // 3. Successful reload (HTTP 200) replaces cached copy with v2 bytes!
+        file_phase.store(2, Ordering::SeqCst);
+        let v2 = engine.reload_document_pdf(doc_id).await.unwrap();
+        assert_eq!(std::fs::read(&v2.local_path).unwrap(), b"%PDF-1.7-v2-fresh");
     }
 }

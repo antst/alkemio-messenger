@@ -591,6 +591,24 @@ public enum ClarityStrings {
     public static let pdfPageOf = "Page {current} of {total}"
     public static let pdfDownload = "Save PDF…"
     public static let pdfShare = "Share PDF"
+    public static let pdfSavedTo = "Saved to {filename}"
+    public static let activityGroupSummarySingleActor = "{first} · {count} updates on {target}"
+    public static let activityGroupSummaryTwo = "{first} and {second} · {count} updates on {target}"
+    public static let activityGroupSummaryThree = "{first}, {second} and 1 other · {count} updates on {target}"
+    public static let activityGroupSummaryMany = "{first}, {second} and {others} others · {count} updates on {target}"
+    public static let activityGroupExpand = "Show {count} updates"
+    public static let activityGroupCollapse = "Collapse"
+    public static let spacesMemoDock = "Dock memo"
+    public static let spacesMemoPopout = "Open in window"
+    public static let spacesCmdOutline = "Space outline"
+    public static let spacesCmdDiscussion = "Toggle discussion"
+    public static let spacesCmdReviewMode = "Toggle responses"
+    public static let spacesCmdExitReview = "Exit responses"
+    public static let spacesCmdJourneyBack = "Back"
+    public static let spacesCmdReturnStrip = "Return to previous item"
+    public static let spacesCmdDockedMemo = "Toggle docked memo"
+    public static let spacesCmdNextStage = "Next stage"
+    public static let spacesCmdPrevStage = "Previous stage"
 
     public static let allByKey: [String: String] = [
         "app.name": "Alkemio",
@@ -1178,6 +1196,24 @@ public enum ClarityStrings {
         "pdf.page_of": "Page {current} of {total}",
         "pdf.download": "Save PDF…",
         "pdf.share": "Share PDF",
+        "pdf.saved_to": "Saved to {filename}",
+        "activity.group_summary_single_actor": "{first} · {count} updates on {target}",
+        "activity.group_summary_two": "{first} and {second} · {count} updates on {target}",
+        "activity.group_summary_three": "{first}, {second} and 1 other · {count} updates on {target}",
+        "activity.group_summary_many": "{first}, {second} and {others} others · {count} updates on {target}",
+        "activity.group_expand": "Show {count} updates",
+        "activity.group_collapse": "Collapse",
+        "spaces.memo_dock": "Dock memo",
+        "spaces.memo_popout": "Open in window",
+        "spaces.cmd_outline": "Space outline",
+        "spaces.cmd_discussion": "Toggle discussion",
+        "spaces.cmd_review_mode": "Toggle responses",
+        "spaces.cmd_exit_review": "Exit responses",
+        "spaces.cmd_journey_back": "Back",
+        "spaces.cmd_return_strip": "Return to previous item",
+        "spaces.cmd_docked_memo": "Toggle docked memo",
+        "spaces.cmd_next_stage": "Next stage",
+        "spaces.cmd_prev_stage": "Previous stage",
     ]
 
     public static func format(_ template: String, _ values: [String: String]) -> String {

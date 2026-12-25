@@ -35,6 +35,7 @@ use alkemio_domain::{
     evaluate_wopi_navigation as domain_evaluate_wopi_navigation,
     format_call_elapsed_duration as domain_format_call_elapsed_duration,
     format_file_size_label as domain_format_file_size_label,
+    group_activity_briefing_items as domain_group_activity_briefing_items,
     infer_mime_type_from_filename as domain_infer_mime_type,
     media_kind_for_mime as domain_media_kind_for_mime,
     mention_replacement_text as domain_mention_replacement_text,
@@ -511,6 +512,21 @@ pub mod ffi {
         pub invitation_accept_event: String,
         pub invitation_reject_event: String,
         pub briefing_section: CppActivityBriefingSection,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppActivityBriefingGroup {
+        pub group_id: String,
+        pub section: CppActivityBriefingSection,
+        pub primary_item_id: String,
+        pub item_ids: Vec<String>,
+        pub target_post_id: String,
+        pub target_title: String,
+        pub actor_names: Vec<String>,
+        pub total_count: u32,
+        pub unread_count: u32,
+        pub latest_created_at_ms: i64,
+        pub is_grouped: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -2428,6 +2444,12 @@ pub mod ffi {
             document_id: &str,
         ) -> CppStringResult;
         fn fetch_document_pdf_json(self: &CppAlkemioClient, document_id: &str) -> CppStringResult;
+        fn reload_document_pdf_json(self: &CppAlkemioClient, document_id: &str) -> CppStringResult;
+        fn evict_space_local_state(
+            self: &CppAlkemioClient,
+            space_id: &str,
+            space_room_ids: &[String],
+        ) -> CppUnitResult;
 
         // WP-M6: MatrixRTC call signaling
         fn join_call(self: &CppAlkemioClient, room_id: &str, call_id: &str)
@@ -2548,6 +2570,12 @@ pub mod ffi {
             voted_poll_post_ids: &[String],
             completed_queue_item_ids: &[String],
         ) -> CppActivityBriefingSection;
+        fn group_activity_briefing_items(
+            items: &[CppAlkemioNotificationItem],
+            answered_request_ids: &[String],
+            voted_poll_post_ids: &[String],
+            completed_queue_item_ids: &[String],
+        ) -> Vec<CppActivityBriefingGroup>;
         fn evaluate_poll_selection(
             min_choices: u32,
             max_choices: u32,
@@ -4114,20 +4142,7 @@ pub fn format_file_size_label(bytes: u64) -> String {
     domain_format_file_size_label(bytes)
 }
 
-pub fn classify_activity_briefing_section(
-    item: &ffi::CppAlkemioNotificationItem,
-    answered_request_ids: &[String],
-    voted_poll_post_ids: &[String],
-    completed_queue_item_ids: &[String],
-) -> ffi::CppActivityBriefingSection {
-    let parse_set = |ids: &[String]| -> std::collections::HashSet<Uuid> {
-        ids.iter()
-            .filter_map(|s| Uuid::parse_str(s.trim()).ok())
-            .collect()
-    };
-    let answered = parse_set(answered_request_ids);
-    let voted = parse_set(voted_poll_post_ids);
-    let completed = parse_set(completed_queue_item_ids);
+fn cpp_notification_to_domain(item: &ffi::CppAlkemioNotificationItem) -> AlkemioNotificationItem {
     let invitation_action = if item.has_invitation_action {
         Uuid::parse_str(item.invitation_request_id.trim())
             .ok()
@@ -4140,7 +4155,7 @@ pub fn classify_activity_briefing_section(
     } else {
         None
     };
-    let domain_item = AlkemioNotificationItem {
+    AlkemioNotificationItem {
         id: Uuid::parse_str(item.id.trim()).unwrap_or_else(|_| Uuid::nil()),
         category: item.category.clone(),
         kind: item.kind.clone(),
@@ -4162,13 +4177,67 @@ pub fn classify_activity_briefing_section(
         target_request_id: Uuid::parse_str(item.target_request_id.trim()).ok(),
         invitation_action,
         briefing_section: ActivityBriefingSection::Earlier,
+    }
+}
+
+pub fn classify_activity_briefing_section(
+    item: &ffi::CppAlkemioNotificationItem,
+    answered_request_ids: &[String],
+    voted_poll_post_ids: &[String],
+    completed_queue_item_ids: &[String],
+) -> ffi::CppActivityBriefingSection {
+    let parse_set = |ids: &[String]| -> std::collections::HashSet<Uuid> {
+        ids.iter()
+            .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+            .collect()
     };
+    let answered = parse_set(answered_request_ids);
+    let voted = parse_set(voted_poll_post_ids);
+    let completed = parse_set(completed_queue_item_ids);
+    let domain_item = cpp_notification_to_domain(item);
     map_briefing_section(domain_classify_activity_briefing_section(
         &domain_item,
         &answered,
         &voted,
         &completed,
     ))
+}
+
+pub fn group_activity_briefing_items(
+    items: &[ffi::CppAlkemioNotificationItem],
+    answered_request_ids: &[String],
+    voted_poll_post_ids: &[String],
+    completed_queue_item_ids: &[String],
+) -> Vec<ffi::CppActivityBriefingGroup> {
+    let parse_set = |ids: &[String]| -> std::collections::HashSet<Uuid> {
+        ids.iter()
+            .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+            .collect()
+    };
+    let answered = parse_set(answered_request_ids);
+    let voted = parse_set(voted_poll_post_ids);
+    let completed = parse_set(completed_queue_item_ids);
+    let domain_items: Vec<AlkemioNotificationItem> =
+        items.iter().map(cpp_notification_to_domain).collect();
+    domain_group_activity_briefing_items(&domain_items, &answered, &voted, &completed)
+        .into_iter()
+        .map(|g| ffi::CppActivityBriefingGroup {
+            group_id: g.group_id,
+            section: map_briefing_section(g.section),
+            primary_item_id: g.primary_item_id.to_string(),
+            item_ids: g.item_ids.into_iter().map(|id| id.to_string()).collect(),
+            target_post_id: g
+                .target_post_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            target_title: g.target_title.unwrap_or_default(),
+            actor_names: g.actor_names,
+            total_count: g.total_count,
+            unread_count: g.unread_count,
+            latest_created_at_ms: g.latest_created_at_ms,
+            is_grouped: g.is_grouped,
+        })
+        .collect()
 }
 
 pub fn evaluate_poll_selection(
@@ -6945,6 +7014,54 @@ impl CppAlkemioClient {
             }
         };
         json_string_result(self.rt.block_on(self.engine.fetch_document_pdf(doc_id)))
+    }
+
+    pub fn reload_document_pdf_json(&self, document_id: &str) -> ffi::CppStringResult {
+        let doc_id = match parse_uuid(document_id, "document_id") {
+            Ok(u) => DocumentId(u),
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.reload_document_pdf(doc_id)))
+    }
+
+    pub fn evict_space_local_state(
+        &self,
+        space_id: &str,
+        space_room_ids: &[String],
+    ) -> ffi::CppUnitResult {
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let mut rooms = Vec::with_capacity(space_room_ids.len());
+        for raw in space_room_ids {
+            match parse_uuid(raw, "space_room_id") {
+                Ok(u) => rooms.push(RoomId(u)),
+                Err(err) => {
+                    return ffi::CppUnitResult {
+                        error: map_error(err),
+                    };
+                }
+            }
+        }
+        match self
+            .rt
+            .block_on(self.engine.evict_space_local_state(sid, &rooms))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
     }
 }
 

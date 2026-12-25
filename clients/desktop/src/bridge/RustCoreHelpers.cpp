@@ -427,15 +427,8 @@ QString mapBriefingSection(cb::CppActivityBriefingSection s) {
     }
     return QStringLiteral("earlier");
 }
-#endif
 
-} // namespace
-
-QString RustCoreHelpers::classifyActivityBriefingSection(const AlkemioNotificationItemDto &item,
-                                                         const QStringList &answeredRequestIds,
-                                                         const QStringList &votedPollPostIds,
-                                                         const QStringList &completedQueueItemIds) {
-#ifdef ALKEMIO_HAS_CPP_BRIDGE
+cb::CppAlkemioNotificationItem toCppNotificationItem(const AlkemioNotificationItemDto &item) {
     cb::CppAlkemioNotificationItem cppItem{};
     cppItem.id = normalizeUuidForRust(item.id);
     cppItem.category = item.category.toStdString();
@@ -466,21 +459,33 @@ QString RustCoreHelpers::classifyActivityBriefingSection(const AlkemioNotificati
     cppItem.invitation_accept_event = item.invitationAcceptEvent.toStdString();
     cppItem.invitation_reject_event = item.invitationRejectEvent.toStdString();
     cppItem.briefing_section = cb::CppActivityBriefingSection::Earlier;
+    return cppItem;
+}
 
-    auto toRustVec = [](const QStringList &list) {
-        std::vector<rust::String> out;
-        out.reserve(static_cast<std::size_t>(list.size()));
-        for (const auto &s : list) {
-            const std::string norm = normalizeUuidForRust(s);
-            if (!norm.empty()) {
-                out.emplace_back(norm);
-            }
+std::vector<rust::String> toRustUuidVec(const QStringList &list) {
+    std::vector<rust::String> out;
+    out.reserve(static_cast<std::size_t>(list.size()));
+    for (const auto &s : list) {
+        const std::string norm = normalizeUuidForRust(s);
+        if (!norm.empty()) {
+            out.emplace_back(norm);
         }
-        return out;
-    };
-    const auto ans = toRustVec(answeredRequestIds);
-    const auto vot = toRustVec(votedPollPostIds);
-    const auto cmp = toRustVec(completedQueueItemIds);
+    }
+    return out;
+}
+#endif
+
+} // namespace
+
+QString RustCoreHelpers::classifyActivityBriefingSection(const AlkemioNotificationItemDto &item,
+                                                         const QStringList &answeredRequestIds,
+                                                         const QStringList &votedPollPostIds,
+                                                         const QStringList &completedQueueItemIds) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    const cb::CppAlkemioNotificationItem cppItem = toCppNotificationItem(item);
+    const auto ans = toRustUuidVec(answeredRequestIds);
+    const auto vot = toRustUuidVec(votedPollPostIds);
+    const auto cmp = toRustUuidVec(completedQueueItemIds);
     const auto sec = cb::classify_activity_briefing_section(
         cppItem,
         rust::Slice<const rust::String>(ans.data(), ans.size()),
@@ -495,6 +500,83 @@ QString RustCoreHelpers::classifyActivityBriefingSection(const AlkemioNotificati
         return item.briefingSection;
     }
     return item.isRead ? QStringLiteral("earlier") : QStringLiteral("moved");
+#endif
+}
+
+QVector<ActivityBriefingGroupDto> RustCoreHelpers::groupActivityBriefingItems(
+    const QVector<AlkemioNotificationItemDto> &items,
+    const QStringList &answeredRequestIds,
+    const QStringList &votedPollPostIds,
+    const QStringList &completedQueueItemIds) {
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    std::vector<cb::CppAlkemioNotificationItem> cppItems;
+    cppItems.reserve(static_cast<std::size_t>(items.size()));
+    QHash<QString, QString> itemUuidToOrig;
+    QHash<QString, QString> postUuidToOrig;
+    for (const auto &it : items) {
+        cb::CppAlkemioNotificationItem cppIt = toCppNotificationItem(it);
+        itemUuidToOrig.insert(QString::fromStdString(std::string(cppIt.id)), it.id);
+        if (!it.targetPostId.isEmpty()) {
+            postUuidToOrig.insert(QString::fromStdString(std::string(cppIt.target_post_id)), it.targetPostId);
+        }
+        cppItems.push_back(std::move(cppIt));
+    }
+    const auto ans = toRustUuidVec(answeredRequestIds);
+    const auto vot = toRustUuidVec(votedPollPostIds);
+    const auto cmp = toRustUuidVec(completedQueueItemIds);
+    const auto groups = cb::group_activity_briefing_items(
+        rust::Slice<const cb::CppAlkemioNotificationItem>(cppItems.data(), cppItems.size()),
+        rust::Slice<const rust::String>(ans.data(), ans.size()),
+        rust::Slice<const rust::String>(vot.data(), vot.size()),
+        rust::Slice<const rust::String>(cmp.data(), cmp.size()));
+
+    QVector<ActivityBriefingGroupDto> out;
+    out.reserve(static_cast<int>(groups.size()));
+    for (const auto &g : groups) {
+        ActivityBriefingGroupDto dto;
+        dto.groupId = toQStr(g.group_id);
+        dto.section = mapBriefingSection(g.section);
+        const QString primUuid = toQStr(g.primary_item_id);
+        dto.primaryItemId = itemUuidToOrig.value(primUuid, primUuid);
+        for (const auto &rawId : g.item_ids) {
+            const QString u = toQStr(rawId);
+            dto.itemIds.append(itemUuidToOrig.value(u, u));
+        }
+        const QString postUuid = toQStr(g.target_post_id);
+        dto.targetPostId = postUuid.isEmpty() ? QString() : postUuidToOrig.value(postUuid, postUuid);
+        dto.targetTitle = toQStr(g.target_title);
+        for (const auto &name : g.actor_names) {
+            dto.actorNames.append(toQStr(name));
+        }
+        dto.totalCount = static_cast<int>(g.total_count);
+        dto.unreadCount = static_cast<int>(g.unread_count);
+        dto.latestCreatedAtMs = g.latest_created_at_ms;
+        dto.isGrouped = g.is_grouped;
+        out.append(std::move(dto));
+    }
+    return out;
+#else
+    QVector<ActivityBriefingGroupDto> out;
+    out.reserve(items.size());
+    for (const auto &it : items) {
+        ActivityBriefingGroupDto dto;
+        dto.groupId = it.id;
+        dto.section = classifyActivityBriefingSection(
+            it, answeredRequestIds, votedPollPostIds, completedQueueItemIds);
+        dto.primaryItemId = it.id;
+        dto.itemIds = {it.id};
+        dto.targetPostId = it.targetPostId;
+        dto.targetTitle = it.title;
+        if (!it.actorName.trimmed().isEmpty()) {
+            dto.actorNames = {it.actorName.trimmed()};
+        }
+        dto.totalCount = 1;
+        dto.unreadCount = it.isRead ? 0 : 1;
+        dto.latestCreatedAtMs = it.createdAtMs;
+        dto.isGrouped = false;
+        out.append(std::move(dto));
+    }
+    return out;
 #endif
 }
 

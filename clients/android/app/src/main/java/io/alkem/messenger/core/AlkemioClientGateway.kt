@@ -417,6 +417,9 @@ interface AlkemioClientGateway {
     suspend fun fetchDocumentPdf(documentUuid: String): FfiCachedPdfDocument {
         throw UnsupportedOperationException("fetchDocumentPdf not implemented")
     }
+    suspend fun reloadDocumentPdf(documentUuid: String): FfiCachedPdfDocument =
+        fetchDocumentPdf(documentUuid)
+    suspend fun evictSpaceLocalState(spaceUuid: String, spaceRoomUuids: List<String>) {}
     suspend fun fetchRoomMessageContext(
         roomUuid: String,
         eventUuid: String,
@@ -755,6 +758,10 @@ class RealAlkemioClientGateway(
         client.resolveDocumentTarget(documentUuid)
     override suspend fun fetchDocumentPdf(documentUuid: String): FfiCachedPdfDocument =
         client.fetchDocumentPdf(documentUuid)
+    override suspend fun reloadDocumentPdf(documentUuid: String): FfiCachedPdfDocument =
+        client.reloadDocumentPdf(documentUuid)
+    override suspend fun evictSpaceLocalState(spaceUuid: String, spaceRoomUuids: List<String>) =
+        client.evictSpaceLocalState(spaceUuid, spaceRoomUuids)
     override suspend fun fetchRoomMessageContext(
         roomUuid: String,
         eventUuid: String,

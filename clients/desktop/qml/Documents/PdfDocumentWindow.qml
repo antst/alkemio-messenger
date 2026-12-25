@@ -194,6 +194,23 @@ ApplicationWindow {
                     }
                 }
 
+                // Reload PDF (invalidates local cache via Rust `reload_document_pdf_json`)
+                ClarityButton {
+                    objectName: "pdfReloadBtn"
+                    variant: "secondary"
+                    implicitHeight: 32
+                    iconSource: ClarityIcons.statusRefresh
+                    text: ClarityStrings.officeReload
+                    enabled: !win.isLoading
+                    onClicked: {
+                        if (win.docController && typeof win.docController.reloadDocument === "function") {
+                            win.docController.reloadDocument()
+                        } else if (win.docController && typeof win.docController.reloadPdf === "function") {
+                            win.docController.reloadPdf()
+                        }
+                    }
+                }
+
                 // Save PDF…
                 ClarityButton {
                     objectName: "pdfSaveBtn"
@@ -220,7 +237,8 @@ ApplicationWindow {
                 ClarityButton {
                     objectName: "pdfDiscussionToggleBtn"
                     visible: win.hasDiscussion
-                    variant: win.discussionVisible ? "tonal" : "secondary"
+                    variant: "secondary"
+                    active: win.discussionVisible
                     implicitHeight: 32
                     iconSource: ClarityIcons.spacesDiscussion
                     text: ClarityStrings.spacesDiscussion
@@ -255,7 +273,7 @@ ApplicationWindow {
                     readonly property real basePageWidth: Math.min(760, Math.max(460, width - 80))
                     readonly property real zoomedPageWidth: Math.round(basePageWidth * win.zoomFactor)
 
-                    visible: !win.isLoading && win.errorText.length === 0 && win.pageCount > 0
+                    visible: win.pageCount > 0 && (!win.isLoading || win.renderRevision > 0)
                     anchors.fill: parent
                     clip: true
                     model: win.pageCount
@@ -336,10 +354,69 @@ ApplicationWindow {
                     }
                 }
 
-                // Loading state
+                // Calm dismissible inline reload-error banner (keeps live valid PDF visible!)
+                Rectangle {
+                    objectName: "pdfInlineErrorBanner"
+                    visible: !win.isLoading && win.errorText.length > 0 && win.pageCount > 0
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.margins: ClarityTokens.space_s12
+                    implicitHeight: inlineErrRow.implicitHeight + ClarityTokens.space_s16
+                    radius: ClarityTokens.radius_r10
+                    color: ClarityTokens.surfaceOverlay
+                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    border.color: ClarityTokens.danger
+                    z: 20
+
+                    RowLayout {
+                        id: inlineErrRow
+                        anchors.fill: parent
+                        anchors.leftMargin: ClarityTokens.space_s12
+                        anchors.rightMargin: ClarityTokens.space_s8
+                        spacing: ClarityTokens.space_s8
+
+                        Text {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: win.errorText
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            wrapMode: Text.Wrap
+                        }
+
+                        ClarityButton {
+                            objectName: "pdfInlineRetryBtn"
+                            variant: "secondary"
+                            implicitHeight: 26
+                            text: ClarityStrings.officeReload
+                            onClicked: {
+                                if (win.docController && typeof win.docController.reloadDocument === "function") {
+                                    win.docController.reloadDocument()
+                                }
+                            }
+                        }
+
+                        ClarityButton {
+                            objectName: "pdfInlineDismissBtn"
+                            variant: "icon"
+                            implicitHeight: 26
+                            implicitWidth: 26
+                            iconSource: ClarityIcons.actionClose
+                            accessibleLabel: ClarityStrings.inspectorClose
+                            onClicked: {
+                                if (win.docController && typeof win.docController.clearError === "function") {
+                                    win.docController.clearError()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Loading state (shown only before first valid PDF page loads)
                 ColumnLayout {
                     objectName: "pdfLoadingState"
-                    visible: win.isLoading
+                    visible: win.isLoading && win.pageCount === 0
                     anchors.centerIn: parent
                     spacing: ClarityTokens.space_s12
 
@@ -356,10 +433,10 @@ ApplicationWindow {
                     }
                 }
 
-                // Error state with retry + Save PDF / Open in browser fallbacks
+                // Full-screen error state (only when no valid PDF is loaded yet)
                 ColumnLayout {
                     objectName: "pdfErrorState"
-                    visible: !win.isLoading && win.errorText.length > 0
+                    visible: !win.isLoading && win.errorText.length > 0 && win.pageCount === 0
                     anchors.centerIn: parent
                     width: Math.min(460, parent.width - ClarityTokens.space_s32)
                     spacing: ClarityTokens.space_s12
@@ -383,7 +460,13 @@ ApplicationWindow {
                             variant: "primary"
                             implicitHeight: 34
                             text: ClarityStrings.officeReload
-                            onClicked: if (win.docController) win.docController.reloadPdf()
+                            onClicked: {
+                                if (win.docController && typeof win.docController.reloadDocument === "function") {
+                                    win.docController.reloadDocument()
+                                } else if (win.docController && typeof win.docController.reloadPdf === "function") {
+                                    win.docController.reloadPdf()
+                                }
+                            }
                         }
 
                         ClarityButton {
@@ -405,6 +488,35 @@ ApplicationWindow {
                             text: ClarityStrings.officeOpenInBrowser
                             onClicked: if (win.docController) win.docController.openInBrowser()
                         }
+                    }
+                }
+
+                // Subtle save confirmation toast (`ClarityStrings.pdfSavedTo`)
+                Rectangle {
+                    objectName: "pdfSavedToast"
+                    readonly property string savedName:
+                        (win.docController && win.docController.lastSavedFilename)
+                        ? String(win.docController.lastSavedFilename) : ""
+                    visible: savedName.length > 0
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: ClarityTokens.space_s16
+                    radius: ClarityTokens.radius_capsule
+                    color: ClarityTokens.surfaceOverlay
+                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    border.color: ClarityTokens.separator
+                    implicitHeight: 30
+                    implicitWidth: savedToastTxt.implicitWidth + ClarityTokens.space_s20
+
+                    Text {
+                        id: savedToastTxt
+                        objectName: "pdfSavedToastText"
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: ClarityStrings.format(ClarityStrings.pdfSavedTo, { filename: parent.savedName })
+                        color: ClarityTokens.textPrimary
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.Medium
                     }
                 }
             }

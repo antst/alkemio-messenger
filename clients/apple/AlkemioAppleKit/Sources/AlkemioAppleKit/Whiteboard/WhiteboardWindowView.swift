@@ -21,7 +21,6 @@ public struct WhiteboardWindowView: View {
     public let onClose: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) private var openURL
     @State private var showPresencePopover: Bool = false
     @State private var showReactionsPopover: Bool = false
     @State private var showTimerPopover: Bool = false

@@ -21,6 +21,9 @@ finish-args:
   - --talk-name=com.canonical.Unity
   # Note: Secrets, Notifications, Autostart/Background, Appearance, File Pickers, OpenURI,
   # and ScreenCast (PipeWire remote fd) all route exclusively through XDG Desktop Portals.
+  # Note: Native PDF rendering uses Qt6::Pdf when present in the KDE/Qt6.8 SDK or Poppler
+  # (`pdfinfo`/`pdftoppm`, shipped in `org.kde.Platform//6.8`). Collabora WOPI uses
+  # `Qt6::WebEngineQuick` when `io.qt.qtwebengine.BaseApp` is enabled, or clean fallback otherwise.
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin

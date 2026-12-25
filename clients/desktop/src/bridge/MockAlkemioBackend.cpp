@@ -2605,14 +2605,14 @@ void MockAlkemioBackend::listAlkemioNotifications(int first,
 
 void MockAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
                                                       std::function<void(BackendResult<int>)> cb) {
+    ++m_markAlkemioNotificationsReadCalls;
+    m_lastMarkedNotificationReadIds = ids;
     if (m_nextError) {
         auto err = *m_nextError;
         m_nextError.reset();
         cb(BackendResult<int>::err(err));
         return;
     }
-    ++m_markAlkemioNotificationsReadCalls;
-    m_lastMarkedNotificationReadIds = ids;
     for (auto &it : m_alkemioNotifications) {
         if (!it.isRead && ids.contains(it.id)) {
             it.isRead = true;
@@ -5479,6 +5479,112 @@ void MockAlkemioBackend::fetchDocumentPdfJson(const QString &documentId,
     };
     cb(BackendResult<QString>::ok(QString::fromUtf8(
         QJsonDocument(QJsonObject::fromVariantMap(dto)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::reloadDocumentPdfJson(const QString &documentId,
+                                               std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    ++m_pdfReloadCallCount;
+    fetchDocumentPdfJson(documentId, std::move(cb));
+}
+
+void MockAlkemioBackend::evictSpaceLocalState(const QString &spaceId,
+                                              const QStringList &spaceRoomIds,
+                                              std::function<void(BackendResult<Unit>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<Unit>::err(err));
+        return;
+    }
+    if (!spaceId.isEmpty()) {
+        m_evictedSpaceIds.append(spaceId);
+    }
+    m_lastEvictedSpaceRoomIds = spaceRoomIds;
+    m_spaceLensStates.remove(spaceId);
+    for (const QString &rid : spaceRoomIds) {
+        for (auto it = m_activeRoomSlots.begin(); it != m_activeRoomSlots.end();) {
+            if (it.value() == rid) {
+                it = m_activeRoomSlots.erase(it);
+                ++m_totalRoomInterestReleases;
+            } else {
+                ++it;
+            }
+        }
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::seedGroupedActivityRepliesForDemo() {
+    const std::int64_t now = QDateTime::currentMSecsSinceEpoch();
+    auto appendIfMissing = [this](const AlkemioNotificationItemDto &dto) {
+        for (const auto &it : m_alkemioNotifications) {
+            if (it.id == dto.id) {
+                return;
+            }
+        }
+        m_alkemioNotifications.prepend(dto);
+    };
+
+    appendIfMissing(AlkemioNotificationItemDto{
+        .id = QStringLiteral("notif-reply-group-3"),
+        .category = QStringLiteral("Comment"),
+        .kind = QStringLiteral("comment_reply"),
+        .title = QStringLiteral("Evaluation criteria"),
+        .body = QStringLiteral("Confirmed winter inspection schedule for Zeeland Delta."),
+        .actorName = QStringLiteral("Liam Patel"),
+        .actorAvatarMonogram = QStringLiteral("LP"),
+        .actorAvatarColorIndex = 2,
+        .isRead = false,
+        .createdAtMs = now - 180'000,
+        .browserUrl = QStringLiteral("https://alkem.io/coastal/posts/evaluation-criteria"),
+        .targetRoomId = QStringLiteral("room-post-callout-comments"),
+        .targetMessageId = QStringLiteral("msg-callout-1"),
+        .targetSpaceId = QStringLiteral("space-coastal"),
+        .targetPostId = QStringLiteral("post-coastal-criteria"),
+        .briefingSection = QStringLiteral("moved"),
+    });
+    appendIfMissing(AlkemioNotificationItemDto{
+        .id = QStringLiteral("notif-reply-group-2"),
+        .category = QStringLiteral("Comment"),
+        .kind = QStringLiteral("comment_reply"),
+        .title = QStringLiteral("Evaluation criteria"),
+        .body = QStringLiteral("Added municipal matching breakdown to Annex B."),
+        .actorName = QStringLiteral("Maya Lin"),
+        .actorAvatarMonogram = QStringLiteral("ML"),
+        .actorAvatarColorIndex = 1,
+        .isRead = false,
+        .createdAtMs = now - 120'000,
+        .browserUrl = QStringLiteral("https://alkem.io/coastal/posts/evaluation-criteria"),
+        .targetRoomId = QStringLiteral("room-post-callout-comments"),
+        .targetMessageId = QStringLiteral("msg-callout-2"),
+        .targetSpaceId = QStringLiteral("space-coastal"),
+        .targetPostId = QStringLiteral("post-coastal-criteria"),
+        .briefingSection = QStringLiteral("moved"),
+    });
+    appendIfMissing(AlkemioNotificationItemDto{
+        .id = QStringLiteral("notif-reply-group-1"),
+        .category = QStringLiteral("Comment"),
+        .kind = QStringLiteral("comment_reply"),
+        .title = QStringLiteral("Evaluation criteria"),
+        .body = QStringLiteral("Ready for final sign-off before Friday 16:00 UTC."),
+        .actorName = QStringLiteral("Sofia Morales"),
+        .actorAvatarMonogram = QStringLiteral("SM"),
+        .actorAvatarColorIndex = 4,
+        .isRead = false,
+        .createdAtMs = now - 60'000,
+        .browserUrl = QStringLiteral("https://alkem.io/coastal/posts/evaluation-criteria"),
+        .targetRoomId = QStringLiteral("room-post-callout-comments"),
+        .targetMessageId = QStringLiteral("msg-callout-2"),
+        .targetSpaceId = QStringLiteral("space-coastal"),
+        .targetPostId = QStringLiteral("post-coastal-criteria"),
+        .briefingSection = QStringLiteral("moved"),
+    });
 }
 
 void MockAlkemioBackend::seedExtraPostsForPaginationTest(const QString &spaceId, int extraCount) {

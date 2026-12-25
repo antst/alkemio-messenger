@@ -198,18 +198,20 @@ public struct AdaptiveMessengerShellView: View {
             item: Binding<IdentifiableDocumentID?>(
                 get: { store.activeMobileDocumentId.map(IdentifiableDocumentID.init) },
                 set: { store.activeMobileDocumentId = $0?.id }
-            )
+            ),
+            onDismiss: { store.flushPendingMobileCoverIfNeeded() }
         ) { target in
             MemoEditorWindowView(
                 session: store.memoSession(for: target.id),
-                onClose: { store.closeMemoSession(documentId: target.id) }
+                onClose: { store.closePopoutMemo(documentId: target.id) }
             )
         }
         .fullScreenCoverIfSupported(
             item: Binding<IdentifiableDocumentID?>(
                 get: { store.activeMobileWhiteboardId.map(IdentifiableDocumentID.init) },
                 set: { store.activeMobileWhiteboardId = $0?.id }
-            )
+            ),
+            onDismiss: { store.flushPendingMobileCoverIfNeeded() }
         ) { target in
             WhiteboardWindowView(
                 session: store.whiteboardSession(for: target.id),
@@ -221,7 +223,8 @@ public struct AdaptiveMessengerShellView: View {
             item: Binding<IdentifiableDocumentID?>(
                 get: { store.presentedIOSWopiDocId.map(IdentifiableDocumentID.init) },
                 set: { if $0 == nil, let docId = store.presentedIOSWopiDocId { store.closeWopiDocument(documentId: docId) } }
-            )
+            ),
+            onDismiss: { store.flushPendingMobileCoverIfNeeded() }
         ) { target in
             WopiDocumentWindowView(
                 store: store,
@@ -234,7 +237,8 @@ public struct AdaptiveMessengerShellView: View {
             item: Binding<IdentifiableDocumentID?>(
                 get: { store.presentedIOSPdfDocId.map(IdentifiableDocumentID.init) },
                 set: { if $0 == nil, let docId = store.presentedIOSPdfDocId { store.closePdfDocument(documentId: docId) } }
-            )
+            ),
+            onDismiss: { store.flushPendingMobileCoverIfNeeded() }
         ) { target in
             PdfDocumentWindowView(
                 store: store,
@@ -939,12 +943,13 @@ private extension View {
     @ViewBuilder
     func fullScreenCoverIfSupported<Item: Identifiable, Content: View>(
         item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> Content
     ) -> some View {
         #if os(iOS)
-        self.fullScreenCover(item: item, content: content)
+        self.fullScreenCover(item: item, onDismiss: onDismiss, content: content)
         #else
-        self.sheet(item: item, content: content)
+        self.sheet(item: item, onDismiss: onDismiss, content: content)
         #endif
     }
 }

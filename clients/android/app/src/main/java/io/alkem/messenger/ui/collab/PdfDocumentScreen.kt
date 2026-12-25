@@ -7,6 +7,7 @@ import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -33,9 +34,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -241,6 +246,7 @@ fun PdfDocumentScreen(
     isDemoMode: Boolean,
     onClose: () -> Unit,
     onReload: () -> Unit,
+    onDismissReloadError: () -> Unit = {},
     onToggleDiscussion: () -> Unit,
     onOpenLink: (String) -> Unit,
     onDiscussionComposerChanged: (String) -> Unit,
@@ -256,27 +262,43 @@ fun PdfDocumentScreen(
     val safeBrowserUrl = pdf.safeOpenInBrowserUrl
     val localPath = pdf.cached?.localPath
     val hasLocalPath = !localPath.isNullOrBlank()
+    val reloadGen = pdf.reloadGeneration
 
-    var currentPageIndex by remember(pdf.documentId, localPath) { mutableIntStateOf(0) }
-    var totalPages by remember(pdf.documentId, localPath) { mutableIntStateOf(if (isDemoMode && !hasLocalPath) 3 else 0) }
-    var renderedBitmap by remember(pdf.documentId, localPath) { mutableStateOf<Bitmap?>(null) }
-    var renderError by remember(pdf.documentId, localPath) { mutableStateOf<String?>(null) }
+    var currentPageIndex by remember(pdf.documentId, localPath, reloadGen) { mutableIntStateOf(0) }
+    var totalPages by remember(pdf.documentId, localPath, reloadGen) { mutableIntStateOf(if (isDemoMode && !hasLocalPath) 3 else 0) }
+    var renderedBitmap by remember(pdf.documentId, localPath, reloadGen) { mutableStateOf<Bitmap?>(null) }
+    var renderError by remember(pdf.documentId, localPath, reloadGen) { mutableStateOf<String?>(null) }
     var zoomScale by remember(pdf.documentId) { mutableFloatStateOf(1f) }
     var panOffset by remember(pdf.documentId) { mutableStateOf(Offset.Zero) }
     var rendererHandle by remember(pdf.documentId) { mutableStateOf<NativePdfRendererHandle?>(null) }
-    var useDemoFallbackCanvas by remember(pdf.documentId, localPath) { mutableStateOf(isDemoMode && !hasLocalPath) }
+    var usesFallbackRenderer by remember(pdf.documentId, localPath, reloadGen) { mutableStateOf(false) }
+    var useDemoFallbackCanvas by remember(pdf.documentId, localPath, reloadGen) { mutableStateOf(isDemoMode && !hasLocalPath) }
 
-    // Save As (SAF CreateDocument)
+    // Save As (SAF CreateDocument) with generated ClarityStrings.pdfSavedTo toast confirmation
     val savePdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf"),
     ) { destUri: Uri? ->
-        val srcPath = pdf.cached?.localPath ?: return@rememberLauncherForActivityResult
+        val cached = pdf.cached ?: return@rememberLauncherForActivityResult
+        val srcPath = cached.localPath
         if (destUri != null) {
+            val savedName = cached.filename.ifBlank { "${pdf.title}.pdf" }
             scope.launch(Dispatchers.IO) {
-                runCatching {
+                val ok = runCatching {
                     File(srcPath).inputStream().use { input ->
                         context.contentResolver.openOutputStream(destUri)?.use { output ->
                             input.copyTo(output)
+                        }
+                    }
+                    true
+                }.getOrDefault(false)
+                if (ok) {
+                    withContext(Dispatchers.Main) {
+                        runCatching {
+                            Toast.makeText(
+                                context,
+                                ClarityStrings.pdfSavedTo.replace("{filename}", savedName),
+                                Toast.LENGTH_SHORT,
+                            ).show()
                         }
                     }
                 }
@@ -284,8 +306,10 @@ fun PdfDocumentScreen(
         }
     }
 
-    // Open NativePdfRendererHandle cleanly on IO dispatcher with cancellation-safe AtomicReference FD cleanup
-    LaunchedEffect(pdf.documentId, localPath, isDemoMode) {
+    // Open NativePdfRendererHandle cleanly on IO dispatcher with cancellation-safe AtomicReference FD cleanup.
+    // Re-runs cleanly whenever `reloadGen` increments (from `reloadDocumentPdf`) and NEVER pre-renders page 0
+    // so the dedicated page-render LaunchedEffect below renders page 0 strictly once on mount!
+    LaunchedEffect(pdf.documentId, localPath, reloadGen, isDemoMode) {
         if (localPath.isNullOrBlank()) return@LaunchedEffect
         val opened = openPdfHandleSafely(
             ioDispatcher = Dispatchers.IO,
@@ -294,22 +318,21 @@ fun PdfDocumentScreen(
         )
         if (opened == null || opened.pageCount <= 0) {
             closeHandleOffMain(opened)
-            val fallback = PdfRenderPolicy.testFallbackRenderer?.let { renderFn ->
-                withContext(Dispatchers.IO) { renderFn(localPath, 0) }
-            }
-            if (!isActive) return@LaunchedEffect
-            if (fallback != null && fallback.first > 0) {
-                totalPages = fallback.first
-                currentPageIndex = 0
-                renderedBitmap = fallback.second
+            val previous = rendererHandle
+            rendererHandle = null
+            closeHandleOffMain(previous)
+            if (PdfRenderPolicy.testFallbackRenderer != null) {
+                usesFallbackRenderer = true
                 useDemoFallbackCanvas = false
                 renderError = null
             } else if (isDemoMode) {
+                usesFallbackRenderer = false
                 useDemoFallbackCanvas = true
                 totalPages = 3
                 currentPageIndex = 0
                 renderError = null
             } else {
+                usesFallbackRenderer = false
                 renderError = ClarityStrings.pdfLoadFailed
             }
             return@LaunchedEffect
@@ -317,25 +340,35 @@ fun PdfDocumentScreen(
         val previous = rendererHandle
         rendererHandle = opened
         closeHandleOffMain(previous)
+        usesFallbackRenderer = false
         useDemoFallbackCanvas = false
         totalPages = opened.pageCount
         currentPageIndex = 0
         renderError = null
     }
 
-    // Render active page on IO dispatcher whenever handle or page index changes
-    LaunchedEffect(rendererHandle, currentPageIndex, localPath) {
+    // Single render pipeline: renders `currentPageIndex` strictly once per (handle/fallback, page, reloadGen)
+    LaunchedEffect(pdf.documentId, localPath, reloadGen, rendererHandle, usesFallbackRenderer, currentPageIndex) {
         val handle = rendererHandle
         if (handle == null) {
+            if (!usesFallbackRenderer) return@LaunchedEffect
             val path = localPath ?: return@LaunchedEffect
             val fallback = PdfRenderPolicy.testFallbackRenderer?.let { renderFn ->
                 withContext(Dispatchers.IO) { renderFn(path, currentPageIndex) }
-            } ?: return@LaunchedEffect
+            }
             if (!isActive) return@LaunchedEffect
-            totalPages = fallback.first
-            renderedBitmap = fallback.second
-            useDemoFallbackCanvas = false
-            renderError = null
+            if (fallback != null && fallback.first > 0) {
+                totalPages = fallback.first
+                renderedBitmap = fallback.second
+                useDemoFallbackCanvas = false
+                renderError = null
+            } else if (isDemoMode) {
+                useDemoFallbackCanvas = true
+                totalPages = 3
+                renderError = null
+            } else {
+                renderError = ClarityStrings.pdfLoadFailed
+            }
             return@LaunchedEffect
         }
         val bmp = try {
@@ -466,47 +499,124 @@ fun PdfDocumentScreen(
             }
 
             val cachedPdf = pdf.cached
-            if (cachedPdf != null && cachedPdf.localPath.isNotBlank()) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            shareCachedPdf(context, cachedPdf.localPath, cachedPdf.filename)
-                        }
-                        .semantics { contentDescription = ClarityStrings.pdfShare },
-                ) {
-                    ClarityIconView(icon = ClarityIcon.DocShare, size = 17.dp, tint = colors.textSecondary)
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            savePdfLauncher.launch(cachedPdf.filename.ifBlank { "${pdf.title}.pdf" })
-                        }
-                        .semantics { contentDescription = ClarityStrings.pdfDownload },
-                ) {
-                    ClarityIconView(icon = ClarityIcon.DocExport, size = 17.dp, tint = colors.textSecondary)
-                }
-            }
+            val hasCachedFile = cachedPdf != null && cachedPdf.localPath.isNotBlank()
 
-            if (safeBrowserUrl != null) {
+            if (isCompact) {
+                // Compact phone (< 600 dp): overflow menu keeps title & "Page 1 of 2" spacious with zero squeeze
+                var showMoreMenu by remember { mutableStateOf(false) }
+                Box {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable { showMoreMenu = true }
+                            .semantics { contentDescription = ClarityStrings.timelineMoreActions },
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.ActionMore, size = 18.dp, tint = colors.textSecondary)
+                    }
+                    DropdownMenu(
+                        expanded = showMoreMenu,
+                        onDismissRequest = { showMoreMenu = false },
+                        containerColor = colors.surfaceOverlay,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(ClarityStrings.officeReload, style = type.bodySmall, color = colors.textPrimary) },
+                            leadingIcon = { ClarityIconView(icon = ClarityIcon.StatusRefresh, size = 16.dp, tint = colors.textSecondary) },
+                            onClick = {
+                                showMoreMenu = false
+                                renderError = null
+                                onReload()
+                            },
+                        )
+                        if (hasCachedFile) {
+                            DropdownMenuItem(
+                                text = { Text(ClarityStrings.pdfShare, style = type.bodySmall, color = colors.textPrimary) },
+                                leadingIcon = { ClarityIconView(icon = ClarityIcon.DocShare, size = 16.dp, tint = colors.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    shareCachedPdf(context, cachedPdf!!.localPath, cachedPdf.filename)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(ClarityStrings.pdfDownload, style = type.bodySmall, color = colors.textPrimary) },
+                                leadingIcon = { ClarityIconView(icon = ClarityIcon.DocExport, size = 16.dp, tint = colors.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    savePdfLauncher.launch(cachedPdf!!.filename.ifBlank { "${pdf.title}.pdf" })
+                                },
+                            )
+                        }
+                        if (safeBrowserUrl != null) {
+                            DropdownMenuItem(
+                                text = { Text(ClarityStrings.officeOpenInBrowser, style = type.bodySmall, color = colors.textPrimary) },
+                                leadingIcon = { ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 16.dp, tint = colors.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    openExternalUrl(safeBrowserUrl)
+                                },
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Tablet: all actions directly accessible side-by-side with 48 dp touch targets
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable { openExternalUrl(safeBrowserUrl) }
-                        .semantics { contentDescription = ClarityStrings.officeOpenInBrowser },
+                        .clickable(onClick = {
+                            renderError = null
+                            onReload()
+                        })
+                        .semantics { contentDescription = ClarityStrings.officeReload },
                 ) {
-                    ClarityIconView(
-                        icon = ClarityIcon.MessageExternalLink,
-                        size = 17.dp,
-                        tint = colors.textSecondary,
-                    )
+                    ClarityIconView(icon = ClarityIcon.StatusRefresh, size = 17.dp, tint = colors.textSecondary)
+                }
+
+                if (hasCachedFile) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                shareCachedPdf(context, cachedPdf!!.localPath, cachedPdf.filename)
+                            }
+                            .semantics { contentDescription = ClarityStrings.pdfShare },
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.DocShare, size = 17.dp, tint = colors.textSecondary)
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                savePdfLauncher.launch(cachedPdf!!.filename.ifBlank { "${pdf.title}.pdf" })
+                            }
+                            .semantics { contentDescription = ClarityStrings.pdfDownload },
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.DocExport, size = 17.dp, tint = colors.textSecondary)
+                    }
+                }
+
+                if (safeBrowserUrl != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable { openExternalUrl(safeBrowserUrl) }
+                            .semantics { contentDescription = ClarityStrings.officeOpenInBrowser },
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.MessageExternalLink,
+                            size = 17.dp,
+                            tint = colors.textSecondary,
+                        )
+                    }
                 }
             }
 
@@ -549,6 +659,70 @@ fun PdfDocumentScreen(
         }
 
         HorizontalDivider(color = colors.separator)
+
+        if (pdf.isLoading && pdf.cached != null) {
+            LinearProgressIndicator(
+                color = colors.accent,
+                trackColor = colors.surfaceRaised,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+            )
+        }
+
+        val reloadErr = pdf.reloadErrorMessage
+        if (!reloadErr.isNullOrBlank() && pdf.cached != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceRaised)
+                    .padding(horizontal = ClaritySpace.s12.dp, vertical = 6.dp),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.StatusAlert,
+                    size = 16.dp,
+                    tint = colors.warning,
+                )
+                Text(
+                    text = reloadErr,
+                    style = type.caption,
+                    color = colors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = {
+                        renderError = null
+                        onReload()
+                    },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
+                    Text(
+                        text = ClarityStrings.officeReload,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.accentText,
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismissReloadError)
+                        .semantics { contentDescription = ClarityStrings.inspectorClose },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionClose,
+                        size = 16.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+            }
+            HorizontalDivider(color = colors.separator)
+        }
 
         Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f).fillMaxHeight()) {

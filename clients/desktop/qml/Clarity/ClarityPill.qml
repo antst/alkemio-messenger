@@ -66,7 +66,7 @@ AbstractButton {
                 textFormat: Text.PlainText
                 text: root.text
                 color: (root.selected || root.ownReaction)
-                       ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                       ? ClarityTokens.accentText
                        : ClarityTokens.textSecondary
                 font.pixelSize: ClarityTokens.fontSize_secondary
                 font.weight: (root.selected || root.ownReaction) ? Font.DemiBold : Font.Medium
@@ -80,7 +80,7 @@ AbstractButton {
                 color: root.mutedBadge
                        ? ClarityTokens.textSecondary
                        : ((root.selected || root.ownReaction)
-                              ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                              ? ClarityTokens.accentText
                               : ClarityTokens.accent)
                 font.pixelSize: ClarityTokens.fontSize_badge
                 font.weight: ClarityTokens.fontWeight_badge

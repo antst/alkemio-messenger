@@ -8,6 +8,8 @@ import android.graphics.Paint
 import android.graphics.Shader
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToKey
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.core.InMemoryLocalPreferencesStore
 import io.alkem.messenger.platform.OAuthAuthorizer
@@ -17,6 +19,7 @@ import io.alkem.messenger.ui.collab.PdfRenderPolicy
 import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
 import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -31,6 +34,8 @@ import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiSecureStore
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Headless native-Skia Compose Visual QA Screenshot Harness (`WP-M5b`).
@@ -48,8 +53,11 @@ class VisualQaScreenshotTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    private val pdftoppmRenderCount = AtomicInteger(0)
+
     @Before
     fun enableSynchronousDecodeForScreenshots() {
+        pdftoppmRenderCount.set(0)
         LocalImageDecodePolicy.allowSynchronousDecodeForTests = true
         PdfRenderPolicy.testFallbackRenderer = { path, pageIndex ->
             renderA4PdfPageBitmapForHostJvm(path, pageIndex)
@@ -212,11 +220,16 @@ class VisualQaScreenshotTest {
             file.absolutePath,
             outPrefix,
         ).redirectErrorStream(true).start()
-        val exitCode = proc.waitFor()
-        if (exitCode != 0) return null
+        val finished = proc.waitFor(15, TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            return null
+        }
+        if (proc.exitValue() != 0) return null
         val pngFile = File("$outPrefix.png")
         if (!pngFile.isFile || pngFile.length() <= 0L) return null
         val bmp = BitmapFactory.decodeFile(pngFile.absolutePath) ?: return null
+        pdftoppmRenderCount.incrementAndGet()
         return totalPages to bmp
     }
 
@@ -225,6 +238,7 @@ class VisualQaScreenshotTest {
         appearance: FfiAppearancePreference,
         widthDp: Int,
         filename: String,
+        afterCompose: (() -> Unit)? = null,
     ) {
         val sampleImg = createSamplePreviewPng()
         val samplePdf = if (scene.contains("pdf-viewer")) createSampleTwoPagePdf() else null
@@ -256,14 +270,20 @@ class VisualQaScreenshotTest {
             AdaptiveMessengerShell(store = store, overrideWidthDp = widthDp)
         }
         composeRule.waitForIdle()
+        if (afterCompose != null) {
+            afterCompose()
+            composeRule.waitForIdle()
+        }
         if (samplePdf != null) {
-            // Allow IO PdfRenderer open + page render coroutines to post bitmap back to main thread
-            val deadline = System.currentTimeMillis() + 400L
-            while (System.currentTimeMillis() < deadline) {
+            // Allow IO PdfRenderer/pdftoppm open + page render coroutines to post bitmap back to main thread
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline && pdftoppmRenderCount.get() == 0) {
                 composeRule.waitForIdle()
                 Thread.sleep(20L)
             }
             composeRule.waitForIdle()
+            assertTrue("Expected pdftoppm to rasterize at least 1 real PDF page", pdftoppmRenderCount.get() >= 1)
+            assertEquals("Page 0 must be rendered strictly once on initial mount (zero double-render)", 1, pdftoppmRenderCount.get())
         }
 
         var rendered: Bitmap? = null
@@ -597,4 +617,62 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletActivityDocsOfficeDark() = captureScene("tablet-activity-docs-office", FfiAppearancePreference.DARK, 1280, "tablet-activity-docs-office-dark.png")
+
+    // WP-M7-1d: Grouped Activity Reply Cards, Tablet Docked Memo Split View & Upgraded WCAG Section Headers
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedLight() = captureScene("phone-activity-grouped", FfiAppearancePreference.LIGHT, 393, "phone-activity-grouped-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedDark() = captureScene("phone-activity-grouped", FfiAppearancePreference.DARK, 393, "phone-activity-grouped-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedExpandedLight() = captureScene("phone-activity-grouped-expanded", FfiAppearancePreference.LIGHT, 393, "phone-activity-grouped-expanded-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityGroupedExpandedDark() = captureScene("phone-activity-grouped-expanded", FfiAppearancePreference.DARK, 393, "phone-activity-grouped-expanded-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivitySectionsScrolledLight() = captureScene(
+        scene = "phone-activity-grouped",
+        appearance = FfiAppearancePreference.LIGHT,
+        widthDp = 393,
+        filename = "phone-activity-sections-scrolled-light.png",
+        afterCompose = {
+            composeRule.onNodeWithTag("activity_feed_list").performScrollToKey("section-moved")
+        },
+    )
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivitySectionsScrolledDark() = captureScene(
+        scene = "phone-activity-grouped",
+        appearance = FfiAppearancePreference.DARK,
+        widthDp = 393,
+        filename = "phone-activity-sections-scrolled-dark.png",
+        afterCompose = {
+            composeRule.onNodeWithTag("activity_feed_list").performScrollToKey("section-moved")
+        },
+    )
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityGroupedLight() = captureScene("tablet-activity-grouped", FfiAppearancePreference.LIGHT, 1280, "tablet-activity-grouped-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityGroupedDark() = captureScene("tablet-activity-grouped", FfiAppearancePreference.DARK, 1280, "tablet-activity-grouped-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceDockedMemoLight() = captureScene("tablet-space-docked-memo", FfiAppearancePreference.LIGHT, 1280, "tablet-space-docked-memo-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceDockedMemoDark() = captureScene("tablet-space-docked-memo", FfiAppearancePreference.DARK, 1280, "tablet-space-docked-memo-dark.png")
 }

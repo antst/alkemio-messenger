@@ -129,7 +129,7 @@ fun LinkifiedText(
     overflow: TextOverflow = TextOverflow.Clip,
     modifier: Modifier = Modifier,
 ) {
-    val resolvedLinkColor = linkColor ?: ClarityTheme.colors.accent
+    val resolvedLinkColor = linkColor ?: ClarityTheme.colors.accentText
     val annotated = remember(text, resolvedLinkColor, onOpenLink) {
         buildAutolinkAnnotatedString(text, resolvedLinkColor, onOpenLink)
     }
@@ -158,7 +158,7 @@ fun ClarityRichBlockView(
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val effectiveStyle = textStyle ?: type.body
-    val effectiveLinkColor = linkColor ?: colors.accent
+    val effectiveLinkColor = linkColor ?: colors.accentText
 
     when (block) {
         is FfiRichBlock.Paragraph -> {
@@ -270,7 +270,7 @@ fun buildSharedInlineAnnotatedString(
     spans: List<FfiInlineSpan>,
     colors: ClarityPalette,
     isInsideOwnPanel: Boolean,
-    linkColor: Color = colors.accent,
+    linkColor: Color = colors.accentText,
     onOpenLink: (String) -> Unit,
 ): AnnotatedString = buildAnnotatedString {
     val inlineCodeBg = if (isInsideOwnPanel) colors.surfaceCanvas else colors.surfaceRaised

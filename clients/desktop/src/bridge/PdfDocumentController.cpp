@@ -32,11 +32,24 @@ bool hasPopplerTools() {
            !QStandardPaths::findExecutable(QStringLiteral("pdftoppm")).isEmpty();
 }
 
-/// Cancellation-aware subprocess wait: zero arbitrary timeout on large PDFs,
-/// while terminating cleanly if the window closes or signs out.
+/// Cancellation-aware subprocess wait: zero arbitrary timeout on startup or large PDFs,
+/// polling in 25ms steps so closing a window or signing out cancels immediately.
 bool waitForProcessWithCancellation(QProcess &proc,
                                     const std::shared_ptr<PdfRenderState> &state) {
-    if (!proc.waitForStarted()) {
+    while (proc.state() == QProcess::Starting) {
+        if (state && state->closed.load(std::memory_order_acquire)) {
+            proc.kill();
+            proc.waitForFinished(500);
+            return false;
+        }
+        if (proc.waitForStarted(25)) {
+            break;
+        }
+        if (proc.error() == QProcess::FailedToStart) {
+            return false;
+        }
+    }
+    if (proc.state() == QProcess::NotRunning && proc.error() == QProcess::FailedToStart) {
         return false;
     }
     while (proc.state() != QProcess::NotRunning) {
@@ -48,7 +61,7 @@ bool waitForProcessWithCancellation(QProcess &proc,
             }
             return false;
         }
-        proc.waitForFinished(100);
+        proc.waitForFinished(25);
     }
     return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
 }
@@ -89,6 +102,9 @@ PdfDocumentController::PdfDocumentController(AlkemioBackend *backend,
           this)),
       m_openExternalUrlFn(std::move(openExternalUrlFn)),
       m_renderState(std::make_shared<PdfRenderState>()) {
+    m_savedToastTimer.setSingleShot(true);
+    m_savedToastTimer.setInterval(3000);
+    connect(&m_savedToastTimer, &QTimer::timeout, this, &PdfDocumentController::clearSavedToast);
     connect(m_discussion, &DocumentDiscussionController::changed, this, &PdfDocumentController::discussionChanged);
     PdfPageImageProvider::registerState(m_documentId, m_renderState);
 }
@@ -129,10 +145,36 @@ void PdfDocumentController::updateContext(const QString &fallbackTitle,
 }
 
 void PdfDocumentController::reloadPdf() {
+    loadPdfInternal(/*forceReload=*/false);
+}
+
+void PdfDocumentController::reloadDocument() {
+    loadPdfInternal(/*forceReload=*/true);
+}
+
+void PdfDocumentController::clearError() {
+    if (m_errorText.isEmpty()) {
+        return;
+    }
+    m_errorText.clear();
+    emit errorChanged();
+}
+
+void PdfDocumentController::clearSavedToast() {
+    m_savedToastTimer.stop();
+    if (m_lastSavedFilename.isEmpty()) {
+        return;
+    }
+    m_lastSavedFilename.clear();
+    emit savedToastChanged();
+}
+
+void PdfDocumentController::loadPdfInternal(bool forceReload) {
     if (m_closed || !m_backend || m_documentId.isEmpty()) {
         return;
     }
     const quint64 gen = ++m_loadGen;
+    const bool preserveExistingOnReloadError = forceReload && m_pageCount > 0 && !m_localPath.isEmpty();
     if (m_renderState) {
         QMutexLocker locker(&m_renderState->mutex);
         m_renderState->loadGeneration = gen;
@@ -146,8 +188,7 @@ void PdfDocumentController::reloadPdf() {
 
     QPointer<PdfDocumentController> self(this);
     const std::shared_ptr<PdfRenderState> state = m_renderState;
-    m_backend->fetchDocumentPdfJson(
-        m_documentId, [self, state, gen](BackendResult<QString> res) {
+    auto onFetched = [self, state, gen, preserveExistingOnReloadError](BackendResult<QString> res) {
             if (!self || self->m_closed || state->closed.load(std::memory_order_acquire) ||
                 gen != self->m_loadGen) {
                 return;
@@ -201,7 +242,7 @@ void PdfDocumentController::reloadPdf() {
             emit self->documentChanged();
 
             // Probe PDF metadata off the UI thread so pdfinfo / QPdfDocument::load never block UI.
-            QThreadPool::globalInstance()->start([self, state, gen, localPath]() {
+            QThreadPool::globalInstance()->start([self, state, gen, localPath, preserveExistingOnReloadError]() {
                 if (state->closed.load(std::memory_order_acquire)) {
                     return;
                 }
@@ -265,14 +306,16 @@ void PdfDocumentController::reloadPdf() {
                         state->loadGeneration != gen) {
                         return;
                     }
-                    state->pageCache.clear();
-                    state->cacheTotalBytes = 0;
                     if (errMsg.isEmpty() && probedPages > 0) {
+                        state->pageCache.clear();
+                        state->cacheTotalBytes = 0;
                         state->localPath = localPath;
                         state->pageCount = probedPages;
                         state->renderRevision += 1;
                         nextRevision = state->renderRevision;
-                    } else {
+                    } else if (!preserveExistingOnReloadError) {
+                        state->pageCache.clear();
+                        state->cacheTotalBytes = 0;
                         state->pageCount = 0;
                     }
                 }
@@ -282,7 +325,7 @@ void PdfDocumentController::reloadPdf() {
                 if (auto *app = QCoreApplication::instance()) {
                     QMetaObject::invokeMethod(
                         app,
-                        [weakSelf = self, state, gen, errMsg, probedPages, nextRevision]() {
+                        [weakSelf = self, state, gen, errMsg, probedPages, nextRevision, preserveExistingOnReloadError]() {
                             if (!weakSelf || weakSelf->m_closed ||
                                 state->closed.load(std::memory_order_acquire) ||
                                 gen != weakSelf->m_loadGen) {
@@ -292,7 +335,9 @@ void PdfDocumentController::reloadPdf() {
                             emit weakSelf->loadingChanged();
 
                             if (!errMsg.isEmpty() || probedPages <= 0) {
-                                weakSelf->m_pageCount = 0;
+                                if (!preserveExistingOnReloadError) {
+                                    weakSelf->m_pageCount = 0;
+                                }
                                 weakSelf->m_errorText = errMsg.isEmpty()
                                                             ? QStringLiteral("Couldn't open this PDF.")
                                                             : errMsg;
@@ -314,7 +359,12 @@ void PdfDocumentController::reloadPdf() {
                         Qt::QueuedConnection);
                 }
             });
-        });
+        };
+    if (forceReload) {
+        m_backend->reloadDocumentPdfJson(m_documentId, std::move(onFetched));
+    } else {
+        m_backend->fetchDocumentPdfJson(m_documentId, std::move(onFetched));
+    }
 }
 
 int PdfDocumentController::probePageCountPoppler(const QString &path,
@@ -503,8 +553,9 @@ bool PdfDocumentController::saveAsFile(const QString &destPathOrUrl) {
     if (!dst.commit()) {
         return false;
     }
-    m_statusToast = QStringLiteral("Saved PDF");
-    emit statusToastChanged();
+    m_lastSavedFilename = QFileInfo(destPath).fileName();
+    emit savedToastChanged();
+    m_savedToastTimer.start();
     return true;
 }
 

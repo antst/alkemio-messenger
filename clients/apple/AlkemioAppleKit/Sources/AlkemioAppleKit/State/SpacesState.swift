@@ -22,6 +22,15 @@ public enum SpaceWorkingScope: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Queued replacement iOS `.fullScreenCover` target presented immediately upon the prior cover's
+/// `onDismiss` callback (event-driven, zero sleep/race).
+public enum PendingMobileDocumentCover: Equatable, Sendable {
+    case memo(String)
+    case whiteboard(String)
+    case wopi(String)
+    case pdf(String)
+}
+
 /// Compact single-line Return Strip target when drilled deep from a conversation or post.
 public struct SpaceReturnTarget: Equatable, Sendable {
     public let title: String
@@ -147,13 +156,62 @@ public struct SpacePollSelectionState: Equatable, Sendable {
     }
 }
 
-/// Pure, unit-testable sectioning & Queue Reader helper for the Actionable Finite Activity Briefing,
-/// delegating every item's bucket classification directly to Rust `classifyActivityBriefingSection`.
+/// Pure, unit-testable formatter for Rust-grouped Activity Briefing cards (`WP-M7-1d`).
+public enum ActivityBriefingGroupFormatter {
+    public static func summary(for group: FfiActivityBriefingGroup) -> String {
+        let count = "\(group.totalCount)"
+        let target = (group.targetTitle?.isEmpty == false ? group.targetTitle : nil)
+            ?? ClarityStrings.spacesTitle
+        let actors = group.actorNames.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        switch actors.count {
+        case 0:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupSummarySingleActor,
+                ["first": "Someone", "count": count, "target": target]
+            )
+        case 1:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupSummarySingleActor,
+                ["first": actors[0], "count": count, "target": target]
+            )
+        case 2:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupSummaryTwo,
+                ["first": actors[0], "second": actors[1], "count": count, "target": target]
+            )
+        case 3:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupSummaryThree,
+                ["first": actors[0], "second": actors[1], "count": count, "target": target]
+            )
+        default:
+            return ClarityStrings.format(
+                ClarityStrings.activityGroupSummaryMany,
+                [
+                    "first": actors[0],
+                    "second": actors[1],
+                    "others": "\(actors.count - 2)",
+                    "count": count,
+                    "target": target,
+                ]
+            )
+        }
+    }
+}
+
+/// Pure, unit-testable sectioning, grouping & Queue Reader helper for the Actionable Finite
+/// Activity Briefing, delegating classification and reply grouping directly to Rust FFI
+/// (`classifyActivityBriefingSection` & `groupActivityBriefingItems`).
 public struct ActivityBriefingSectioning: Equatable, Sendable {
     public let needsYou: [FfiAlkemioNotificationItem]
     public let moved: [FfiAlkemioNotificationItem]
     public let stillOpen: [FfiAlkemioNotificationItem]
     public let earlier: [FfiAlkemioNotificationItem]
+
+    public let needsYouGroups: [FfiActivityBriefingGroup]
+    public let movedGroups: [FfiActivityBriefingGroup]
+    public let stillOpenGroups: [FfiActivityBriefingGroup]
+    public let earlierGroups: [FfiActivityBriefingGroup]
 
     public init(
         items: [FfiAlkemioNotificationItem],
@@ -192,6 +250,29 @@ public struct ActivityBriefingSectioning: Equatable, Sendable {
         self.moved = moved
         self.stillOpen = stillOpen
         self.earlier = earlier
+
+        let allGroups = groupActivityBriefingItems(
+            items: items,
+            answeredRequestIds: answeredArr,
+            votedPollPostIds: votedArr,
+            completedQueueItemIds: completedArr
+        )
+        var nyGroups: [FfiActivityBriefingGroup] = []
+        var mvGroups: [FfiActivityBriefingGroup] = []
+        var soGroups: [FfiActivityBriefingGroup] = []
+        var erGroups: [FfiActivityBriefingGroup] = []
+        for g in allGroups {
+            switch g.section {
+            case .needsYou: nyGroups.append(g)
+            case .moved: mvGroups.append(g)
+            case .stillOpen: soGroups.append(g)
+            case .earlier: erGroups.append(g)
+            }
+        }
+        self.needsYouGroups = nyGroups
+        self.movedGroups = mvGroups
+        self.stillOpenGroups = soGroups
+        self.earlierGroups = erGroups
     }
 
     /// Returns `(1-based index, total)` if `notificationId` is in the `Needs you` queue.

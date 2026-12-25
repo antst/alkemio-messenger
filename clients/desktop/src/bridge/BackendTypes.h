@@ -982,4 +982,18 @@ struct CallSessionDto {
     ScreenShareCapabilitiesDto capabilities;
 };
 
+struct ActivityBriefingGroupDto {
+    QString groupId;
+    QString section; // "needs_you" | "moved" | "still_open" | "earlier"
+    QString primaryItemId;
+    QStringList itemIds;
+    QString targetPostId;
+    QString targetTitle;
+    QStringList actorNames;
+    int totalCount = 0;
+    int unreadCount = 0;
+    std::int64_t latestCreatedAtMs = 0;
+    bool isGrouped = false;
+};
+
 } // namespace alkemio::bridge

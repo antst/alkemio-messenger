@@ -43,6 +43,34 @@ ApplicationWindow {
                 !quickSwitcherOverlay.open && !rootLightbox.open &&
                 !isTextInputFocused())
 
+    readonly property bool spacesShortcutsEnabled:
+        Boolean(AlkemioApp && AlkemioApp.authState === "ready" &&
+                AlkemioApp.activeNavSection === "spaces" &&
+                AlkemioApp.activeSpaceLensId.length > 0 &&
+                AlkemioApp.callSurfaceMode !== "stage" &&
+                !quickSwitcherOverlay.open && !rootLightbox.open &&
+                !isTextInputFocused())
+
+    // Unambiguous single-handler dispatchers for shared chords (`Ctrl+Shift+I` & `Ctrl+Tab`):
+    // NEVER register two simultaneously enabled window-wide `Shortcut`s with the same sequence!
+    function handleNextFolderOrReturnShortcut() {
+        if (!AlkemioApp || AlkemioApp.authState !== "ready") return
+        if (AlkemioApp.activeNavSection === "spaces" && AlkemioApp.hasReturnTarget) {
+            AlkemioApp.returnToPreviousContext()
+        } else {
+            AlkemioApp.stepFolder(1)
+        }
+    }
+
+    function handleInfoOrOutlineShortcut() {
+        if (!AlkemioApp || AlkemioApp.authState !== "ready") return
+        if (AlkemioApp.activeNavSection === "spaces" && AlkemioApp.activeSpaceLensId.length > 0) {
+            AlkemioApp.toggleSpaceOutline()
+        } else {
+            AlkemioApp.toggleInspector("info")
+        }
+    }
+
     Component {
         id: documentWindowComponent
         DocumentWindow {}
@@ -190,9 +218,10 @@ ApplicationWindow {
         }
     }
     Shortcut {
+        objectName: "shortcutNextFolderOrReturn"
         sequence: ClarityCommands.chord_nextFolder
         context: Qt.WindowShortcut
-        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.stepFolder(1)
+        onActivated: window.handleNextFolderOrReturnShortcut()
     }
     Shortcut {
         sequence: ClarityCommands.chord_previousFolder
@@ -245,8 +274,10 @@ ApplicationWindow {
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectNextRoom(-1)
     }
     Shortcut {
+        objectName: "shortcutToggleInfoOrOutline"
         sequence: ClarityCommands.chord_toggleChatInfo
-        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.toggleInspector("info")
+        context: Qt.WindowShortcut
+        onActivated: window.handleInfoOrOutlineShortcut()
     }
     Shortcut {
         sequence: ClarityCommands.chord_openSettings
@@ -315,6 +346,59 @@ ApplicationWindow {
         context: Qt.WindowShortcut
         enabled: window.activityShortcutsEnabled && AlkemioApp && AlkemioApp.selectedNotificationId.length > 0
         onActivated: if (AlkemioApp) AlkemioApp.clearNotificationSelection()
+    }
+
+    // WP-M7-1d Spaces keyboard shortcuts (`scope: "spaces"` — ZERO Qt Shortcut ambiguity:
+    // `Ctrl+Shift+I` & `Ctrl+Tab` share single window-wide handlers above; `Escape` is strictly
+    // mutually exclusive with `activityClearSelection` because activeNavSection is "spaces" vs "notifications").
+    Shortcut {
+        objectName: "shortcutSpacesDiscussion"
+        sequence: ClarityCommands.chord_spacesToggleDiscussion
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.toggleSpaceDiscussionForActivePost()
+    }
+    Shortcut {
+        objectName: "shortcutSpacesReviewMode"
+        sequence: ClarityCommands.chord_spacesToggleReview
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.toggleSpaceReviewModeForActivePost()
+    }
+    Shortcut {
+        objectName: "shortcutSpacesExitReview"
+        sequence: ClarityCommands.chord_spacesExitReview
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled && Boolean(AlkemioApp && AlkemioApp.spaceReviewMode) && !window.isTextInputFocused()
+        onActivated: if (AlkemioApp) AlkemioApp.exitReviewMode()
+    }
+    Shortcut {
+        objectName: "shortcutSpacesJourneyBack"
+        sequence: ClarityCommands.chord_spacesJourneyBack
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.navigateSpaceJourneyBack()
+    }
+    Shortcut {
+        objectName: "shortcutSpacesDockedMemo"
+        sequence: ClarityCommands.chord_spacesToggleDockedMemo
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.toggleDockedMemoForActivePost()
+    }
+    Shortcut {
+        objectName: "shortcutSpacesNextStage"
+        sequence: ClarityCommands.chord_spacesNextStage
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.stepSpaceStage(1)
+    }
+    Shortcut {
+        objectName: "shortcutSpacesPrevStage"
+        sequence: ClarityCommands.chord_spacesPrevStage
+        context: Qt.WindowShortcut
+        enabled: window.spacesShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.stepSpaceStage(-1)
     }
 
     SignInView {
@@ -519,6 +603,28 @@ ApplicationWindow {
                 AlkemioApp.activeNavSection = "notifications"
                 AlkemioApp.seedActivityOfficeAndPdfForDemo()
                 AlkemioApp.selectNotification("notif-office-budget")
+            }
+        } else if (AlkemioInitialScene === "activity-grouped-collapsed" ||
+                   AlkemioInitialScene === "activity-grouped-expanded") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "notifications"
+                AlkemioApp.seedGroupedActivityRepliesForDemo()
+                if (AlkemioInitialScene === "activity-grouped-expanded" && AlkemioApp.notifications) {
+                    const entries = AlkemioApp.notifications.briefingEntries
+                    for (let i = 0; i < entries.length; ++i) {
+                        if (entries[i].entryType === "group" && entries[i].groupId) {
+                            AlkemioApp.notifications.setGroupExpanded(String(entries[i].groupId), true)
+                            break
+                        }
+                    }
+                }
+                AlkemioApp.selectNotification("notif-reply-group-1")
+            }
+        } else if (AlkemioInitialScene === "spaces-docked-memo") {
+            if (AlkemioApp) {
+                AlkemioApp.activateSpaceLens("space-coastal")
+                AlkemioApp.selectSpacePost("post-coastal-criteria")
+                AlkemioApp.toggleDockedMemoForActivePost()
             }
         } else if (AlkemioInitialScene === "pdf-popout") {
             if (AlkemioApp) {

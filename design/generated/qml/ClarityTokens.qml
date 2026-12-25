@@ -28,6 +28,7 @@ QtObject {
     readonly property color textSecondary: dark ? (highContrast ? "#F2F4F6" : "#A3ACB5") : (highContrast ? "#1A1D21" : "#5C6670")
     readonly property color textTertiary: dark ? (highContrast ? "#A3ACB5" : "#6F7882") : (highContrast ? "#5C6670" : "#8A939C")
     readonly property color accent: dark ? (highContrast ? "#5CE1F5" : "#2EC4DA") : (highContrast ? "#085968" : "#0B7285")
+    readonly property color accentText: dark ? (highContrast ? "#5CE1F5" : "#5CE1F5") : (highContrast ? "#085968" : "#085968")
     readonly property color textOnAccent: dark ? (highContrast ? "#041E24" : "#062A31") : (highContrast ? "#FFFFFF" : "#FFFFFF")
     readonly property color brandCyan: dark ? (highContrast ? "#09BCD4" : "#09BCD4") : (highContrast ? "#09BCD4" : "#09BCD4")
     readonly property color success: dark ? (highContrast ? "#5CE8A5" : "#3DD68C") : (highContrast ? "#167A40" : "#1F9D55")

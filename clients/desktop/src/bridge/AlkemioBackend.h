@@ -533,7 +533,17 @@ public:
         cb(BackendResult<QString>::err(
             BackendError{ErrorKind::Unavailable, QStringLiteral("PDF viewer unavailable"), 0}));
     }
+    virtual void reloadDocumentPdfJson(const QString &documentId,
+                                       std::function<void(BackendResult<QString>)> cb) {
+        fetchDocumentPdfJson(documentId, std::move(cb));
+    }
+    virtual void evictSpaceLocalState(const QString & /*spaceId*/,
+                                      const QStringList & /*spaceRoomIds*/,
+                                      std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
     virtual void seedActivityOfficeAndPdfForDemo() {}
+    virtual void seedGroupedActivityRepliesForDemo() {}
     virtual void fetchRoomMessageContext(const QString & /*roomId*/,
                                          const QString & /*eventId*/,
                                          int /*limit*/,

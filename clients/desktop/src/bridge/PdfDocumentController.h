@@ -8,6 +8,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
 #include <QVector>
 #include <atomic>
 #include <functional>
@@ -64,7 +65,7 @@ class PdfDocumentController final : public QObject {
     Q_PROPERTY(alkemio::bridge::DocumentDiscussionController *discussion READ discussion CONSTANT)
     Q_PROPERTY(bool hasDiscussion READ hasDiscussion NOTIFY discussionChanged)
     Q_PROPERTY(bool discussionVisible READ discussionVisible NOTIFY discussionChanged)
-    Q_PROPERTY(QString statusToast READ statusToast NOTIFY statusToastChanged)
+    Q_PROPERTY(QString lastSavedFilename READ lastSavedFilename NOTIFY savedToastChanged)
 
 public:
     explicit PdfDocumentController(AlkemioBackend *backend,
@@ -93,13 +94,16 @@ public:
     DocumentDiscussionController *discussion() const { return m_discussion; }
     bool hasDiscussion() const { return m_discussion && m_discussion->hasRoom(); }
     bool discussionVisible() const { return m_discussion && m_discussion->visible(); }
-    QString statusToast() const { return m_statusToast; }
+    QString lastSavedFilename() const { return m_lastSavedFilename; }
 
     void updateContext(const QString &fallbackTitle,
                        const QString &webUrl,
                        const QString &discussionRoomId);
 
     Q_INVOKABLE void reloadPdf();
+    Q_INVOKABLE void reloadDocument();
+    Q_INVOKABLE void clearError();
+    Q_INVOKABLE void clearSavedToast();
     Q_INVOKABLE void setCurrentPage(int page1Based);
     Q_INVOKABLE void setZoomFactor(double factor);
     Q_INVOKABLE void zoomIn();
@@ -131,9 +135,10 @@ signals:
     void errorChanged();
     void viewChanged();
     void discussionChanged();
-    void statusToastChanged();
+    void savedToastChanged();
 
 private:
+    void loadPdfInternal(bool forceReload);
     static int probePageCountPoppler(const QString &path,
                                      const std::shared_ptr<PdfRenderState> &state);
     static QImage renderPagePoppler(const QString &path,
@@ -156,7 +161,8 @@ private:
     int m_renderRevision = 0;
     bool m_closed = false;
     quint64 m_loadGen = 0;
-    QString m_statusToast;
+    QString m_lastSavedFilename;
+    QTimer m_savedToastTimer;
 
     DocumentDiscussionController *m_discussion = nullptr;
     std::function<void(const QString &)> m_openExternalUrlFn;

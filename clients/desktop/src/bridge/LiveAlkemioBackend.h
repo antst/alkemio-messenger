@@ -270,6 +270,11 @@ public:
                                    std::function<void(BackendResult<QString>)> cb) override;
     void fetchDocumentPdfJson(const QString &documentId,
                               std::function<void(BackendResult<QString>)> cb) override;
+    void reloadDocumentPdfJson(const QString &documentId,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void evictSpaceLocalState(const QString &spaceId,
+                              const QStringList &spaceRoomIds,
+                              std::function<void(BackendResult<Unit>)> cb) override;
     void fetchRoomMessageContext(const QString &roomId,
                                  const QString &eventId,
                                  int limit,

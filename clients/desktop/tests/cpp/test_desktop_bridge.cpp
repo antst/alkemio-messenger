@@ -5913,6 +5913,11 @@ private slots:
         QCOMPARE(ctrl.documentDiscussionRoomId(QStringLiteral("doc-pdf-brief")), QStringLiteral("room-doc-pdf-brief"));
 
         const bool hasPdfRenderer = PdfDocumentController::hasPdfRendererBackend();
+        if (qEnvironmentVariableIsSet("ALKEMIO_REQUIRE_PDF_RENDERER") &&
+            qEnvironmentVariableIntValue("ALKEMIO_REQUIRE_PDF_RENDERER") > 0) {
+            QVERIFY2(hasPdfRenderer,
+                     "ALKEMIO_REQUIRE_PDF_RENDERER=1 is set, but neither Qt6::Pdf nor Poppler (pdfinfo+pdftoppm) is available!");
+        }
         if (hasPdfRenderer) {
             QCOMPARE(pdf->pageCount(), 2);
             QCOMPARE(pdf->currentPage(), 1);
@@ -6087,6 +6092,209 @@ private slots:
         QVERIFY(ctrl.openDocumentIds().isEmpty());
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
         QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
+    }
+
+    void wpM71dPdfReloadGroupedActivityDockedMemoSpaceEvictionAndShortcuts() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. PDF Reload invalidates cache via Rust `reload_document_pdf_json` and bumps renderRevision!
+        ctrl.openPdfDocument(QStringLiteral("doc-pdf-brief"),
+                             QStringLiteral("Coastal Adaptation Grant Brief.pdf"),
+                             QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief"),
+                             QStringLiteral("room-doc-pdf-brief"));
+        auto *pdf = qobject_cast<PdfDocumentController *>(
+            ctrl.documentController(QStringLiteral("doc-pdf-brief")));
+        QVERIFY(pdf != nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+        const bool hasPdfRenderer = PdfDocumentController::hasPdfRendererBackend();
+        if (qEnvironmentVariableIsSet("ALKEMIO_REQUIRE_PDF_RENDERER") &&
+            qEnvironmentVariableIntValue("ALKEMIO_REQUIRE_PDF_RENDERER") > 0) {
+            QVERIFY(hasPdfRenderer);
+        }
+        const int revBefore = pdf->renderRevision();
+        QCOMPARE(mock->pdfReloadCallCount(), 0);
+        pdf->reloadDocument();
+        QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+        QCOMPARE(mock->pdfReloadCallCount(), 1);
+        if (hasPdfRenderer) {
+            QVERIFY(pdf->renderRevision() > revBefore);
+            QCOMPARE(pdf->pageCount(), 2);
+        }
+        QTemporaryDir saveDir;
+        QVERIFY(saveDir.isValid());
+        QVERIFY(pdf->saveAsFile(saveDir.filePath(QStringLiteral("grant-final.pdf"))));
+        QCOMPARE(pdf->lastSavedFilename(), QStringLiteral("grant-final.pdf"));
+        pdf->clearSavedToast();
+        QVERIFY(pdf->lastSavedFilename().isEmpty());
+
+        // Opus R2 #4: Failed reload while a valid PDF is open MUST preserve the live pages
+        // and surface a dismissible inline error without wiping out `pageCount`!
+        if (hasPdfRenderer) {
+            mock->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+            pdf->reloadDocument();
+            QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+            QCOMPARE(pdf->pageCount(), 2);
+            QVERIFY(!pdf->errorText().isEmpty());
+            pdf->clearError();
+            QVERIFY(pdf->errorText().isEmpty());
+        }
+        ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
+
+        // 2. Rust-first Grouped Activity Reply Cards (`group_activity_briefing_items`), expand/collapse & single mark-all-read!
+        ctrl.seedGroupedActivityRepliesForDemo();
+        auto findGroupEntry = [&ctrl]() -> QVariantMap {
+            const QVariantList entries = ctrl.notifications()->briefingEntries();
+            for (const QVariant &v : entries) {
+                const QVariantMap m = v.toMap();
+                if (m.value(QStringLiteral("entryType")).toString() == QLatin1String("group")) {
+                    return m;
+                }
+            }
+            return {};
+        };
+        const QVariantMap grpCollapsed = findGroupEntry();
+        QVERIFY2(!grpCollapsed.isEmpty(), "Expected Rust group_activity_briefing_items to emit a grouped reply card");
+        const QString groupId = grpCollapsed.value(QStringLiteral("groupId")).toString();
+        QVERIFY(!groupId.isEmpty());
+        QCOMPARE(grpCollapsed.value(QStringLiteral("totalCount")).toInt(), 3);
+        QCOMPARE(grpCollapsed.value(QStringLiteral("unreadCount")).toInt(), 3);
+        QCOMPARE(grpCollapsed.value(QStringLiteral("actorNames")).toStringList().size(), 3);
+        QCOMPARE(grpCollapsed.value(QStringLiteral("isExpanded")).toBool(), false);
+        const QStringList groupItemIds = grpCollapsed.value(QStringLiteral("itemIds")).toStringList();
+        QCOMPARE(groupItemIds.size(), 3);
+
+        ctrl.notifications()->toggleGroupExpanded(groupId);
+        const QVariantMap grpExpanded = findGroupEntry();
+        QCOMPARE(grpExpanded.value(QStringLiteral("isExpanded")).toBool(), true);
+        QCOMPARE(grpExpanded.value(QStringLiteral("children")).toList().size(), 3);
+
+        // Opus R2 #1 (Blocker): Mixed 3-reply group (1 already read, 2 unread) — server failure MUST
+        // send ONLY the 2 newly-flipped unread IDs, roll back ONLY those 2 (leaving the already-read
+        // item read!), and restore unread count by exact delta +2!
+        const int readCallsBeforeSingle = mock->markAlkemioNotificationsReadCallCount();
+        ctrl.markNotificationIdsRead({QStringLiteral("notif-reply-group-3")});
+        QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBeforeSingle + 1);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-3"))->isRead, true);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-2"))->isRead, false);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-1"))->isRead, false);
+
+        const int unreadBeforeFailedBatch = ctrl.notifications()->unreadCount();
+        const int readCallsBeforeFailedBatch = mock->markAlkemioNotificationsReadCallCount();
+        mock->setNextError(BackendError{ErrorKind::Network, QStringLiteral("temporary outage"), 0});
+        ctrl.markNotificationIdsRead(groupItemIds);
+        QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBeforeFailedBatch + 1);
+        QCOMPARE(mock->lastMarkedNotificationReadIds().size(), 2);
+        QVERIFY(!mock->lastMarkedNotificationReadIds().contains(QStringLiteral("notif-reply-group-3")));
+        // Already-read reply MUST remain read; the 2 newly-flipped replies MUST roll back to unread!
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-3"))->isRead, true);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-2"))->isRead, false);
+        QCOMPARE(ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-1"))->isRead, false);
+        QCOMPARE(ctrl.notifications()->unreadCount(), unreadBeforeFailedBatch);
+
+        // Now succeed: sends only the 2 remaining unread IDs; calling again on all-read skips RPC!
+        const int readCallsBefore = mock->markAlkemioNotificationsReadCallCount();
+        ctrl.markNotificationIdsRead(groupItemIds);
+        QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBefore + 1);
+        QCOMPARE(mock->lastMarkedNotificationReadIds().size(), 2);
+        const QVariantMap grpAfterRead = findGroupEntry();
+        QCOMPARE(grpAfterRead.value(QStringLiteral("unreadCount")).toInt(), 0);
+        QCOMPARE(grpAfterRead.value(QStringLiteral("isRead")).toBool(), true);
+        ctrl.markNotificationIdsRead(groupItemIds);
+        QCOMPARE(mock->markAlkemioNotificationsReadCallCount(), readCallsBefore + 1); // no-op RPC skipped!
+
+        // 3. Optional Docked Memo Split View (`Ctrl+\`) lifecycle: dock, promote to pop-out, and teardown!
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        QCOMPARE(ctrl.dockedMemoId(), QStringLiteral("doc-memo-policy"));
+        QVERIFY(ctrl.dockedMemoController() != nullptr);
+
+        // Promote docked Memo to pop-out window cleanly
+        ctrl.popOutDockedMemo();
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+        QVERIFY(ctrl.documentController(QStringLiteral("doc-memo-policy")) != nullptr);
+        ctrl.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
+
+        // Dock again -> Space switch tears down docked Memo cleanly!
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.activateSpaceLens(QStringLiteral("space-energy"));
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+
+        // Dock again -> switching Space scope to Updates tears down docked Memo cleanly!
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.setSpaceScope(QStringLiteral("updates"));
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+        ctrl.setSpaceScope(QStringLiteral("all"));
+
+        // Dock again -> closeAllDocumentWindows() includes m_dockedMemoController!
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.closeAllDocumentWindows();
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+
+        // Dock again -> Section switch away from Spaces tears down docked Memo cleanly!
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.setActiveNavSection(QStringLiteral("chats"));
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+
+        // 4. Spaces keyboard shortcut actions (Outline, Discussion, Review Mode, Stage Stepper, Journey Back)
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.spaceOutlineVisible(), false);
+        ctrl.toggleSpaceOutline();
+        QCOMPARE(ctrl.spaceOutlineVisible(), true);
+        ctrl.toggleSpaceOutline();
+        QCOMPARE(ctrl.spaceOutlineVisible(), false);
+
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-callout"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), false);
+        ctrl.toggleSpaceDiscussionForActivePost();
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        ctrl.toggleSpaceDiscussionForActivePost();
+        QCOMPARE(ctrl.spaceDiscussionVisible(), false);
+
+        QCOMPARE(ctrl.spaceReviewMode(), false);
+        ctrl.toggleSpaceReviewModeForActivePost();
+        QCOMPARE(ctrl.spaceReviewMode(), true);
+        ctrl.navigateSpaceJourneyBack(); // Exits Review Mode first!
+        QCOMPARE(ctrl.spaceReviewMode(), false);
+
+        const QString initialStage = ctrl.activeSpaceStageId();
+        ctrl.stepSpaceStage(1);
+        const QString nextStage = ctrl.activeSpaceStageId();
+        QVERIFY(!nextStage.isEmpty());
+        QVERIFY(nextStage != initialStage);
+        ctrl.stepSpaceStage(-1);
+        QCOMPARE(ctrl.activeSpaceStageId(), initialStage);
+
+        // 5. Space-leave local state eviction (`evict_space_local_state`) tears down docked Memo,
+        //    Space lens, and RoomInterest slots atomically!
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        ctrl.evictSpaceLocalState(QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+        QVERIFY(ctrl.activeSpaceLensId().isEmpty());
+        QVERIFY(mock->evictedSpaceIds().contains(QStringLiteral("space-coastal")));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        ctrl.signOut();
+        QCOMPARE(ctrl.hasDockedMemo(), false);
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
     }
 };
 

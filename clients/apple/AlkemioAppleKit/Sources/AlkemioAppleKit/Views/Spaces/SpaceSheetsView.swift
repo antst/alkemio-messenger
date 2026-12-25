@@ -7,7 +7,6 @@ import SwiftUI
 public struct SpaceOutlineSheet: View {
     @Bindable var store: MessengerStore
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
 
     public init(store: MessengerStore) {
         self.store = store
@@ -48,7 +47,7 @@ public struct SpaceOutlineSheet: View {
                         HStack(spacing: 8) {
                             if let videoRaw = detail.videoCallUrl, let videoUrl = URL(string: videoRaw) {
                                 Button {
-                                    openURL(videoUrl)
+                                    MessengerStore.openExternalURLInOS(videoUrl)
                                 } label: {
                                     HStack(spacing: 5) {
                                         ClarityIconView(.callVideo, size: 13.5, lineWidth: 1.75)

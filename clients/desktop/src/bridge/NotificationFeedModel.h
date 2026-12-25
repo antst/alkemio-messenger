@@ -93,11 +93,14 @@ public:
     void setLoading(bool loading, bool failed = false);
     void setPage(const AlkemioNotificationsPageDto &page, bool append);
     void setUnreadCount(int count);
-    void markIdsReadLocally(const QStringList &ids);
-    void markIdsUnreadLocally(const QStringList &ids);
+    QStringList markIdsReadLocally(const QStringList &ids);
+    QStringList markIdsUnreadLocally(const QStringList &ids);
     void markRequestRespondedLocally(const QString &requestId);
     void markPollVotedLocally(const QString &postId);
     void markQueueItemCompletedLocally(const QString &notificationId);
+    Q_INVOKABLE void toggleGroupExpanded(const QString &groupId);
+    Q_INVOKABLE void setGroupExpanded(const QString &groupId, bool expanded);
+    Q_INVOKABLE bool isGroupExpanded(const QString &groupId) const;
     void clear();
     QStringList allUnreadIds() const;
 
@@ -129,6 +132,7 @@ private:
     QSet<QString> m_respondedRequestIds;
     QSet<QString> m_votedPollPostIds;
     QSet<QString> m_completedQueueItemIds;
+    QSet<QString> m_expandedGroupIds;
     int m_unreadCount = 0;
     QString m_endCursor;
     bool m_hasNextPage = false;

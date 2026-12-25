@@ -248,7 +248,13 @@ public:
                                    std::function<void(BackendResult<QString>)> cb) override;
     void fetchDocumentPdfJson(const QString &documentId,
                               std::function<void(BackendResult<QString>)> cb) override;
+    void reloadDocumentPdfJson(const QString &documentId,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void evictSpaceLocalState(const QString &spaceId,
+                              const QStringList &spaceRoomIds,
+                              std::function<void(BackendResult<Unit>)> cb) override;
     void seedActivityOfficeAndPdfForDemo() override;
+    void seedGroupedActivityRepliesForDemo() override;
 
     // WP-M7 test inspection helpers
     int activeRoomInterestLeaseCount() const {
@@ -262,6 +268,9 @@ public:
     QStringList lastMarkedNotificationReadIds() const { return m_lastMarkedNotificationReadIds; }
     int wopiOpenCallCount() const { return m_wopiOpenCallCount; }
     int pdfFetchCallCount() const { return m_pdfFetchCallCount; }
+    int pdfReloadCallCount() const { return m_pdfReloadCallCount; }
+    QStringList evictedSpaceIds() const { return m_evictedSpaceIds; }
+    QStringList lastEvictedSpaceRoomIds() const { return m_lastEvictedSpaceRoomIds; }
     void setNextWopiExpiryOffsetMsForTest(std::int64_t offsetMs) { m_wopiExpiryOffsetMs = offsetMs; }
     void seedActivityStillOpenItemForDemo() override;
     void seedExtraPostsForPaginationTest(const QString &spaceId, int extraCount);
@@ -326,6 +335,9 @@ private:
     int m_totalRoomInterestAcquires = 0;
     int m_totalRoomInterestReleases = 0;
     int m_pdfFetchCallCount = 0;
+    int m_pdfReloadCallCount = 0;
+    QStringList m_evictedSpaceIds;
+    QStringList m_lastEvictedSpaceRoomIds;
     QTemporaryDir m_mockPdfTempDir;
     QVariantList m_spaces;
     QHash<QString, QVariantMap> m_spaceDetails;

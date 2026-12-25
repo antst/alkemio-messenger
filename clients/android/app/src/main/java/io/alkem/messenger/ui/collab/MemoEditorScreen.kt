@@ -140,6 +140,7 @@ fun MemoEditorScreen(
     store: AlkemioStore,
     isTablet: Boolean,
     onClose: () -> Unit,
+    onPopout: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -384,6 +385,23 @@ fun MemoEditorScreen(
                     },
                 ) {
                     Text(ClarityStrings.mediaSave, color = colors.accent)
+                }
+            }
+
+            if (onPopout != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onPopout),
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.DocPopOut,
+                        size = 17.dp,
+                        tint = colors.accentText,
+                        contentDescription = ClarityStrings.spacesMemoPopout,
+                    )
                 }
             }
 

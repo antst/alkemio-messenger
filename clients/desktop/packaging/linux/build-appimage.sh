@@ -30,6 +30,19 @@ cmake --build "${BUILD_DIR}" --parallel
 rm -rf "${APPDIR}"
 DESTDIR="${APPDIR}" cmake --install "${BUILD_DIR}" --prefix /usr
 
+# When built without Qt6::Pdf, bundle Poppler `pdfinfo`/`pdftoppm` into AppDir AND register them
+# with `linuxdeploy --executable` so `libpoppler` shared libraries are bundled cleanly too.
+EXTRA_EXECUTABLES=()
+if ! grep -Eq "^Qt6Pdf_DIR:PATH=.+" "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null || \
+   grep -Eq "^Qt6Pdf_DIR:PATH=.*-NOTFOUND$" "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null; then
+  for tool in pdfinfo pdftoppm; do
+    if tool_path="$(command -v "${tool}" 2>/dev/null)"; then
+      install -Dm755 "${tool_path}" "${APPDIR}/usr/bin/${tool}"
+      EXTRA_EXECUTABLES+=(--executable "${APPDIR}/usr/bin/${tool}")
+    fi
+  done
+fi
+
 command -v linuxdeploy >/dev/null 2>&1 || {
   echo "error: linuxdeploy not found in PATH (AppDir staged cleanly at ${APPDIR})" >&2
   exit 1
@@ -42,6 +55,7 @@ linuxdeploy \
   --appdir "${APPDIR}" \
   --desktop-file "${APPDIR}/usr/share/applications/io.alkem.Messenger.desktop" \
   --icon-file "${APPDIR}/usr/share/icons/hicolor/512x512/apps/io.alkem.Messenger.png" \
+  "${EXTRA_EXECUTABLES[@]}" \
   --plugin qt \
   --output appimage
 
