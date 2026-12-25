@@ -3629,17 +3629,27 @@ public final class MessengerStore {
             .map { line in line.isEmpty ? ">" : "> \(line)" }
             .joined(separator: "\n")
         let existing = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefix = "\(quotedBlock)\n\n"
         if existing.isEmpty {
+            let block = "\(quotedBlock)\n\n"
             let oldLen = composerText.count
             onComposerTextChanged(
-                prefix,
-                edit: TextEditRange(replacedRange: 0..<oldLen, replacementLength: prefix.count)
+                block,
+                edit: TextEditRange(replacedRange: 0..<oldLen, replacementLength: block.count)
             )
         } else {
+            let sep: String
+            if composerText.hasSuffix("\n\n") {
+                sep = ""
+            } else if composerText.hasSuffix("\n") {
+                sep = "\n"
+            } else {
+                sep = "\n\n"
+            }
+            let suffix = "\(sep)\(quotedBlock)\n\n"
+            let oldLen = composerText.count
             onComposerTextChanged(
-                "\(prefix)\(composerText)",
-                edit: TextEditRange(replacedRange: 0..<0, replacementLength: prefix.count)
+                "\(composerText)\(suffix)",
+                edit: TextEditRange(replacedRange: oldLen..<oldLen, replacementLength: suffix.count)
             )
         }
     }

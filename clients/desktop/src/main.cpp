@@ -5,6 +5,7 @@
 #include "bridge/MediaImageProvider.h"
 #include "bridge/MockAlkemioBackend.h"
 #include "bridge/PdfPageImageProvider.h"
+#include "bridge/SpellCheckHighlighter.h"
 #include "platform/DesktopCliOptions.h"
 #include "platform/PlatformShim.h"
 
@@ -179,6 +180,7 @@ int main(int argc, char *argv[]) {
     const bool startMinimized = cli.minimized && controller.trayAvailable();
 
     alkemio::board::registerBoardQmlTypes();
+    alkemio::bridge::registerSpellCheckQmlTypes();
 
     class CallVideoFrameImageProvider final : public QQuickImageProvider {
     public:

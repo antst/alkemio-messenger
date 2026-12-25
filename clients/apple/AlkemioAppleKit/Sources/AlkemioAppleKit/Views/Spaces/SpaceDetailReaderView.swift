@@ -1378,6 +1378,7 @@ public struct SpaceDiscussionDrawerView: View {
                         ),
                         axis: .vertical
                     )
+                    .enableMacOSSpellAndGrammarChecking()
                     .textFieldStyle(.plain)
                     .font(ClarityTokens.Typography.secondary.font)
                     .lineLimit(1...4)

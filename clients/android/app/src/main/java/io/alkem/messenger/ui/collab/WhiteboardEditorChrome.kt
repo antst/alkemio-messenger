@@ -21,7 +21,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,7 +50,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.design.ClarityIcon
@@ -59,6 +57,7 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClaritySearchKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import uniffi.alkemio_ffi.BoardArrowType
 import uniffi.alkemio_ffi.BoardArrowhead
@@ -1175,7 +1174,7 @@ internal fun FloatingBoardFindBar(
                 singleLine = true,
                 textStyle = type.caption.copy(color = colors.textPrimary),
                 cursorBrush = SolidColor(colors.accent),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardOptions = ClaritySearchKeyboardOptions,
                 keyboardActions = KeyboardActions(onSearch = { onNextHit() }),
                 modifier = Modifier
                     .fillMaxWidth()

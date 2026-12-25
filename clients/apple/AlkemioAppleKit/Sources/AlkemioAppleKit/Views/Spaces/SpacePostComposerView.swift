@@ -142,6 +142,7 @@ public struct SpacePostComposerView: View {
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         TextEditor(text: $bodyText)
+                            .enableMacOSSpellAndGrammarChecking()
                             .font(ClarityTokens.Typography.body.font)
                             .foregroundStyle(ClarityTokens.Colors.textPrimary)
                             .scrollContentBackground(.hidden)

@@ -276,6 +276,11 @@ ClarityDialog {
                         wrapMode: TextArea.Wrap
                         padding: 0
                         background: null
+
+                        ClaritySpellCheck {
+                            objectName: "profileBioSpellCheck"
+                            target: bioField
+                        }
                     }
                 }
             }

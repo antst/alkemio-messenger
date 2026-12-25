@@ -56,7 +56,9 @@ Rectangle {
         if (discussionInput.text.trim().length === 0) {
             discussionInput.text = prefillText
         } else {
-            discussionInput.text = prefillText + discussionInput.text
+            const cur = discussionInput.text
+            const sep = cur.endsWith("\n\n") ? "" : (cur.endsWith("\n") ? "\n" : "\n\n")
+            discussionInput.text = cur + sep + prefillText
         }
         discussionInput.forceActiveFocus()
         discussionInput.cursorPosition = discussionInput.text.length
@@ -424,7 +426,7 @@ Rectangle {
         Rectangle {
             visible: root.canCompose
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(128, Math.max(58, composerRow.implicitHeight + ClarityTokens.space_s16))
+            Layout.preferredHeight: Math.min(132, Math.max(60, composerRow.implicitHeight + ClarityTokens.space_s24))
             color: ClarityTokens.surfaceCanvas
 
             Rectangle {
@@ -452,29 +454,53 @@ Rectangle {
                     root.onSendMessage(trimmed)
                 }
 
-                TextField {
-                    id: discussionInput
-                    objectName: "spaceDiscussionInput"
+                Rectangle {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 36
-                    placeholderText: ClarityStrings.spacesWriteCommentPlaceholder
-                    color: ClarityTokens.textPrimary
-                    placeholderTextColor: ClarityTokens.textSecondary
-                    font.pixelSize: ClarityTokens.fontSize_bodySmall
-                    leftPadding: ClarityTokens.space_s12
-                    rightPadding: ClarityTokens.space_s12
-                    onAccepted: composerRow.submitMessage()
+                    Layout.minimumHeight: 36
+                    Layout.preferredHeight: Math.min(96, Math.max(36, discussionInput.contentHeight + ClarityTokens.space_s16))
+                    radius: ClarityTokens.radius_r10
+                    color: ClarityTokens.surfaceRaised
+                    border.width: discussionInput.activeFocus ? 1.5 : 0
+                    border.color: ClarityTokens.accent
 
-                    background: Rectangle {
-                        radius: ClarityTokens.radius_r10
-                        color: ClarityTokens.surfaceRaised
-                        border.width: discussionInput.activeFocus ? 1.5 : 0
-                        border.color: ClarityTokens.accent
+                    ScrollView {
+                        anchors.fill: parent
+                        anchors.leftMargin: ClarityTokens.space_s12
+                        anchors.rightMargin: ClarityTokens.space_s12
+                        clip: true
+
+                        TextArea {
+                            id: discussionInput
+                            objectName: "spaceDiscussionInput"
+                            placeholderText: ClarityStrings.spacesWriteCommentPlaceholder
+                            color: ClarityTokens.textPrimary
+                            placeholderTextColor: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                            wrapMode: TextArea.Wrap
+                            background: null
+                            topPadding: 8
+                            bottomPadding: 8
+                            leftPadding: 0
+                            rightPadding: 0
+                            Keys.onPressed: (event) => {
+                                if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) &&
+                                    !(event.modifiers & Qt.ShiftModifier)) {
+                                    composerRow.submitMessage()
+                                    event.accepted = true
+                                }
+                            }
+
+                            ClaritySpellCheck {
+                                objectName: "spaceDiscussionSpellCheck"
+                                target: discussionInput
+                            }
+                        }
                     }
                 }
 
                 ClarityButton {
                     objectName: "spaceDiscussionSendBtn"
+                    Layout.alignment: Qt.AlignBottom
                     variant: "primary"
                     implicitWidth: 36
                     implicitHeight: 36

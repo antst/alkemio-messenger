@@ -111,7 +111,11 @@ import io.alkem.messenger.design.ClarityPalette
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.CLARITY_MEMO_FLOW_INPUT_TYPE
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
+import io.alkem.messenger.design.ClaritySearchKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
+import io.alkem.messenger.design.ClarityUrlKeyboardOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -351,6 +355,7 @@ fun MemoEditorScreen(
                         singleLine = true,
                         textStyle = type.rowTitle.copy(color = colors.textPrimary),
                         cursorBrush = SolidColor(colors.accent),
+                        keyboardOptions = ClarityProseKeyboardOptions,
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(ClarityRadius.r4.dp))
@@ -648,6 +653,7 @@ fun MemoEditorScreen(
                     singleLine = true,
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
+                    keyboardOptions = ClaritySearchKeyboardOptions,
                     modifier = Modifier.weight(1f),
                     decorationBox = { inner ->
                         if (memo.findQuery.isEmpty()) {
@@ -970,6 +976,7 @@ fun MemoEditorScreen(
                     onValueChange = { linkInput = it },
                     placeholder = { Text(ClarityStrings.memoLinkUrl) },
                     singleLine = true,
+                    keyboardOptions = ClarityUrlKeyboardOptions,
                 )
             },
             confirmButton = {
@@ -1105,9 +1112,7 @@ private class FlowMirrorEditText(
         setPadding(0, 0, 0, 0)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
         setLineSpacing(0f, 1.15f)
-        inputType = EditorInfo.TYPE_CLASS_TEXT or
-            EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE or
-            EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES
+        inputType = CLARITY_MEMO_FLOW_INPUT_TYPE
 
         addTextChangedListener(
             object : TextWatcher {
@@ -1677,6 +1682,7 @@ private fun MemoTableSegmentView(
                                     fontWeight = if (cell.header) FontWeight.SemiBold else FontWeight.Normal,
                                 ),
                                 cursorBrush = SolidColor(colors.accent),
+                                keyboardOptions = ClarityProseKeyboardOptions,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         } else {

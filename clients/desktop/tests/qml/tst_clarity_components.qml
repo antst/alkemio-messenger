@@ -3803,5 +3803,76 @@ Item {
                 aMock.destroy()
             }
         }
+
+        function test_multi_quote_append_and_spellcheck_right_click_suggestions() {
+            // 1. Multi-quote append at bottom in SpaceDiscussionDrawer (`applyQuotePrefill`)
+            const discComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceDiscussionDrawer.qml")
+            compare(discComp.status, Component.Ready)
+            const disc = discComp.createObject(testRoot, {
+                roomId: "room-quote-append-1",
+                authState: "ready",
+                width: 360,
+                height: 520
+            })
+            verify(disc !== null)
+            try {
+                waitForRendering(disc)
+                const dInput = findChild(disc, "spaceDiscussionInput")
+                const dSpell = findChild(disc, "spaceDiscussionSpellCheck")
+                verify(dInput !== null && dSpell !== null)
+
+                disc.applyQuotePrefill("> quote 1\n\n")
+                compare(dInput.text, "> quote 1\n\n")
+                compare(dInput.cursorPosition, dInput.text.length)
+
+                dInput.text = dInput.text + "My reply"
+                disc.applyQuotePrefill("> quote 2\n\n")
+                compare(dInput.text, "> quote 1\n\nMy reply\n\n> quote 2\n\n")
+                compare(dInput.cursorPosition, dInput.text.length)
+
+                // Single trailing newline normalizes cleanly to `\n\n` (never triple newline)
+                dInput.text = "> quote 1\n\nMy reply\n"
+                disc.applyQuotePrefill("> quote 2\n\n")
+                compare(dInput.text, "> quote 1\n\nMy reply\n\n> quote 2\n\n")
+                compare(dInput.cursorPosition, dInput.text.length)
+            } finally {
+                disc.destroy()
+            }
+
+            // 2. OS Spellcheck attachment + right-click suggestions & dictionary replacement on ComposerBar
+            const barComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Timeline/ComposerBar.qml")
+            compare(barComp.status, Component.Ready)
+            const bar = barComp.createObject(testRoot, { width: 640, height: 120 })
+            verify(bar !== null)
+            try {
+                waitForRendering(bar)
+                const area = findChild(bar, "composerTextArea")
+                const spell = findChild(bar, "composerSpellCheck")
+                verify(area !== null && spell !== null)
+
+                if (spell.available) {
+                    spell.persistAddedWords = false
+                    area.text = "Check speling here"
+                    const opened = spell.openMenuAtPosition(8, 24, 12)
+                    compare(opened, true)
+                    compare(spell.activeWord, "speling")
+                    verify(spell.activeSuggestions.length > 0 && spell.activeSuggestions.length <= 5)
+                    verify(spell.activeSuggestions.indexOf("spelling") >= 0)
+
+                    compare(spell.applySuggestion("spelling"), true)
+                    compare(area.text, "Check spelling here")
+                    compare(area.cursorPosition, 14)
+
+                    // Adding a custom word clears misspelling in-session without polluting host wordlist
+                    area.text = "Check xyzqmlspellword here"
+                    compare(spell.openMenuAtPosition(8, 24, 12), true)
+                    compare(spell.activeWord, "xyzqmlspellword")
+                    compare(spell.attachment.addToDictionary("xyzqmlspellword", false), true)
+                    compare(spell.openMenuAtPosition(8, 24, 12), false)
+                }
+            } finally {
+                bar.destroy()
+            }
+        }
     }
 }

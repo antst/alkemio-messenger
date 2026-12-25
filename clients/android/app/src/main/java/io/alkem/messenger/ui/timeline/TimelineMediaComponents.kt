@@ -67,6 +67,7 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClaritySearchKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.AudioPlaybackState
 import io.alkem.messenger.platform.MediaFileHelper
@@ -768,6 +769,7 @@ fun EmojiPickerBottomSheet(
                 onValueChange = { query = it },
                 placeholder = { Text(ClarityStrings.chatlistSearchPlaceholder) },
                 singleLine = true,
+                keyboardOptions = ClaritySearchKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
             LazyColumn(
@@ -934,6 +936,7 @@ fun ForwardMessageBottomSheet(
                 onValueChange = { query = it },
                 placeholder = { Text(ClarityStrings.chatlistSearchPlaceholder) },
                 singleLine = true,
+                keyboardOptions = ClaritySearchKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
             LazyColumn(

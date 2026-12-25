@@ -5168,11 +5168,11 @@ final class MessengerStoreTests: XCTestCase {
             sendState: .sent
         )
         store.beginQuotedReply(to: quoteTarget, quote: "@room")
-        XCTAssertEqual(store.composerText, "> @room\n\n> @room ")
-        // Delete the original draft text `> @room ` (`9..<17`), leaving only the quote `> @room\n\n`.
+        XCTAssertEqual(store.composerText, "> @room \n\n> @room\n\n")
+        // Delete the original draft text `> @room ` (`0..<8`), leaving only the appended quote `\n\n> @room\n\n`.
         store.onComposerTextChanged(
-            "> @room\n\n",
-            edit: TextEditRange(replacedRange: 9..<17, replacementLength: 0)
+            "\n\n> @room\n\n",
+            edit: TextEditRange(replacedRange: 0..<8, replacementLength: 0)
         )
         await store.submitComposerMessage()
         XCTAssertEqual(mockClient.sentMentions.count, 7)
@@ -5206,6 +5206,38 @@ final class MessengerStoreTests: XCTestCase {
         await store.submitComposerMessage()
         XCTAssertEqual(mockClient.sentMentions.count, 9)
         XCTAssertFalse(mockClient.sentMentions[8].mentionRoom)
+
+        // Multi-quote append: quote 1 -> reply 1 with @room mention -> quote 2 appends at the bottom
+        // with clean spacing AND preserves the earlier mention span untouched!
+        store.beginQuotedReply(to: quoteTarget, quote: "First quoted snippet")
+        XCTAssertEqual(store.composerText, "> First quoted snippet\n\n")
+        let replyStart = store.composerText.count
+        store.onComposerTextChanged(
+            store.composerText + "Reply 1 ",
+            edit: TextEditRange(replacedRange: replyStart..<replyStart, replacementLength: 8)
+        )
+        let mentionStart = store.composerText.count
+        store.onComposerTextChanged(
+            store.composerText + "@ro",
+            edit: TextEditRange(replacedRange: mentionStart..<mentionStart, replacementLength: 3)
+        )
+        let mq = try XCTUnwrap(MentionParser.trailingMentionQuery(in: store.composerText))
+        store.applyMention(.room, query: mq)
+        XCTAssertEqual(store.composerText, "> First quoted snippet\n\nReply 1 @room ")
+        store.beginQuotedReply(to: quoteTarget, quote: "Second quoted snippet")
+        XCTAssertEqual(
+            store.composerText,
+            "> First quoted snippet\n\nReply 1 @room \n\n> Second quoted snippet\n\n"
+        )
+        // A consecutive quote right after `\n\n` avoids triple blank lines
+        store.beginQuotedReply(to: quoteTarget, quote: "Third quoted snippet")
+        XCTAssertEqual(
+            store.composerText,
+            "> First quoted snippet\n\nReply 1 @room \n\n> Second quoted snippet\n\n> Third quoted snippet\n\n"
+        )
+        await store.submitComposerMessage()
+        XCTAssertEqual(mockClient.sentMentions.count, 10)
+        XCTAssertTrue(mockClient.sentMentions[9].mentionRoom)
 
         await store.signOut()
     }

@@ -65,6 +65,7 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClaritySearchKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import io.alkem.messenger.ui.ClarityBreakpoint
@@ -208,6 +209,7 @@ fun ChatListPane(
                     singleLine = true,
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
+                    keyboardOptions = ClaritySearchKeyboardOptions,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

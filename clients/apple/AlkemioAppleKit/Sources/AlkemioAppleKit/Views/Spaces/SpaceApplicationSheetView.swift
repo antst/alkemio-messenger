@@ -117,6 +117,7 @@ public struct SpaceApplicationSheetView: View {
                                     set: { answersBySortOrderKey[key] = $0 }
                                 )
                             )
+                            .enableMacOSSpellAndGrammarChecking()
                             .font(ClarityTokens.Typography.secondary.font)
                             .foregroundStyle(ClarityTokens.Colors.textPrimary)
                             .scrollContentBackground(.hidden)

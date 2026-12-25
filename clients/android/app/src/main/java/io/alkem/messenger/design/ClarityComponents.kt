@@ -1,5 +1,6 @@
 package io.alkem.messenger.design
 
+import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -21,6 +23,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -33,6 +38,56 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+
+/**
+ * Shared KeyboardOptions for prose writing inputs (Chat, Threads, Space Discussions,
+ * Post/Response composer, Application answers, Memo editor, Profile bio):
+ * explicitly enables Android OS spellcheck, grammar suggestions, autocorrect,
+ * and sentence capitalization across OEM IMEs.
+ */
+val ClarityProseKeyboardOptions: KeyboardOptions = KeyboardOptions(
+    capitalization = KeyboardCapitalization.Sentences,
+    autoCorrectEnabled = true,
+    keyboardType = KeyboardType.Text,
+)
+
+/**
+ * Shared KeyboardOptions for search and filter inputs: keeps OS autocorrect disabled.
+ */
+val ClaritySearchKeyboardOptions: KeyboardOptions = KeyboardOptions(
+    capitalization = KeyboardCapitalization.None,
+    autoCorrectEnabled = false,
+    keyboardType = KeyboardType.Text,
+    imeAction = ImeAction.Search,
+)
+
+/**
+ * Shared KeyboardOptions for URL / homeserver / OIDC inputs: URI keyboard with autocorrect off.
+ */
+val ClarityUrlKeyboardOptions: KeyboardOptions = KeyboardOptions(
+    capitalization = KeyboardCapitalization.None,
+    autoCorrectEnabled = false,
+    keyboardType = KeyboardType.Uri,
+)
+
+/**
+ * Shared KeyboardOptions for display names / handles / identifiers where autocorrect stays off.
+ */
+val ClarityPlainIdentifierKeyboardOptions: KeyboardOptions = KeyboardOptions(
+    capitalization = KeyboardCapitalization.Words,
+    autoCorrectEnabled = false,
+    keyboardType = KeyboardType.Text,
+)
+
+/**
+ * Native Android `EditText.inputType` flags for the Memo Flow Mirror editor:
+ * multi-line prose with sentence capitalization AND OS spellcheck/autocorrect enabled.
+ */
+const val CLARITY_MEMO_FLOW_INPUT_TYPE: Int =
+    EditorInfo.TYPE_CLASS_TEXT or
+        EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE or
+        EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES or
+        EditorInfo.TYPE_TEXT_FLAG_AUTO_CORRECT
 
 @Composable
 fun AlkemioAppMark(
