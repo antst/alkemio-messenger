@@ -35,7 +35,7 @@ public struct SpaceApplicationSheetView: View {
             if q.required && val.isEmpty {
                 return false
             }
-            if q.maxLength > 0 && (answersBySortOrderKey[answerKey(for: q)] ?? "").count > Int(q.maxLength) {
+            if q.maxLength > 0 && (answersBySortOrderKey[answerKey(for: q)] ?? "").unicodeScalars.count > Int(q.maxLength) {
                 return false
             }
         }
@@ -79,7 +79,8 @@ public struct SpaceApplicationSheetView: View {
                     ForEach(Array(sortedQuestions.enumerated()), id: \.offset) { _, q in
                         let key = answerKey(for: q)
                         let currentValue = answersBySortOrderKey[key] ?? ""
-                        let isOverLimit = q.maxLength > 0 && currentValue.count > Int(q.maxLength)
+                        let scalarCount = currentValue.unicodeScalars.count
+                        let isOverLimit = q.maxLength > 0 && scalarCount > Int(q.maxLength)
 
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -94,7 +95,7 @@ public struct SpaceApplicationSheetView: View {
                                 }
                                 Spacer(minLength: 4)
                                 if q.maxLength > 0 {
-                                    Text("\(currentValue.count) / \(q.maxLength)")
+                                    Text("\(scalarCount) / \(q.maxLength)")
                                         .font(ClarityTokens.Typography.badge.font)
                                         .foregroundStyle(
                                             isOverLimit ? ClarityTokens.Colors.danger : ClarityTokens.Colors.textSecondary
@@ -133,6 +134,22 @@ public struct SpaceApplicationSheetView: View {
                                     )
                             )
                         }
+                    }
+                    if let appError = store.spaceApplicationError, !appError.isEmpty {
+                        HStack(spacing: 8) {
+                            ClarityIconView(.statusAlert, size: 14, lineWidth: 1.75)
+                                .foregroundStyle(ClarityTokens.Colors.danger)
+                            Text(appError)
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .background(
+                            ClarityTokens.Colors.danger.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
                     }
                 }
                 .padding(ClarityTokens.Space.s20)
@@ -173,8 +190,11 @@ public struct SpaceApplicationSheetView: View {
             .padding(.horizontal, ClarityTokens.Space.s16)
             .padding(.vertical, ClarityTokens.Space.s12)
         }
+        #if os(macOS)
         .frame(minWidth: 480, minHeight: 420)
+        #endif
         .background(ClarityTokens.Colors.surfaceCanvas)
+        .onAppear { store.spaceApplicationError = nil }
     }
 
     private func submit() async {

@@ -138,7 +138,7 @@ public struct SpacePostComposerView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(ClarityStrings.spacesDraftBodyPlaceholder)
+                        Text("Body")
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         TextEditor(text: $bodyText)
@@ -175,7 +175,10 @@ public struct SpacePostComposerView: View {
             Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
             composerFooter
         }
+        #if os(macOS)
         .frame(minWidth: 520, minHeight: 520)
+        #endif
+        .interactiveDismissDisabled(isEditMode && hasUnsavedEdits)
         .background(ClarityTokens.Colors.surfaceCanvas)
         .onAppear { seedInitialFieldsIfNeeded() }
         .onChange(of: titleText) { _, _ in autosaveDraftIfApplicable() }
@@ -345,12 +348,20 @@ public struct SpacePostComposerView: View {
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
 
+    private var hasUnsavedEdits: Bool {
+        guard let post = store.editingPostTarget else { return false }
+        return titleText != post.title
+            || taglineText != (post.tagline ?? "")
+            || bodyText != (post.description ?? "")
+            || commentsEnabled != post.commentsEnabled
+    }
+
     private var primarySubmitLabel: String {
         if isPublishing {
             return ClarityStrings.spacesDraftPublishing
         }
         if isEditMode {
-            return ClarityStrings.spacesDraftPublish
+            return "Save"
         }
         if store.activePostComposerDraft?.publishState == .failed {
             return ClarityStrings.spacesDraftRetryPublish
@@ -415,11 +426,19 @@ public struct SpacePostComposerView: View {
 
     private func handlePrimarySubmit() async {
         if let post = store.editingPostTarget {
+            let trimmedTagline = taglineText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hadTagline = !(post.tagline ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let taglinePayload: String? = trimmedTagline.isEmpty ? (hadTagline ? "" : nil) : taglineText
+
+            let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hadBody = !(post.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let bodyPayload: String? = trimmedBody.isEmpty ? (hadBody ? "" : nil) : bodyText
+
             let req = FfiUpdatePostRequest(
                 postId: post.id,
                 displayName: titleText.trimmingCharacters(in: .whitespacesAndNewlines),
-                tagline: taglineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : taglineText,
-                description: bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : bodyText,
+                tagline: taglinePayload,
+                description: bodyPayload,
                 tags: post.tags,
                 commentsEnabled: commentsEnabled
             )
@@ -428,7 +447,7 @@ public struct SpacePostComposerView: View {
             }
             return
         }
-        guard let draft = buildUpdatedDraft() else { return }
+        guard !isPublishing, let draft = buildUpdatedDraft() else { return }
         guard let saved = store.savePostDraftLocally(draft) else { return }
         if await store.publishPostDraft(draftId: saved.id) != nil {
             dismiss()
@@ -548,7 +567,9 @@ public struct SpaceStandaloneDocumentSheet: View {
             }
             .padding(ClarityTokens.Space.s20)
         }
+        #if os(macOS)
         .frame(minWidth: 420, minHeight: 300)
+        #endif
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
 }

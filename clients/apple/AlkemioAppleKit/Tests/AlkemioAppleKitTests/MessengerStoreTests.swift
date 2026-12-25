@@ -1070,7 +1070,11 @@ class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
     }
 
     var mockedPublishPostResult: FfiCreatedPostResult?
+    var publishPostDraftHandler: ((String) async throws -> FfiCreatedPostResult)?
     func publishPostDraft(draftUuid: String) async throws -> FfiCreatedPostResult {
+        if let handler = publishPostDraftHandler {
+            return try await handler(draftUuid)
+        }
         mockedPostDrafts.removeAll { $0.id == draftUuid }
         if let result = mockedPublishPostResult {
             return result
@@ -1104,8 +1108,12 @@ class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
         )
     }
 
+    var reactToPostHandler: ((String, String?) async throws -> FfiPostReactionSummary)?
     func reactToPost(postUuid: String, emoji: String?) async throws -> FfiPostReactionSummary {
         recordedPostReactions.append((postUuid: postUuid, emoji: emoji))
+        if let handler = reactToPostHandler {
+            return try await handler(postUuid, emoji)
+        }
         return FfiPostReactionSummary(
             postId: postUuid,
             total: emoji == nil ? 0 : 1,
@@ -1145,15 +1153,23 @@ class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
         return mockedWatchedRooms.filter { $0.spaceId == spaceUuid }
     }
 
+    var searchAlkemioHandler: ((FfiAlkemioSearchQuery) async throws -> [FfiAlkemioSearchBucket])?
     func searchAlkemio(query: FfiAlkemioSearchQuery) async throws -> [FfiAlkemioSearchBucket] {
-        mockedSearchBuckets
+        if let handler = searchAlkemioHandler {
+            return try await handler(query)
+        }
+        return mockedSearchBuckets
     }
 
+    var applyToSpaceHandler: ((String, [FfiSpaceApplicationAnswer]) async throws -> FfiSpaceApplicationResult)?
     func applyToSpace(
         spaceUuid: String,
         answers: [FfiSpaceApplicationAnswer]
     ) async throws -> FfiSpaceApplicationResult {
         recordedApplicationAnswers.append((spaceUuid: spaceUuid, answers: answers))
+        if let handler = applyToSpaceHandler {
+            return try await handler(spaceUuid, answers)
+        }
         return FfiSpaceApplicationResult(spaceId: spaceUuid, status: .applied, requestId: "req-\(spaceUuid)")
     }
 

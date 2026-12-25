@@ -255,6 +255,179 @@ final class WPM7Phase2Tests: XCTestCase {
                 myActorId: "@aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee:alkem.io"
             )
         )
+        // Exact status verb matching (never mislabel UNPUBLISH as Publish now; hide unknown verbs)
+        XCTAssertEqual(SpaceDetailReaderView.localizedStatusEventLabel("PUBLISH"), ClarityStrings.spacesPostPublish)
+        XCTAssertEqual(SpaceDetailReaderView.localizedStatusEventLabel("UNPUBLISH"), "Unpublish")
+        XCTAssertEqual(SpaceDetailReaderView.localizedStatusEventLabel("ARCHIVE"), ClarityStrings.spacesPostArchive)
+        XCTAssertNil(SpaceDetailReaderView.localizedStatusEventLabel("INTERNAL_TRANSITION_X"))
+    }
+
+    @MainActor
+    private func makeMockStore() -> (MessengerStore, MockAlkemioClient) {
+        let mock = MockAlkemioClient()
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemorySecureStore(),
+            clientFactory: { _, _ in mock }
+        )
+        store.client = mock
+        return (store, mock)
+    }
+
+    @MainActor
+    func testPublishDraftPreservesCoreLastErrorAndFencesSessionEpoch() async {
+        let (store, mock) = makeMockStore()
+        store.activeSpaceLensId = "space-1"
+        store.activeSpaceStageId = "stage-2"
+
+        store.beginNewPostDraft(spaceId: "space-1", parentId: "space-1", parentIsPost: false, stageId: "stage-2", kind: .text)
+        guard var draft = store.activePostComposerDraft else {
+            return XCTFail("Expected active draft")
+        }
+        draft.title = "Proposal"
+        _ = store.savePostDraftLocally(draft)
+
+        // 1. Failure preserves Rust core's durable `lastError` ("check the Space before retrying")
+        mock.publishPostDraftHandler = { draftId in
+            if let idx = mock.mockedPostDrafts.firstIndex(where: { $0.id == draftId }) {
+                mock.mockedPostDrafts[idx].publishState = .failed
+                mock.mockedPostDrafts[idx].lastError = "Network timed out — check the Space before retrying."
+            }
+            throw FfiError.Network(message: "transport timeout")
+        }
+        let failedResult = await store.publishPostDraft(draftId: draft.id)
+        XCTAssertNil(failedResult)
+        XCTAssertEqual(
+            store.spacePostDrafts.first(where: { $0.id == draft.id })?.lastError,
+            "Network timed out — check the Space before retrying."
+        )
+        XCTAssertEqual(
+            store.activePostComposerDraft?.lastError,
+            "Network timed out — check the Space before retrying."
+        )
+
+        // 2. Session epoch fencing: signing out mid-flight discards stale publish result
+        let publishedPost = makePhase2Post(id: "post-pub-1", title: "Proposal", spaceId: "space-1", stageId: "stage-2")
+        mock.publishPostDraftHandler = { _ in
+            await store.signOut()
+            return FfiCreatedPostResult(post: publishedPost, createdDocumentId: nil, omissions: [])
+        }
+        let fencedResult = await store.publishPostDraft(draftId: draft.id)
+        XCTAssertNil(fencedResult)
+        XCTAssertFalse(store.activeSpacePosts.contains(where: { $0.id == "post-pub-1" }))
+
+        // 3. Successful publish inserts matching top-level post
+        store.client = mock
+        store.activeSpaceLensId = "space-1"
+        store.activeSpaceStageId = "stage-2"
+        mock.publishPostDraftHandler = { draftId in
+            mock.mockedPostDrafts.removeAll { $0.id == draftId }
+            return FfiCreatedPostResult(post: publishedPost, createdDocumentId: nil, omissions: [])
+        }
+        let okResult = await store.publishPostDraft(draftId: draft.id)
+        XCTAssertEqual(okResult?.post.id, "post-pub-1")
+        XCTAssertTrue(store.activeSpacePosts.contains(where: { $0.id == "post-pub-1" }))
+    }
+
+    @MainActor
+    func testSessionEpochFencesReactApplyAndStaleSearch() async {
+        let (store, mock) = makeMockStore()
+        let post = makePhase2Post(id: "post-r1", title: "React target", spaceId: "space-1", reactionTotal: 0)
+        store.activeSpacePosts = [post]
+
+        // 1. React fenced by sessionEpoch (sign-out mid-flight)
+        mock.reactToPostHandler = { postUuid, emoji in
+            await store.signOut()
+            return FfiPostReactionSummary(postId: postUuid, total: 1, emojis: [emoji ?? "👍"], myReactionEmoji: emoji, allowed: ["👍"])
+        }
+        let fencedReact = await store.reactToSpacePost(postId: "post-r1", emoji: "👍")
+        XCTAssertNil(fencedReact)
+        XCTAssertTrue(store.activeSpacePosts.isEmpty)
+        store.client = mock
+
+        // 2. Apply conflict marks Space applied & closes sheet cleanly
+        store.showSpaceApplicationSheet = true
+        mock.applyToSpaceHandler = { _, _ in
+            throw FfiError.InvalidArgument(message: "User has already applied to this space")
+        }
+        let conflictOk = await store.submitSpaceApplication(spaceId: "space-apply-1", answers: [])
+        XCTAssertTrue(conflictOk)
+        XCTAssertTrue(store.appliedSpaceIds.contains("space-apply-1"))
+        XCTAssertFalse(store.showSpaceApplicationSheet)
+
+        // 3. Stale search fenced by `clearSpaceSearch()` epoch bump
+        store.spaceSearchQuery = "watershed"
+        mock.searchAlkemioHandler = { _ in
+            await MainActor.run { store.clearSpaceSearch() }
+            return [FfiAlkemioSearchBucket(category: "FRAMINGS", total: 1, cursor: nil, hits: [])]
+        }
+        await store.runSpaceSearch(loadMore: false)
+        XCTAssertTrue(store.spaceSearchBuckets.isEmpty)
+        XCTAssertFalse(store.isSearchingSpaces)
+    }
+
+    @MainActor
+    func testLiveEventsPostChangedFilteringAndPersistedOpenedMentionsOnNext() async {
+        let (store, mock) = makeMockStore()
+        store.activeSpaceLensId = "space-1"
+        store.activeSpaceStageId = "stage-2"
+
+        // `.postChanged` ignores responses (`parentPostId != nil`) and other-stage posts
+        let responsePost = makePhase2Post(
+            id: "resp-1", title: "Response", spaceId: "space-1", parentPostId: "callout-1", stageId: "stage-2"
+        )
+        let otherStagePost = makePhase2Post(
+            id: "other-stage-1", title: "Other stage", spaceId: "space-1", parentPostId: nil, stageId: "stage-1"
+        )
+        let matchingPost = makePhase2Post(
+            id: "match-1", title: "Matching stage", spaceId: "space-1", parentPostId: nil, stageId: "stage-2"
+        )
+        await store.handleSpaceLiveEvent(.postChanged(post: responsePost))
+        await store.handleSpaceLiveEvent(.postChanged(post: otherStagePost))
+        await store.handleSpaceLiveEvent(.postChanged(post: matchingPost))
+        XCTAssertEqual(store.activeSpacePosts.map(\.id), ["match-1"])
+
+        // Live subscription lifecycle cancels cleanly on stop
+        await store.startSpaceLiveEventsSubscription()
+        XCTAssertNotNil(store.spaceLiveSubscription)
+        store.stopSpaceLiveEventsSubscription()
+        XCTAssertNil(store.spaceLiveSubscription)
+
+        // Persisted opened mentions via `completeActivityAttention` survive mark-read rollback
+        let mention = FfiAlkemioNotificationItem(
+            id: "11111111-1111-4111-8111-111111111111",
+            category: "COMMENT",
+            kind: "MENTION",
+            title: "Mentioned you",
+            body: "Check this out",
+            actorName: "Elena Novak",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_760_000_000_000,
+            browserUrl: nil,
+            documentTarget: nil,
+            targetRoomId: nil,
+            targetMessageId: nil,
+            targetSpaceId: "space-1",
+            targetSpaceName: "Climate Resilience Lab",
+            targetPostId: "match-1",
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+        store.alkemioNotifications = [mention]
+        store.completeActivityAttention(notificationId: mention.id)
+        XCTAssertTrue(mock.mockedOpenedActivityItemIds.contains(mention.id))
+        XCTAssertTrue(store.persistedOpenedActivityItemIds.contains(mention.id))
+        // Simulate mark-read failure rollback -> persisted opened mention must stay completed!
+        store.alkemioNotificationsMarkReadOverride = { (_: [String]) async throws -> UInt32 in
+            throw FfiError.Network(message: "offline")
+        }
+        let ok = await store.markAlkemioNotificationRead(id: mention.id)
+        XCTAssertFalse(ok)
+        XCTAssertTrue(store.completedActivityQueueItemIds.contains(mention.id))
     }
 
     // MARK: - Env-Gated Light & Dark Visual QA Capture (`ALKEMIO_CAPTURE_WPM72B_QA=1`)
@@ -452,6 +625,8 @@ final class WPM7Phase2Tests: XCTestCase {
         )
 
         // 3. Scoped Search Sheet (Light & Dark)
+        // 3. Server-Backed Scoped Search with `This stage` scope chip (Light & Dark)
+        store.activeSpaceStageId = "stage-2"
         store.spaceSearchQuery = "watershed"
         store.spaceSearchScope = .currentSpace
         store.spaceSearchBuckets = [
@@ -515,12 +690,16 @@ final class WPM7Phase2Tests: XCTestCase {
             filename: "08-space-application-dark.png"
         )
 
-        // 5. Platform Forum View (Light & Dark)
+        // 5. Platform Forum View with realistic distinct posts & category pill (Light & Dark)
         let fPost1 = makePhase2Post(
             id: "forum-post-1",
             title: "Open Sensor Calibration Standards 2026",
             spaceId: "forum-1",
             stageId: "cat-standards",
+            stageName: nil,
+            tagline: "Draft specification for drift tolerances across low-cost river gauges",
+            description: "Proposing a shared 30-day calibration checklist and reference dataset format so regional teams can compare hydrological readings reliably.",
+            tags: ["calibration", "sensors", "standards"],
             reactionTotal: 8,
             myReactionEmoji: "💡",
             reactionEmojis: ["💡", "👍"],
@@ -531,6 +710,10 @@ final class WPM7Phase2Tests: XCTestCase {
             title: "Winter Buoy Maintenance Schedule",
             spaceId: "forum-1",
             stageId: "cat-standards",
+            stageName: nil,
+            tagline: "Battery swap windows and ice-clear retrieval checklist for northern stations",
+            description: "Coordinating field crews ahead of November freeze dates.",
+            tags: ["field-ops", "winter"],
             reactionTotal: 3
         )
         store.platformForum = FfiForumView(
@@ -554,6 +737,33 @@ final class WPM7Phase2Tests: XCTestCase {
             appearance: .darkAqua,
             filename: "10-platform-forum-dark.png"
         )
+
+        // 6. Add Response Composer State (Light & Dark)
+        store.beginNewPostDraft(
+            spaceId: spaceSummary.id,
+            parentId: reactedPost.id,
+            parentIsPost: true,
+            stageId: "stage-2",
+            kind: .text
+        )
+        if var responseDraft = store.activePostComposerDraft {
+            responseDraft.title = "Estuary Surge Protocol — East Basin"
+            responseDraft.tagline = "Updated 48-hour evacuation trigger thresholds"
+            responseDraft.description = "Validated against last autumn's tidal records with municipal emergency leads."
+            _ = store.savePostDraftLocally(responseDraft)
+        }
+        try await capturePNG(
+            SpacePostComposerView(store: store),
+            size: CGSize(width: 620, height: 600),
+            appearance: .aqua,
+            filename: "11-add-response-composer-light.png"
+        )
+        try await capturePNG(
+            SpacePostComposerView(store: store),
+            size: CGSize(width: 620, height: 600),
+            appearance: .darkAqua,
+            filename: "12-add-response-composer-dark.png"
+        )
     }
     #endif
 
@@ -563,7 +773,12 @@ final class WPM7Phase2Tests: XCTestCase {
         id: String,
         title: String,
         spaceId: String,
+        parentPostId: String? = nil,
         stageId: String? = "stage-2",
+        stageName: String? = "Proposals",
+        tagline: String? = "Collaborative guidelines for regional monitoring teams",
+        description: String? = "Share field observations, sensor specs, and calibration milestones for peer review.",
+        tags: [String] = ["watershed", "standards"],
         responseKind: String? = nil,
         responseCount: UInt32 = 0,
         room: FfiPostRoomRef? = nil,
@@ -577,15 +792,15 @@ final class WPM7Phase2Tests: XCTestCase {
             id: id,
             spaceId: spaceId,
             spaceTitle: "Climate Resilience Lab",
-            parentPostId: nil,
+            parentPostId: parentPostId,
             stageId: stageId,
-            stageName: "Proposals",
+            stageName: stageName,
             handle: id,
             url: "https://alkem.io/hub/climate-lab/posts/\(id)",
             title: title,
-            tagline: "Collaborative guidelines for regional monitoring teams",
-            description: "Share field observations, sensor specs, and calibration milestones for peer review.",
-            tags: ["watershed", "standards"],
+            tagline: tagline,
+            description: description,
+            tags: tags,
             sortOrder: 0,
             status: .published,
             contentKind: .text,

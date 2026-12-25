@@ -263,7 +263,16 @@ public struct SpaceDetailReaderView: View {
                 .buttonStyle(.plain)
             }
 
-            if let stage = post.stageName, !stage.isEmpty {
+            if store.isPlatformForumActive {
+                if let categoryTitle = store.activeForumCategory?.title, !categoryTitle.isEmpty {
+                    Text(categoryTitle)
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(ClarityTokens.Colors.accent.opacity(0.12), in: Capsule(style: .circular))
+                }
+            } else if let stage = post.stageName, !stage.isEmpty {
                 Text(stage)
                     .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     .foregroundStyle(ClarityTokens.Colors.accent)
@@ -380,14 +389,10 @@ public struct SpaceDetailReaderView: View {
                     }
                     if post.can.publish || post.can.update {
                         ForEach(post.availableEvents, id: \.self) { eventName in
-                            let label: String = {
-                                let upper = eventName.uppercased()
-                                if upper.contains("PUBLISH") { return ClarityStrings.spacesPostPublish }
-                                if upper.contains("ARCHIVE") { return ClarityStrings.spacesPostArchive }
-                                return eventName
-                            }()
-                            Button(label) {
-                                Task { _ = await store.setSpacePostStatus(postId: post.id, event: eventName, notify: nil) }
+                            if let label = Self.localizedStatusEventLabel(eventName) {
+                                Button(label) {
+                                    Task { _ = await store.setSpacePostStatus(postId: post.id, event: eventName, notify: nil) }
+                                }
                             }
                         }
                     }
@@ -413,6 +418,20 @@ public struct SpaceDetailReaderView: View {
         }
         .padding(.horizontal, ClarityTokens.Space.s16)
         .frame(height: ClarityTokens.Layout.headerHeight)
+    }
+
+    /// Maps known post status workflow verbs to localized labels; hides unrecognized raw server verbs.
+    public static func localizedStatusEventLabel(_ eventName: String) -> String? {
+        switch eventName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "publish":
+            return ClarityStrings.spacesPostPublish
+        case "unpublish":
+            return "Unpublish"
+        case "archive":
+            return ClarityStrings.spacesPostArchive
+        default:
+            return nil
+        }
     }
 
     // MARK: - Post Reader Body
@@ -612,9 +631,9 @@ public struct SpaceDetailReaderView: View {
                 .disabled(!post.can.react)
             }
 
-            if displayedEmojis.count > 1 && post.reactionTotal > 0 {
-                Text("\(post.reactionTotal)")
-                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+            if post.reactionTotal > 0 {
+                Text(post.reactionTotal == 1 ? "1 reaction" : "\(post.reactionTotal) reactions")
+                    .font(ClarityTokens.Typography.caption.font.weight(.medium))
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .padding(.horizontal, 4)
             }
@@ -715,12 +734,7 @@ public struct SpaceDetailReaderView: View {
                     updated.toggleOption(option.id, poll: poll)
                     pollSelectionsByPostId[post.id] = updated
                 } label: {
-                    // Interactive Post Reactions pill strip & picker (`reactToPost`, `WP-M7-2b`)
-                if post.can.react || post.reactionTotal > 0 {
-                    postReactionsStrip(for: post)
-                }
-
-                HStack(spacing: 10) {
+                    HStack(spacing: 10) {
                         Image(
                             systemName: poll.allowsMultiple
                                 ? (isSelected ? "checkmark.square.fill" : "square")
@@ -1220,7 +1234,8 @@ public struct SpaceDiscussionDrawerView: View {
                     .lineLimit(1)
                 Spacer()
                 if let watchSpaceId = store.activeSpaceLensId ?? store.platformForum?.id {
-                    let isWatched = store.isSpaceRoomWatched(discussion.roomId)
+                    let isWatched = store.isSpaceRoomWatchedCached(discussion.roomId)
+                    let isInFlight = store.watchingRoomIdsInFlight.contains(discussion.roomId)
                     Button {
                         Task {
                             await store.toggleWatchSpaceRoom(
@@ -1249,6 +1264,10 @@ public struct SpaceDiscussionDrawerView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isInFlight)
+                    .opacity(isInFlight ? 0.6 : 1.0)
+                    .accessibilityLabel(isWatched ? ClarityStrings.spacesRoomWatching : ClarityStrings.spacesRoomWatch)
+                    .accessibilityValue(isWatched ? "On" : "Off")
                 }
                 ClarityIconButton(
                     icon: .actionClose,

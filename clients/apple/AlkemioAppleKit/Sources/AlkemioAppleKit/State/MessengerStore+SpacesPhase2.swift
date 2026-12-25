@@ -109,6 +109,14 @@ extension MessengerStore {
     @discardableResult
     public func publishPostDraft(draftId: String) async -> FfiCreatedPostResult? {
         guard let client else { return nil }
+        guard !publishingDraftIds.contains(draftId) else { return nil }
+        if let existing = spacePostDrafts.first(where: { $0.id == draftId }),
+           existing.publishState == .publishing
+        {
+            return nil
+        }
+        let capturedEpoch = sessionEpoch
+        publishingDraftIds.insert(draftId)
         isSubmittingPostAction = true
         if var current = activePostComposerDraft, current.id == draftId {
             current.publishState = .publishing
@@ -119,10 +127,16 @@ extension MessengerStore {
             spacePostDrafts[idx].publishState = .publishing
             spacePostDrafts[idx].lastError = nil
         }
-        defer { isSubmittingPostAction = false }
+        defer {
+            publishingDraftIds.remove(draftId)
+            if sessionEpoch == capturedEpoch {
+                isSubmittingPostAction = false
+            }
+        }
 
         do {
             let result = try await client.publishPostDraft(draftUuid: draftId)
+            guard sessionEpoch == capturedEpoch else { return nil }
             spacePostDrafts.removeAll { $0.id == draftId }
             if activePostComposerDraft?.id == draftId {
                 activePostComposerDraft = nil
@@ -136,13 +150,17 @@ extension MessengerStore {
                     reviewResponses.insert(created, at: 0)
                 }
                 selectReviewResponse(created.id)
-            } else if created.spaceId == activeSpaceLensId {
+            } else if created.parentPostId == nil,
+                      created.spaceId == activeSpaceLensId,
+                      activeSpaceStageId == nil || created.stageId == activeSpaceStageId
+            {
                 if !activeSpacePosts.contains(where: { $0.id == created.id }) {
                     activeSpacePosts.insert(created, at: 0)
                 }
                 selectSpacePost(created.id)
             } else if isPlatformForumActive {
                 await loadPlatformForum()
+                guard sessionEpoch == capturedEpoch else { return result }
                 selectedForumPostId = created.id
             }
 
@@ -159,18 +177,32 @@ extension MessengerStore {
             }
             return result
         } catch {
-            let msg = UserFacingError.message(for: error)
+            guard sessionEpoch == capturedEpoch else { return nil }
+            let fallbackMsg = UserFacingError.message(for: error)
             loadPostDrafts(spaceId: nil)
+            // Preserve Rust core's durable `lastError` (e.g. "check the Space before retrying")
+            // if the reloaded draft already carries one; only fall back when core left it nil/empty.
+            let coreDraft = spacePostDrafts.first(where: { $0.id == draftId })
+            let effectiveMsg: String = {
+                if let coreErr = coreDraft?.lastError, !coreErr.isEmpty {
+                    return coreErr
+                }
+                return fallbackMsg
+            }()
             if var current = activePostComposerDraft, current.id == draftId {
-                current.publishState = .failed
-                current.lastError = msg
+                current.publishState = coreDraft?.publishState ?? .failed
+                current.lastError = effectiveMsg
                 activePostComposerDraft = current
             }
             if let idx = spacePostDrafts.firstIndex(where: { $0.id == draftId }) {
-                spacePostDrafts[idx].publishState = .failed
-                spacePostDrafts[idx].lastError = msg
+                if spacePostDrafts[idx].publishState != .failed {
+                    spacePostDrafts[idx].publishState = .failed
+                }
+                if spacePostDrafts[idx].lastError?.isEmpty ?? true {
+                    spacePostDrafts[idx].lastError = effectiveMsg
+                }
             }
-            errorBanner = msg
+            errorBanner = effectiveMsg
             return nil
         }
     }
@@ -189,15 +221,22 @@ extension MessengerStore {
     @discardableResult
     public func updateSpacePost(_ req: FfiUpdatePostRequest) async -> FfiPostItem? {
         guard let client else { return nil }
+        let capturedEpoch = sessionEpoch
         isSubmittingPostAction = true
-        defer { isSubmittingPostAction = false }
+        defer {
+            if sessionEpoch == capturedEpoch {
+                isSubmittingPostAction = false
+            }
+        }
         do {
             let updated = try await client.updatePost(req: req)
+            guard sessionEpoch == capturedEpoch else { return nil }
             applyUpdatedPostInMemory(updated)
             editingPostTarget = nil
             showPostComposerSheet = false
             return updated
         } catch {
+            guard sessionEpoch == capturedEpoch else { return nil }
             errorBanner = UserFacingError.message(for: error)
             return nil
         }
@@ -206,13 +245,20 @@ extension MessengerStore {
     @discardableResult
     public func setSpacePostStatus(postId: String, event: String, notify: Bool? = nil) async -> FfiPostItem? {
         guard let client else { return nil }
+        let capturedEpoch = sessionEpoch
         isSubmittingPostAction = true
-        defer { isSubmittingPostAction = false }
+        defer {
+            if sessionEpoch == capturedEpoch {
+                isSubmittingPostAction = false
+            }
+        }
         do {
             let updated = try await client.setPostStatus(postUuid: postId, event: event, notify: notify)
+            guard sessionEpoch == capturedEpoch else { return nil }
             applyUpdatedPostInMemory(updated)
             return updated
         } catch {
+            guard sessionEpoch == capturedEpoch else { return nil }
             errorBanner = UserFacingError.message(for: error)
             return nil
         }
@@ -221,24 +267,46 @@ extension MessengerStore {
     @discardableResult
     public func deleteSpacePost(postId: String) async -> Bool {
         guard let client else { return false }
+        let capturedEpoch = sessionEpoch
         isSubmittingPostAction = true
-        defer { isSubmittingPostAction = false }
+        defer {
+            if sessionEpoch == capturedEpoch {
+                isSubmittingPostAction = false
+            }
+        }
         do {
             _ = try await client.deletePost(postUuid: postId)
+            guard sessionEpoch == capturedEpoch else { return false }
+            let deletedSelectedPost = (selectedSpacePostId == postId)
+            let deletedSelectedResponse = (selectedReviewResponseId == postId)
+            let deletedReviewCallout = (reviewModePostId == postId)
+            let deletedForumPost = (selectedForumPostId == postId)
+
             activeSpacePosts.removeAll { $0.id == postId }
             reviewResponses.removeAll { $0.id == postId }
-            if selectedSpacePostId == postId {
+            if deletedReviewCallout {
+                exitReviewMode()
+            }
+            if deletedSelectedPost {
                 selectedSpacePostId = activeSpacePosts.first?.id
             }
-            if selectedReviewResponseId == postId {
+            if deletedSelectedResponse {
                 selectedReviewResponseId = reviewResponses.first?.id
             }
-            if selectedForumPostId == postId {
+            if deletedSelectedPost || deletedSelectedResponse || deletedReviewCallout || deletedForumPost {
+                if spaceDiscussion?.roomKind != .updates && spaceDiscussion != nil {
+                    await closeSpaceDiscussion()
+                    guard sessionEpoch == capturedEpoch else { return true }
+                }
+            }
+            if deletedForumPost {
                 selectedForumPostId = nil
                 await loadPlatformForum()
             }
+            syncSpaceLiveContext()
             return true
         } catch {
+            guard sessionEpoch == capturedEpoch else { return false }
             errorBanner = UserFacingError.message(for: error)
             return false
         }
@@ -254,8 +322,13 @@ extension MessengerStore {
         guard let client else { return nil }
         let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        let capturedEpoch = sessionEpoch
         isSubmittingPostAction = true
-        defer { isSubmittingPostAction = false }
+        defer {
+            if sessionEpoch == capturedEpoch {
+                isSubmittingPostAction = false
+            }
+        }
         do {
             let doc = try await client.createStandaloneDocument(
                 req: FfiCreateStandaloneDocumentRequest(
@@ -265,10 +338,12 @@ extension MessengerStore {
                     initialMarkdown: initialMarkdown
                 )
             )
+            guard sessionEpoch == capturedEpoch else { return nil }
             showStandaloneDocSheet = false
             openDocument(id: doc.id, kind: doc.docType, title: doc.title, fallbackUrl: doc.url)
             return doc
         } catch {
+            guard sessionEpoch == capturedEpoch else { return nil }
             errorBanner = UserFacingError.message(for: error)
             return nil
         }
@@ -309,11 +384,14 @@ extension MessengerStore {
     @discardableResult
     public func reactToSpacePost(postId: String, emoji: String?) async -> FfiPostReactionSummary? {
         guard let client else { return nil }
+        let capturedEpoch = sessionEpoch
         do {
             let summary = try await client.reactToPost(postUuid: postId, emoji: emoji)
+            guard sessionEpoch == capturedEpoch else { return nil }
             applyPostReactionSummary(summary)
             return summary
         } catch {
+            guard sessionEpoch == capturedEpoch else { return nil }
             errorBanner = UserFacingError.message(for: error)
             return nil
         }
@@ -379,6 +457,11 @@ extension MessengerStore {
         }
     }
 
+    /// Pure read from cached watched room IDs (safe inside SwiftUI `body` with zero FFI / state mutation).
+    public func isSpaceRoomWatchedCached(_ roomId: String) -> Bool {
+        watchedSpaceRoomIds.contains(roomId)
+    }
+
     public func isSpaceRoomWatched(_ roomId: String) -> Bool {
         if watchedSpaceRoomIds.contains(roomId) {
             return true
@@ -396,11 +479,19 @@ extension MessengerStore {
         kind: FfiRoomKind,
         title: String
     ) async {
+        guard !watchingRoomIdsInFlight.contains(roomId) else { return }
+        let capturedEpoch = sessionEpoch
         let nextWatched = !watchedSpaceRoomIds.contains(roomId)
+        watchingRoomIdsInFlight.insert(roomId)
         if nextWatched {
             watchedSpaceRoomIds.insert(roomId)
         } else {
             watchedSpaceRoomIds.remove(roomId)
+        }
+        defer {
+            if sessionEpoch == capturedEpoch {
+                watchingRoomIdsInFlight.remove(roomId)
+            }
         }
         guard let client else { return }
         do {
@@ -412,6 +503,7 @@ extension MessengerStore {
                 watched: nextWatched
             )
         } catch {
+            guard sessionEpoch == capturedEpoch else { return }
             // Roll back on failure
             if nextWatched {
                 watchedSpaceRoomIds.remove(roomId)
@@ -434,12 +526,43 @@ extension MessengerStore {
         showSpaceSearchSheet = true
     }
 
+    public func clearSpaceSearch() {
+        spaceSearchEpoch &+= 1
+        spaceSearchQuery = ""
+        spaceSearchBuckets = []
+        spaceSearchError = nil
+        isSearchingSpaces = false
+        lastSubmittedSpaceSearch = nil
+    }
+
     public func runSpaceSearch(loadMore: Bool = false) async {
-        let raw = spaceSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else {
-            spaceSearchBuckets = []
-            spaceSearchError = nil
-            return
+        let effectiveQuery: String
+        let effectiveScopeId: String?
+        let effectiveStageId: String?
+        let effectiveCategory: String?
+
+        if loadMore, let snapshot = lastSubmittedSpaceSearch {
+            effectiveQuery = snapshot.query
+            effectiveScopeId = snapshot.scopeId
+            effectiveStageId = snapshot.stageId
+            effectiveCategory = snapshot.category
+        } else {
+            let raw = spaceSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else {
+                clearSpaceSearch()
+                return
+            }
+            effectiveQuery = raw
+            effectiveScopeId = (spaceSearchScope == .allAlkemio) ? nil : activeSpaceLensId
+            effectiveStageId = (spaceSearchScope == .currentStage) ? activeSpaceStageId : nil
+            effectiveCategory = spaceSearchCategory
+            lastSubmittedSpaceSearch = (
+                query: effectiveQuery,
+                scope: spaceSearchScope,
+                scopeId: effectiveScopeId,
+                stageId: effectiveStageId,
+                category: effectiveCategory
+            )
         }
         guard let client else { return }
 
@@ -454,9 +577,7 @@ extension MessengerStore {
             }
         }
 
-        let scopeId: String? = (spaceSearchScope == .allAlkemio) ? nil : activeSpaceLensId
-        let stageId: String? = (spaceSearchScope == .currentStage) ? activeSpaceStageId : nil
-        let categories: [String] = spaceSearchCategory.map { [$0] } ?? []
+        let categories: [String] = effectiveCategory.map { [$0] } ?? []
         var cursorsJson: String? = nil
         if loadMore {
             var cursorDict: [String: String] = [:]
@@ -473,13 +594,13 @@ extension MessengerStore {
             }
         }
 
-        let terms = raw
+        let terms = effectiveQuery
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)
         let query = FfiAlkemioSearchQuery(
             terms: terms,
-            scopeId: scopeId,
-            stageId: stageId,
+            scopeId: effectiveScopeId,
+            stageId: effectiveStageId,
             types: [],
             size: 0,
             cursorsJson: cursorsJson,
@@ -556,16 +677,39 @@ extension MessengerStore {
         answers: [FfiSpaceApplicationAnswer]
     ) async -> Bool {
         guard let client else { return false }
+        let capturedEpoch = sessionEpoch
         isSubmittingSpaceApplication = true
-        defer { isSubmittingSpaceApplication = false }
+        spaceApplicationError = nil
+        defer {
+            if sessionEpoch == capturedEpoch {
+                isSubmittingSpaceApplication = false
+            }
+        }
         do {
             _ = try await client.applyToSpace(spaceUuid: spaceId, answers: answers)
+            guard sessionEpoch == capturedEpoch else { return false }
             appliedSpaceIds.insert(spaceId)
             showSpaceApplicationSheet = false
             await selectSpaceLens(spaceId, initialPostId: selectedSpacePostId)
             return true
         } catch {
-            errorBanner = UserFacingError.message(for: error)
+            guard sessionEpoch == capturedEpoch else { return false }
+            let rawLower = String(describing: error).lowercased()
+            let friendly = UserFacingError.message(for: error)
+            let friendlyLower = friendly.lowercased()
+            if rawLower.contains("already applied")
+                || rawLower.contains("already a member")
+                || rawLower.contains("already exists")
+                || friendlyLower.contains("already applied")
+                || friendlyLower.contains("already a member")
+            {
+                appliedSpaceIds.insert(spaceId)
+                spaceApplicationError = nil
+                showSpaceApplicationSheet = false
+                return true
+            }
+            spaceApplicationError = friendly
+            errorBanner = friendly
             return false
         }
     }
@@ -574,7 +718,9 @@ extension MessengerStore {
 
     public func loadPlatformForum() async {
         guard let client else { return }
+        let capturedEpoch = sessionEpoch
         if let forum = try? await client.getPlatformForum(), forum.canRead {
+            guard sessionEpoch == capturedEpoch else { return }
             platformForum = forum
             if selectedForumCategoryId == nil {
                 selectedForumCategoryId = forum.categories.first(where: { !$0.archived })?.id ?? forum.categories.first?.id
@@ -645,16 +791,18 @@ extension MessengerStore {
     public func syncSpaceLiveContext() {
         guard let client else { return }
         let context: FfiSpaceLiveContext
-        if isPlatformForumActive, let forum = platformForum {
+        if isSpacesSectionActive && isPlatformForumActive, let forum = platformForum {
             context = FfiSpaceLiveContext(
                 spaceId: nil,
                 postId: selectedForumPostId,
                 forumId: forum.id
             )
         } else if isSpacesSectionActive, let spaceId = activeSpaceLensId {
+            // In Review mode, keep `postId` pinned to the parent callout (`reviewModePostId`)
+            // so `responseCreated` stays subscribed to the callout!
             context = FfiSpaceLiveContext(
                 spaceId: spaceId,
-                postId: selectedReviewResponseId ?? selectedSpacePostId,
+                postId: reviewModePostId ?? selectedSpacePostId,
                 forumId: nil
             )
         } else {
@@ -696,17 +844,46 @@ extension MessengerStore {
         }
     }
 
+    /// Refreshes active Space detail & posts in place without tearing down docked Memo,
+    /// Discussion drawer, or active drafts (used on lagged live-event recovery).
+    private func refreshActiveSpaceInPlace(spaceId: String) async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        if let detail = try? await client.getSpaceDetail(spaceUuid: spaceId),
+           sessionEpoch == capturedEpoch,
+           activeSpaceLensId == spaceId
+        {
+            activeSpaceDetail = detail
+        }
+        if let page = try? await client.listSpacePosts(
+            spaceUuid: spaceId,
+            stageUuid: activeSpaceStageId,
+            kinds: nil,
+            order: .newest,
+            first: 50,
+            after: nil
+        ),
+           sessionEpoch == capturedEpoch,
+           activeSpaceLensId == spaceId
+        {
+            activeSpacePosts = page.items
+            activeSpacePostsEndCursor = page.endCursor
+            activeSpacePostsHasMore = page.hasNextPage
+        }
+    }
+
     /// Handles all 5 `FfiSpaceLiveEvent` variants plus `nil` (lagged -> refresh active Space/Activity).
     public func handleSpaceLiveEvent(_ event: FfiSpaceLiveEvent?) async {
         guard let event else {
-            // Lagged delivery: refresh active Space/Forum & Activity views cleanly.
+            // Lagged delivery: refresh active Space/Forum & Activity views in place without
+            // tearing down docked Memo, Discussion, or local drafts!
             if isActivitySectionActive {
                 await loadAlkemioNotifications(reset: true)
             }
             if isPlatformForumActive {
                 await loadPlatformForum()
             } else if let spaceId = activeSpaceLensId {
-                await selectSpaceLens(spaceId, initialPostId: selectedSpacePostId)
+                await refreshActiveSpaceInPlace(spaceId: spaceId)
             }
             return
         }
@@ -724,7 +901,11 @@ extension MessengerStore {
             }
         case .postChanged(let post):
             applyUpdatedPostInMemory(post)
-            if post.spaceId == activeSpaceLensId,
+            // Only insert top-level Space posts matching the active stage filter (never dump
+            // responses or other-stage posts into `activeSpacePosts`!).
+            if post.parentPostId == nil,
+               post.spaceId == activeSpaceLensId,
+               activeSpaceStageId == nil || post.stageId == activeSpaceStageId,
                !activeSpacePosts.contains(where: { $0.id == post.id })
             {
                 activeSpacePosts.insert(post, at: 0)
@@ -758,11 +939,13 @@ extension MessengerStore {
     public func hydrateOpenedActivityItemIds() {
         guard let client else { return }
         if let opened = try? client.listOpenedActivityItemIds() {
+            persistedOpenedActivityItemIds.formUnion(opened)
             completedActivityQueueItemIds.formUnion(opened)
         }
     }
 
     public func persistOpenedPersonalMention(notificationId: String) {
+        persistedOpenedActivityItemIds.insert(notificationId)
         guard let client else { return }
         try? client.markActivityItemOpened(notificationUuid: notificationId, opened: true)
     }
@@ -775,7 +958,9 @@ extension MessengerStore {
         editingPostTarget = nil
         showStandaloneDocSheet = false
         isSubmittingPostAction = false
+        publishingDraftIds.removeAll()
         watchedSpaceRoomIds.removeAll()
+        watchingRoomIdsInFlight.removeAll()
         showSpaceSearchSheet = false
         spaceSearchQuery = ""
         spaceSearchScope = .currentSpace
@@ -783,13 +968,16 @@ extension MessengerStore {
         spaceSearchBuckets = []
         isSearchingSpaces = false
         spaceSearchError = nil
+        lastSubmittedSpaceSearch = nil
         showSpaceApplicationSheet = false
         appliedSpaceIds.removeAll()
         isSubmittingSpaceApplication = false
+        spaceApplicationError = nil
         platformForum = nil
         isPlatformForumActive = false
         selectedForumCategoryId = nil
         selectedForumPostId = nil
         spaceLiveToastMessage = nil
+        persistedOpenedActivityItemIds.removeAll()
     }
 }

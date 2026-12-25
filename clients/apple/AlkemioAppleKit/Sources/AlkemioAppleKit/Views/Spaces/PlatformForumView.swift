@@ -31,6 +31,7 @@ public struct PlatformForumListView: View {
                 Button {
                     store.isPlatformForumActive = false
                     store.showSpaceSwitcherSidebar = true
+                    store.syncSpaceLiveContext()
                 } label: {
                     ClarityIconView(.actionChevronLeft, size: 15, lineWidth: 2.0)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
@@ -147,9 +148,12 @@ public struct PlatformForumListView: View {
                                         }
                                         Spacer()
                                         if post.reactionTotal > 0 {
-                                            Text("\(post.reactionTotal)")
-                                                .font(.system(size: 11, weight: .medium))
-                                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                            HStack(spacing: 3) {
+                                                ClarityIconView(.composerEmoji, size: 11, lineWidth: 1.6)
+                                                Text("\(post.reactionTotal)")
+                                                    .font(.system(size: 11, weight: .medium))
+                                            }
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                         }
                                     }
                                 }

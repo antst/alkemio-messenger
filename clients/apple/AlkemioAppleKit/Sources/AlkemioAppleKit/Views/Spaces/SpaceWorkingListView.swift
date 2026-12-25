@@ -12,6 +12,7 @@ import SwiftUI
 /// - Updates stream (on-demand `RoomInterest` `.updates` room) when `Updates` scope is active.
 public struct SpaceWorkingListView: View {
     @Bindable var store: MessengerStore
+    @Environment(\.colorScheme) private var colorScheme
     private let isCompactPhone: Bool
     private let onSelectPost: ((FfiPostItem) -> Void)?
     @State private var showAllNeedsYou: Bool = false
@@ -40,13 +41,7 @@ public struct SpaceWorkingListView: View {
 
     private static func postNeedsYou(_ post: FfiPostItem) -> Bool {
         let hasOpenUnvotedPoll = (post.poll?.status == .open && (post.poll?.myVotes.isEmpty ?? false))
-        if postNeedsUserAttention(hasOpenUnvotedPoll: hasOpenUnvotedPoll, canVote: post.can.vote) {
-            return true
-        }
-        if post.responseKind != nil && post.can.respond && post.responseCount == 0 {
-            return true
-        }
-        return false
+        return postNeedsUserAttention(hasOpenUnvotedPoll: hasOpenUnvotedPoll, canVote: post.can.vote)
     }
 
     private var needsYouPosts: [FfiPostItem] {
@@ -613,11 +608,15 @@ public struct SpaceWorkingListView: View {
                     Spacer()
                     Text(isPublishing ? ClarityStrings.spacesDraftPublishing : ClarityStrings.spacesDraftBadge)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(isFailed ? ClarityTokens.Colors.danger : ClarityTokens.Colors.warning)
+                        .foregroundStyle(
+                            isFailed
+                                ? ClarityTokens.Colors.danger
+                                : (colorScheme == .dark ? ClarityTokens.Colors.warning : Color(red: 0.54, green: 0.31, blue: 0.0))
+                        )
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
-                            (isFailed ? ClarityTokens.Colors.danger : ClarityTokens.Colors.warning).opacity(0.14),
+                            (isFailed ? ClarityTokens.Colors.danger : ClarityTokens.Colors.warning).opacity(colorScheme == .dark ? 0.16 : 0.14),
                             in: Capsule(style: .circular)
                         )
                 }
@@ -674,7 +673,8 @@ public struct SpaceWorkingListView: View {
         if let discussion = store.spaceDiscussion, discussion.roomKind == .updates {
             VStack(spacing: 0) {
                 if let spaceId = store.activeSpaceLensId {
-                    let isWatched = store.isSpaceRoomWatched(discussion.roomId)
+                    let isWatched = store.isSpaceRoomWatchedCached(discussion.roomId)
+                    let isInFlight = store.watchingRoomIdsInFlight.contains(discussion.roomId)
                     HStack {
                         Text(ClarityStrings.spacesScopeUpdates)
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
@@ -701,6 +701,10 @@ public struct SpaceWorkingListView: View {
                                 )
                         }
                         .buttonStyle(.plain)
+                        .disabled(isInFlight)
+                        .opacity(isInFlight ? 0.6 : 1.0)
+                        .accessibilityLabel(isWatched ? ClarityStrings.spacesRoomWatching : ClarityStrings.spacesRoomWatch)
+                        .accessibilityValue(isWatched ? "On" : "Off")
                     }
                     .padding(.horizontal, ClarityTokens.Space.s12)
                     .padding(.vertical, 6)

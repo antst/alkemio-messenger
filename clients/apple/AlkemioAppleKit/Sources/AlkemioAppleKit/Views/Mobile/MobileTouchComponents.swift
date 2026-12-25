@@ -487,6 +487,12 @@ public struct TelegramLongPressOverlay: View {
                 .frame(maxWidth: 560, alignment: .leading)
                 .padding(.horizontal, ClarityTokens.Space.s16)
                 .padding(.vertical, ClarityTokens.Space.s24)
+                .frame(maxWidth: .infinity)
+                .background(
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { onDismiss() }
+                )
             }
         }
         .accessibilityElement(children: .contain)

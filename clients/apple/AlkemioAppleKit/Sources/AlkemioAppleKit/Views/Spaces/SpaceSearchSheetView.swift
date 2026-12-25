@@ -54,8 +54,7 @@ public struct SpaceSearchSheetView: View {
                     ProgressView().controlSize(.small)
                 } else if !store.spaceSearchQuery.isEmpty {
                     Button {
-                        store.spaceSearchQuery = ""
-                        store.spaceSearchBuckets = []
+                        store.clearSpaceSearch()
                     } label: {
                         Text("Clear")
                             .font(ClarityTokens.Typography.caption.font.weight(.medium))
@@ -130,7 +129,9 @@ public struct SpaceSearchSheetView: View {
 
             resultsBody
         }
+        #if os(macOS)
         .frame(minWidth: 560, minHeight: 500)
+        #endif
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
 
@@ -142,13 +143,20 @@ public struct SpaceSearchSheetView: View {
         } label: {
             Text(title)
                 .font(ClarityTokens.Typography.caption.font.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? ClarityTokens.Colors.textOnAccent : ClarityTokens.Colors.textSecondary)
+                .foregroundStyle(isSelected ? ClarityTokens.Colors.textOnAccent : ClarityTokens.Colors.textPrimary)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
-                    isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.surfaceRaised,
+                    isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.surfaceCanvas,
                     in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? Color.clear : ClarityTokens.Colors.separator,
+                            lineWidth: 1
+                        )
                 )
         }
         .buttonStyle(.plain)

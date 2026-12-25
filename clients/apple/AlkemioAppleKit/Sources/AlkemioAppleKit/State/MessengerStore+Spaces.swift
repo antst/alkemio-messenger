@@ -291,6 +291,7 @@ extension MessengerStore {
                 await self?.closeSpaceDiscussion()
             }
         }
+        syncSpaceLiveContext()
     }
 
     /// Activates a Space Lens (or clears it when `spaceId == nil`), releasing any prior
@@ -575,6 +576,7 @@ extension MessengerStore {
         selectedSpacePostId = post.id
         reviewResponses = []
         selectedReviewResponseId = nil
+        syncSpaceLiveContext()
         guard let client else { return }
         do {
             let page = try await client.listPostResponses(
@@ -631,6 +633,9 @@ extension MessengerStore {
         reviewResponsesEndCursor = nil
         reviewResponsesHasMore = false
         selectedReviewResponseId = nil
+        if wasInReview {
+            syncSpaceLiveContext()
+        }
         guard wasInReview, spaceDiscussion != nil, spaceDiscussion?.roomKind != .updates else { return }
         if let callout = selectedSpacePost, let room = callout.room, callout.commentsEnabled {
             Task { @MainActor [weak self] in
@@ -654,6 +659,7 @@ extension MessengerStore {
     public func selectReviewResponse(_ responseId: String) {
         let changed = (selectedReviewResponseId != responseId)
         selectedReviewResponseId = responseId
+        syncSpaceLiveContext()
         guard let currentDiscussion = spaceDiscussion, currentDiscussion.roomKind != .updates else { return }
         if let response = reviewResponses.first(where: { $0.id == responseId }),
            let room = response.room,
@@ -719,11 +725,9 @@ extension MessengerStore {
     }
 
     /// Returns `true` for personal mentions (excluding organization mentions) whose attention
-    /// clears immediately upon opening (`SPACES-UX-CONCEPT.md §3.4`).
+    /// clears immediately upon opening (`SPACES-UX-CONCEPT.md §3.4`), delegated directly to Rust FFI.
     public static func isPersonalMentionNotification(_ item: FfiAlkemioNotificationItem) -> Bool {
-        let lowerKind = item.kind.lowercased()
-        guard lowerKind.contains("mention") else { return false }
-        return !lowerKind.contains("organization") && !lowerKind.contains("org_")
+        AlkemioFFI.isPersonalMentionNotification(kind: item.kind)
     }
 
     /// Opens an Activity item from the briefing, anchoring the `Needs you` queue snapshot (so the
@@ -751,9 +755,14 @@ extension MessengerStore {
     }
 
     /// Marks an Activity item's attention requirement as completed (`§3.4`) — e.g. opening a
-    /// mention or completing a queue item.
+    /// mention or completing a queue item (persisting opened personal mentions across restart).
     public func completeActivityAttention(notificationId: String) {
         completedActivityQueueItemIds.insert(notificationId)
+        if let item = alkemioNotifications.first(where: { $0.id == notificationId }),
+           Self.isPersonalMentionNotification(item)
+        {
+            persistOpenedPersonalMention(notificationId: notificationId)
+        }
     }
 
     // MARK: - On-Demand RoomInterest Named Slots (Comments & Updates, Rust-owned)
