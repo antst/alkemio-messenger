@@ -433,7 +433,8 @@ struct SpellCheckEngine::Impl {
     QString language;
 
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
-    QLibrary library;
+    QLibrary enchantLibrary;
+    QLibrary hunspellLibrary;
 
     // Enchant 2 handles & symbols
     EnchantBrokerOpaque *enchantBroker = nullptr;
@@ -469,8 +470,8 @@ struct SpellCheckEngine::Impl {
         };
         bool loaded = false;
         for (const QString &name : libNames) {
-            library.setFileName(name);
-            if (library.load()) {
+            enchantLibrary.setFileName(name);
+            if (enchantLibrary.load()) {
                 loaded = true;
                 break;
             }
@@ -479,28 +480,26 @@ struct SpellCheckEngine::Impl {
             return false;
         }
 
-        enchantBrokerInit = reinterpret_cast<EnchantBrokerInitFn>(library.resolve("enchant_broker_init"));
-        enchantBrokerFree = reinterpret_cast<EnchantBrokerFreeFn>(library.resolve("enchant_broker_free"));
-        enchantBrokerDictExists = reinterpret_cast<EnchantBrokerDictExistsFn>(library.resolve("enchant_broker_dict_exists"));
-        enchantBrokerRequestDict = reinterpret_cast<EnchantBrokerRequestDictFn>(library.resolve("enchant_broker_request_dict"));
-        enchantBrokerFreeDict = reinterpret_cast<EnchantBrokerFreeDictFn>(library.resolve("enchant_broker_free_dict"));
-        enchantBrokerListDicts = reinterpret_cast<EnchantBrokerListDictsFn>(library.resolve("enchant_broker_list_dicts"));
-        enchantDictCheck = reinterpret_cast<EnchantDictCheckFn>(library.resolve("enchant_dict_check"));
-        enchantDictSuggest = reinterpret_cast<EnchantDictSuggestFn>(library.resolve("enchant_dict_suggest"));
-        enchantDictFreeStringList = reinterpret_cast<EnchantDictFreeStringListFn>(library.resolve("enchant_dict_free_string_list"));
-        enchantDictAdd = reinterpret_cast<EnchantDictAddFn>(library.resolve("enchant_dict_add"));
-        enchantDictAddToSession = reinterpret_cast<EnchantDictAddToSessionFn>(library.resolve("enchant_dict_add_to_session"));
+        enchantBrokerInit = reinterpret_cast<EnchantBrokerInitFn>(enchantLibrary.resolve("enchant_broker_init"));
+        enchantBrokerFree = reinterpret_cast<EnchantBrokerFreeFn>(enchantLibrary.resolve("enchant_broker_free"));
+        enchantBrokerDictExists = reinterpret_cast<EnchantBrokerDictExistsFn>(enchantLibrary.resolve("enchant_broker_dict_exists"));
+        enchantBrokerRequestDict = reinterpret_cast<EnchantBrokerRequestDictFn>(enchantLibrary.resolve("enchant_broker_request_dict"));
+        enchantBrokerFreeDict = reinterpret_cast<EnchantBrokerFreeDictFn>(enchantLibrary.resolve("enchant_broker_free_dict"));
+        enchantBrokerListDicts = reinterpret_cast<EnchantBrokerListDictsFn>(enchantLibrary.resolve("enchant_broker_list_dicts"));
+        enchantDictCheck = reinterpret_cast<EnchantDictCheckFn>(enchantLibrary.resolve("enchant_dict_check"));
+        enchantDictSuggest = reinterpret_cast<EnchantDictSuggestFn>(enchantLibrary.resolve("enchant_dict_suggest"));
+        enchantDictFreeStringList = reinterpret_cast<EnchantDictFreeStringListFn>(enchantLibrary.resolve("enchant_dict_free_string_list"));
+        enchantDictAdd = reinterpret_cast<EnchantDictAddFn>(enchantLibrary.resolve("enchant_dict_add"));
+        enchantDictAddToSession = reinterpret_cast<EnchantDictAddToSessionFn>(enchantLibrary.resolve("enchant_dict_add_to_session"));
 
         if (!enchantBrokerInit || !enchantBrokerFree || !enchantBrokerDictExists ||
             !enchantBrokerRequestDict || !enchantBrokerFreeDict ||
             !enchantDictCheck || !enchantDictSuggest || !enchantDictFreeStringList) {
-            library.unload();
             return false;
         }
 
         enchantBroker = enchantBrokerInit();
         if (!enchantBroker) {
-            library.unload();
             return false;
         }
 
@@ -530,7 +529,6 @@ struct SpellCheckEngine::Impl {
         if (!enchantDict) {
             enchantBrokerFree(enchantBroker);
             enchantBroker = nullptr;
-            library.unload();
             return false;
         }
 
@@ -555,8 +553,8 @@ struct SpellCheckEngine::Impl {
         };
         bool loaded = false;
         for (const QString &name : libNames) {
-            library.setFileName(name);
-            if (library.load()) {
+            hunspellLibrary.setFileName(name);
+            if (hunspellLibrary.load()) {
                 loaded = true;
                 break;
             }
@@ -565,17 +563,16 @@ struct SpellCheckEngine::Impl {
             return false;
         }
 
-        hunspellCreate = reinterpret_cast<HunspellCreateFn>(library.resolve("Hunspell_create"));
-        hunspellDestroy = reinterpret_cast<HunspellDestroyFn>(library.resolve("Hunspell_destroy"));
-        hunspellSpell = reinterpret_cast<HunspellSpellFn>(library.resolve("Hunspell_spell"));
-        hunspellSuggest = reinterpret_cast<HunspellSuggestFn>(library.resolve("Hunspell_suggest"));
-        hunspellFreeList = reinterpret_cast<HunspellFreeListFn>(library.resolve("Hunspell_free_list"));
-        hunspellAdd = reinterpret_cast<HunspellAddFn>(library.resolve("Hunspell_add"));
-        hunspellGetDicEncoding = reinterpret_cast<HunspellGetDicEncodingFn>(library.resolve("Hunspell_get_dic_encoding"));
+        hunspellCreate = reinterpret_cast<HunspellCreateFn>(hunspellLibrary.resolve("Hunspell_create"));
+        hunspellDestroy = reinterpret_cast<HunspellDestroyFn>(hunspellLibrary.resolve("Hunspell_destroy"));
+        hunspellSpell = reinterpret_cast<HunspellSpellFn>(hunspellLibrary.resolve("Hunspell_spell"));
+        hunspellSuggest = reinterpret_cast<HunspellSuggestFn>(hunspellLibrary.resolve("Hunspell_suggest"));
+        hunspellFreeList = reinterpret_cast<HunspellFreeListFn>(hunspellLibrary.resolve("Hunspell_free_list"));
+        hunspellAdd = reinterpret_cast<HunspellAddFn>(hunspellLibrary.resolve("Hunspell_add"));
+        hunspellGetDicEncoding = reinterpret_cast<HunspellGetDicEncodingFn>(hunspellLibrary.resolve("Hunspell_get_dic_encoding"));
 
         if (!hunspellCreate || !hunspellDestroy || !hunspellSpell ||
             !hunspellSuggest || !hunspellFreeList) {
-            library.unload();
             return false;
         }
 
@@ -583,7 +580,6 @@ struct SpellCheckEngine::Impl {
         const QByteArray dicBytes = QFile::encodeName(dicPath);
         hunspellHandle = hunspellCreate(affBytes.constData(), dicBytes.constData());
         if (!hunspellHandle) {
-            library.unload();
             return false;
         }
 
@@ -698,10 +694,8 @@ struct SpellCheckEngine::Impl {
             hunspellDestroy(hunspellHandle);
         }
         hunspellHandle = nullptr;
-
-        if (library.isLoaded()) {
-            library.unload();
-        }
+        // Intentionally skip QLibrary::unload() (dlclose) on teardown so process exit
+        // never races GLib / provider exit handlers registered by libenchant-2.
 #elif defined(Q_OS_WIN)
         if (checker) {
             checker->Release();
