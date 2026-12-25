@@ -548,7 +548,7 @@ Rectangle {
                                         Layout.fillWidth: true
                                         textFormat: Text.PlainText
                                         text: modelData.current_stage_name ? String(modelData.current_stage_name) : ""
-                                        color: ClarityTokens.textSecondary
+                                        color: isCurrentSpace ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                         elide: Text.ElideRight
                                     }
@@ -667,7 +667,7 @@ Rectangle {
                                         Layout.fillWidth: true
                                         textFormat: Text.PlainText
                                         text: metaLine
-                                        color: ClarityTokens.textSecondary
+                                        color: isCurrentSpace ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                         elide: Text.ElideRight
                                     }

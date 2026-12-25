@@ -956,203 +956,198 @@ Rectangle {
                                 spacing: ClarityTokens.space_s8
 
                                 // Subject-First Group Header (V1 + V2 + Blocker #3):
-                                // - Line 1 spans FULL card width so `<Work title> · N new` is NEVER crushed to 70 px!
+                                // - Line 1 spans full width with tight chevron so `<Work title> · N new` fits cleanly!
                                 // - `· N new` uses `unreadCount` (hidden when 0) & `accentText` on selection (>=4.5:1 contrast).
-                                // - Line 2 shows crisp 18 px non-clipping side-by-side avatars (+N) + `<Space> · <reason>`.
-                                RowLayout {
+                                // - Line 2 spans FULL card width (under the chevron) with crisp 18 px avatars (+N) + `<Space> · <reason>`.
+                                Item {
                                     Layout.fillWidth: true
-                                    spacing: ClarityTokens.space_s4
+                                    Layout.minimumWidth: 0
+                                    implicitHeight: groupTextCol.implicitHeight
 
-                                    Item {
-                                        Layout.fillWidth: true
-                                        Layout.minimumWidth: 0
-                                        implicitHeight: groupTextCol.implicitHeight
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: (mouse) => {
-                                                if (mouse.button === Qt.RightButton) {
-                                                    groupContextMenu.popup()
-                                                    return
-                                                }
-                                                if (root.appController && briefDelegate.modelData && briefDelegate.modelData.primaryItemId) {
-                                                    root.appController.selectNotification(String(briefDelegate.modelData.primaryItemId))
-                                                }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: (mouse) => {
+                                            if (mouse.button === Qt.RightButton) {
+                                                groupContextMenu.popup()
+                                                return
                                             }
-                                        }
-
-                                        ColumnLayout {
-                                            id: groupTextCol
-                                            anchors.left: parent.left
-                                            anchors.right: parent.right
-                                            anchors.top: parent.top
-                                            spacing: ClarityTokens.space_s4
-
-                                            // Line 1: [dot] <Work title> [· N new when unreadCount > 0] [time]
-                                            RowLayout {
-                                                Layout.fillWidth: true
-                                                spacing: 5
-
-                                                Rectangle {
-                                                    visible: Number(briefDelegate.modelData && briefDelegate.modelData.unreadCount || 0) > 0
-                                                    Layout.alignment: Qt.AlignVCenter
-                                                    width: 7
-                                                    height: 7
-                                                    radius: 3.5
-                                                    color: briefDelegate.groupSelected ? ClarityTokens.accentText : ClarityTokens.accent
-                                                }
-
-                                                Text {
-                                                    objectName: "activityGroupTitle_" + briefDelegate.groupId
-                                                    Layout.fillWidth: true
-                                                    Layout.minimumWidth: 0
-                                                    textFormat: Text.PlainText
-                                                    text: (briefDelegate.modelData && briefDelegate.modelData.targetTitle && String(briefDelegate.modelData.targetTitle).length > 0)
-                                                          ? String(briefDelegate.modelData.targetTitle)
-                                                          : ClarityStrings.spacesComments
-                                                    color: ClarityTokens.textPrimary
-                                                    font.pixelSize: ClarityTokens.fontSize_bodySmall
-                                                    font.weight: briefDelegate.isRead ? Font.Normal : Font.DemiBold
-                                                    elide: Text.ElideRight
-                                                }
-
-                                                Text {
-                                                    objectName: "activityGroupCount_" + briefDelegate.groupId
-                                                    visible: Number(briefDelegate.modelData && briefDelegate.modelData.unreadCount || 0) > 0
-                                                    textFormat: Text.PlainText
-                                                    text: root.formatNewCountSuffix(briefDelegate.modelData && briefDelegate.modelData.unreadCount)
-                                                    color: briefDelegate.groupSelected ? ClarityTokens.accentText : ClarityTokens.accent
-                                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                                    font.weight: Font.DemiBold
-                                                }
-
-                                                Text {
-                                                    textFormat: Text.PlainText
-                                                    text: (briefDelegate.modelData && briefDelegate.modelData.timestampText)
-                                                          ? String(briefDelegate.modelData.timestampText) : ""
-                                                    color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
-                                                           ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
-                                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                                }
-                                            }
-
-                                            // Line 2: Crisp non-clipping 18 px avatar strip (+N) + `<Real Space>` (<=40%) · `<reason>`
-                                            RowLayout {
-                                                id: groupLine2Row
-                                                Layout.fillWidth: true
-                                                spacing: 4
-
-                                                Row {
-                                                    objectName: "activityGroupAvatarStrip_" + briefDelegate.groupId
-                                                    Layout.alignment: Qt.AlignVCenter
-                                                    spacing: 2
-
-                                                    Repeater {
-                                                        model: groupCardWrapper.avatars.length > 0
-                                                               ? groupCardWrapper.avatars.slice(0, 3)
-                                                               : [{
-                                                                   mxc: (briefDelegate.modelData && briefDelegate.modelData.primaryItem && briefDelegate.modelData.primaryItem.actorAvatarMxc)
-                                                                        ? String(briefDelegate.modelData.primaryItem.actorAvatarMxc) : "",
-                                                                   monogram: (briefDelegate.modelData && briefDelegate.modelData.primaryItem && briefDelegate.modelData.primaryItem.actorAvatarMonogram)
-                                                                             ? String(briefDelegate.modelData.primaryItem.actorAvatarMonogram) : "AL",
-                                                                   colorIndex: (briefDelegate.modelData && briefDelegate.modelData.primaryItem && briefDelegate.modelData.primaryItem.actorAvatarColorIndex !== undefined)
-                                                                               ? briefDelegate.modelData.primaryItem.actorAvatarColorIndex : 0
-                                                               }]
-
-                                                        ClarityAvatar {
-                                                            required property var modelData
-                                                            size: 18
-                                                            mxcUri: modelData.mxc ? String(modelData.mxc) : ""
-                                                            monogram: modelData.monogram ? String(modelData.monogram) : "AL"
-                                                            colorIndex: modelData.colorIndex !== undefined ? modelData.colorIndex : 0
-                                                            ringColor: groupCardWrapper.cardBg
-                                                        }
-                                                    }
-
-                                                    Rectangle {
-                                                        visible: groupCardWrapper.overflowActors > 0
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                        height: 18
-                                                        width: overflowActorTxt.implicitWidth + 6
-                                                        radius: 9
-                                                        color: ClarityTokens.surfaceRaised
-                                                        border.width: 1
-                                                        border.color: ClarityTokens.separator
-
-                                                        Text {
-                                                            id: overflowActorTxt
-                                                            anchors.centerIn: parent
-                                                            textFormat: Text.PlainText
-                                                            text: "+" + groupCardWrapper.overflowActors
-                                                            color: ClarityTokens.textPrimary
-                                                            font.pixelSize: 9
-                                                            font.weight: Font.DemiBold
-                                                        }
-                                                    }
-                                                }
-
-                                                Text {
-                                                    objectName: "activityGroupSpace_" + briefDelegate.groupId
-                                                    visible: briefDelegate.spaceName.length > 0
-                                                    Layout.maximumWidth: Math.max(48, Math.round((root.width - 132) * 0.38))
-                                                    textFormat: Text.PlainText
-                                                    text: briefDelegate.spaceName
-                                                    color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
-                                                           ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
-                                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                                    font.weight: Font.Medium
-                                                    elide: Text.ElideRight
-                                                }
-
-                                                Text {
-                                                    visible: briefDelegate.spaceName.length > 0
-                                                    textFormat: Text.PlainText
-                                                    text: "·"
-                                                    color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
-                                                           ? ClarityTokens.textPrimary : ClarityTokens.textTertiary
-                                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                                }
-
-                                                Text {
-                                                    objectName: "activityGroupReason_" + briefDelegate.groupId
-                                                    Layout.fillWidth: true
-                                                    Layout.minimumWidth: 0
-                                                    textFormat: Text.PlainText
-                                                    text: briefDelegate.entryType === "group"
-                                                          ? root.formatGroupReason(
-                                                                briefDelegate.modelData.reasonKind ? String(briefDelegate.modelData.reasonKind) : "",
-                                                                briefDelegate.modelData.reasonActor ? String(briefDelegate.modelData.reasonActor) : "",
-                                                                briefDelegate.modelData.reasonExcerpt ? String(briefDelegate.modelData.reasonExcerpt) : "",
-                                                                briefDelegate.modelData.totalCount)
-                                                          : ""
-                                                    color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
-                                                           ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
-                                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                                    elide: Text.ElideRight
-                                                }
+                                            if (root.appController && briefDelegate.modelData && briefDelegate.modelData.primaryItemId) {
+                                                root.appController.selectNotification(String(briefDelegate.modelData.primaryItemId))
                                             }
                                         }
                                     }
 
-                                    // Trailing Chevron to expand/collapse group (NO extra inline buttons!)
-                                    ClarityButton {
-                                        objectName: "activityGroupToggleBtn_" + briefDelegate.groupId
-                                        Layout.alignment: Qt.AlignTop
-                                        variant: "icon"
-                                        implicitWidth: 22
-                                        implicitHeight: 22
-                                        iconSource: briefDelegate.groupExpanded
-                                                    ? ClarityIcons.actionChevronDown
-                                                    : ClarityIcons.actionChevronRight
-                                        accessibleLabel: briefDelegate.groupExpanded
-                                                         ? ClarityStrings.activityGroupCollapse
-                                                         : ClarityStrings.format(ClarityStrings.activityGroupExpand, {
-                                                               count: Number(briefDelegate.modelData && briefDelegate.modelData.totalCount || 0)
-                                                           })
-                                        onClicked: if (root.feedModel && typeof root.feedModel.toggleGroupExpanded === "function") {
-                                            root.feedModel.toggleGroupExpanded(briefDelegate.groupId)
+                                    ColumnLayout {
+                                        id: groupTextCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        spacing: ClarityTokens.space_s4
+
+                                        // Line 1: [dot] <Work title> [· N new when unreadCount > 0] [time] [chevron]
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 3
+
+                                            Rectangle {
+                                                visible: Number(briefDelegate.modelData && briefDelegate.modelData.unreadCount || 0) > 0
+                                                Layout.alignment: Qt.AlignVCenter
+                                                width: 6
+                                                height: 6
+                                                radius: 3
+                                                color: briefDelegate.groupSelected ? ClarityTokens.accentText : ClarityTokens.accent
+                                            }
+
+                                            Text {
+                                                objectName: "activityGroupTitle_" + briefDelegate.groupId
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                textFormat: Text.PlainText
+                                                text: (briefDelegate.modelData && briefDelegate.modelData.targetTitle && String(briefDelegate.modelData.targetTitle).length > 0)
+                                                      ? String(briefDelegate.modelData.targetTitle)
+                                                      : ClarityStrings.spacesComments
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                                font.weight: briefDelegate.isRead ? Font.Normal : Font.DemiBold
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Text {
+                                                objectName: "activityGroupCount_" + briefDelegate.groupId
+                                                visible: Number(briefDelegate.modelData && briefDelegate.modelData.unreadCount || 0) > 0
+                                                textFormat: Text.PlainText
+                                                text: root.formatNewCountSuffix(briefDelegate.modelData && briefDelegate.modelData.unreadCount)
+                                                color: briefDelegate.groupSelected ? ClarityTokens.accentText : ClarityTokens.accent
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: Font.DemiBold
+                                            }
+
+                                            Text {
+                                                textFormat: Text.PlainText
+                                                text: (briefDelegate.modelData && briefDelegate.modelData.timestampText)
+                                                      ? String(briefDelegate.modelData.timestampText) : ""
+                                                color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
+                                                       ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                            }
+
+                                            // Trailing Chevron to expand/collapse group (NO extra inline buttons!)
+                                            ClarityButton {
+                                                objectName: "activityGroupToggleBtn_" + briefDelegate.groupId
+                                                Layout.alignment: Qt.AlignVCenter
+                                                variant: "icon"
+                                                implicitWidth: 18
+                                                implicitHeight: 18
+                                                iconSource: briefDelegate.groupExpanded
+                                                            ? ClarityIcons.actionChevronDown
+                                                            : ClarityIcons.actionChevronRight
+                                                accessibleLabel: briefDelegate.groupExpanded
+                                                                 ? ClarityStrings.activityGroupCollapse
+                                                                 : ClarityStrings.format(ClarityStrings.activityGroupExpand, {
+                                                                       count: Number(briefDelegate.modelData && briefDelegate.modelData.totalCount || 0)
+                                                                   })
+                                                onClicked: if (root.feedModel && typeof root.feedModel.toggleGroupExpanded === "function") {
+                                                    root.feedModel.toggleGroupExpanded(briefDelegate.groupId)
+                                                }
+                                            }
+                                        }
+
+                                        // Line 2: Full-width under chevron — crisp 18 px avatars (+N) + `<Real Space>` (~44%) · `<reason>`
+                                        RowLayout {
+                                            id: groupLine2Row
+                                            Layout.fillWidth: true
+                                            spacing: 4
+
+                                            Row {
+                                                objectName: "activityGroupAvatarStrip_" + briefDelegate.groupId
+                                                Layout.alignment: Qt.AlignVCenter
+                                                spacing: 2
+
+                                                Repeater {
+                                                    model: groupCardWrapper.avatars.length > 0
+                                                           ? groupCardWrapper.avatars.slice(0, 3)
+                                                           : [{
+                                                               mxc: (briefDelegate.modelData && briefDelegate.modelData.primaryItem && briefDelegate.modelData.primaryItem.actorAvatarMxc)
+                                                                    ? String(briefDelegate.modelData.primaryItem.actorAvatarMxc) : "",
+                                                               monogram: (briefDelegate.modelData && briefDelegate.modelData.primaryItem && briefDelegate.modelData.primaryItem.actorAvatarMonogram)
+                                                                         ? String(briefDelegate.modelData.primaryItem.actorAvatarMonogram) : "AL",
+                                                               colorIndex: (briefDelegate.modelData && briefDelegate.modelData.primaryItem && briefDelegate.modelData.primaryItem.actorAvatarColorIndex !== undefined)
+                                                                           ? briefDelegate.modelData.primaryItem.actorAvatarColorIndex : 0
+                                                           }]
+
+                                                    ClarityAvatar {
+                                                        required property var modelData
+                                                        size: 18
+                                                        mxcUri: modelData.mxc ? String(modelData.mxc) : ""
+                                                        monogram: modelData.monogram ? String(modelData.monogram) : "AL"
+                                                        colorIndex: modelData.colorIndex !== undefined ? modelData.colorIndex : 0
+                                                        ringColor: groupCardWrapper.cardBg
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    visible: groupCardWrapper.overflowActors > 0
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    height: 18
+                                                    width: overflowActorTxt.implicitWidth + 6
+                                                    radius: 9
+                                                    color: ClarityTokens.surfaceRaised
+                                                    border.width: 1
+                                                    border.color: ClarityTokens.separator
+
+                                                    Text {
+                                                        id: overflowActorTxt
+                                                        anchors.centerIn: parent
+                                                        textFormat: Text.PlainText
+                                                        text: "+" + groupCardWrapper.overflowActors
+                                                        color: ClarityTokens.textPrimary
+                                                        font.pixelSize: 9
+                                                        font.weight: Font.DemiBold
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                objectName: "activityGroupSpace_" + briefDelegate.groupId
+                                                visible: briefDelegate.spaceName.length > 0
+                                                Layout.maximumWidth: Math.max(96, Math.round((root.width - 48) * 0.44))
+                                                textFormat: Text.PlainText
+                                                text: briefDelegate.spaceName
+                                                color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
+                                                       ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: Font.Medium
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Text {
+                                                visible: briefDelegate.spaceName.length > 0
+                                                textFormat: Text.PlainText
+                                                text: "·"
+                                                color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
+                                                       ? ClarityTokens.textPrimary : ClarityTokens.textTertiary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                            }
+
+                                            Text {
+                                                objectName: "activityGroupReason_" + briefDelegate.groupId
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                textFormat: Text.PlainText
+                                                text: briefDelegate.entryType === "group"
+                                                      ? root.formatGroupReason(
+                                                            briefDelegate.modelData.reasonKind ? String(briefDelegate.modelData.reasonKind) : "",
+                                                            briefDelegate.modelData.reasonActor ? String(briefDelegate.modelData.reasonActor) : "",
+                                                            briefDelegate.modelData.reasonExcerpt ? String(briefDelegate.modelData.reasonExcerpt) : "",
+                                                            briefDelegate.modelData.totalCount)
+                                                      : ""
+                                                color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
+                                                       ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                elide: Text.ElideRight
+                                            }
                                         }
                                     }
                                 }

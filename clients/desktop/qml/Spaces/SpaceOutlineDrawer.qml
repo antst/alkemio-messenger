@@ -335,7 +335,9 @@ Rectangle {
                                     Rectangle {
                                         visible: isCurrent
                                         radius: ClarityTokens.radius_capsule
-                                        color: ClarityTokens.surfaceSelected
+                                        color: ClarityTokens.surfaceCanvas
+                                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                        border.color: ClarityTokens.accent
                                         implicitHeight: 18
                                         implicitWidth: curTxt.implicitWidth + ClarityTokens.space_s12
 
@@ -356,7 +358,7 @@ Rectangle {
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
                                     text: modelData.description ? String(modelData.description) : ""
-                                    color: ClarityTokens.textSecondary
+                                    color: isSelected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                     wrapMode: Text.Wrap
                                 }
