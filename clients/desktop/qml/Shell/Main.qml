@@ -51,6 +51,7 @@ ApplicationWindow {
                 AlkemioApp.activeNavSection === "spaces" &&
                 AlkemioApp.activeSpaceLensId.length > 0 &&
                 AlkemioApp.callSurfaceMode !== "stage" &&
+                !AlkemioApp.postComposerOpen && !AlkemioApp.spaceSearchOpen && !AlkemioApp.spaceApplyDialogOpen &&
                 !quickSwitcherOverlay.open && !rootLightbox.open)
 
     readonly property bool spacesShortcutsEnabled:
@@ -660,6 +661,20 @@ ApplicationWindow {
                 AlkemioApp.seedDraftsForDemo()
                 AlkemioApp.openDraftInComposer("draft-coastal-failed")
             }
+        } else if (AlkemioInitialScene === "spaces-drafts-strip") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "spaces"
+                AlkemioApp.activateSpaceLens("space-coastal")
+                AlkemioApp.seedDraftsForDemo()
+                AlkemioApp.selectSpacePost("post-coastal-callout")
+            }
+        } else if (AlkemioInitialScene === "spaces-add-response") {
+            if (AlkemioApp) {
+                AlkemioApp.activeNavSection = "spaces"
+                AlkemioApp.activateSpaceLens("space-coastal")
+                AlkemioApp.selectSpacePost("post-coastal-callout")
+                AlkemioApp.openNewResponseComposer("post-coastal-callout", "text")
+            }
         } else if (AlkemioInitialScene === "spaces-reactions-watch") {
             if (AlkemioApp) {
                 AlkemioApp.activeNavSection = "spaces"
@@ -672,8 +687,8 @@ ApplicationWindow {
             if (AlkemioApp) {
                 AlkemioApp.activeNavSection = "spaces"
                 AlkemioApp.activateSpaceLens("space-coastal")
-                AlkemioApp.openSpaceSearch("space")
                 AlkemioApp.runSpaceSearch("pilot", "space", "", false)
+                AlkemioApp.openSpaceSearch("space")
             }
         } else if (AlkemioInitialScene === "spaces-apply-form") {
             if (AlkemioApp) {

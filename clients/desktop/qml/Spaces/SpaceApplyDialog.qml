@@ -43,6 +43,22 @@ Rectangle {
         answersVersion += 1
     }
 
+    function codePointLength(str) {
+        const s = String(str || "")
+        let count = 0
+        for (let i = 0; i < s.length; ++i) {
+            const c = s.charCodeAt(i)
+            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+                const n = s.charCodeAt(i + 1)
+                if (n >= 0xDC00 && n <= 0xDFFF) {
+                    i += 1
+                }
+            }
+            count += 1
+        }
+        return count
+    }
+
     readonly property bool canSubmit: {
         const _v = answersVersion
         if (root.submitting) return false
@@ -50,7 +66,7 @@ Rectangle {
             const q = root.questions[i]
             const val = root.valueForIndex(i)
             if (q && q.required && val.trim().length === 0) return false
-            if (q && Number(q.max_length || 0) > 0 && val.length > Number(q.max_length)) return false
+            if (q && Number(q.max_length || 0) > 0 && root.codePointLength(val) > Number(q.max_length)) return false
         }
         return true
     }
@@ -76,6 +92,7 @@ Rectangle {
         if (open) {
             answerValues = ({})
             answersVersion += 1
+            Qt.callLater(function() { root.forceActiveFocus() })
         }
     }
 
@@ -205,7 +222,8 @@ Rectangle {
                             required property int index
                             readonly property int maxLen: Number(modelData && modelData.max_length ? modelData.max_length : 0)
                             readonly property string curVal: root.valueForIndex(index)
-                            readonly property bool overLimit: maxLen > 0 && curVal.length > maxLen
+                            readonly property int curCodePoints: root.codePointLength(curVal)
+                            readonly property bool overLimit: maxLen > 0 && curCodePoints > maxLen
 
                             Layout.fillWidth: true
                             spacing: ClarityTokens.space_s4
@@ -218,8 +236,7 @@ Rectangle {
                                     objectName: "spaceApplyQuestionLabel_" + index
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
-                                    text: (modelData && modelData.question ? String(modelData.question) : "") +
-                                          (modelData && modelData.required ? " *" : "")
+                                    text: modelData && modelData.question ? String(modelData.question).trim() : ""
                                     color: ClarityTokens.textPrimary
                                     font.pixelSize: ClarityTokens.fontSize_bodySmall
                                     font.weight: Font.DemiBold
@@ -227,11 +244,22 @@ Rectangle {
                                 }
 
                                 Text {
+                                    objectName: "spaceApplyRequiredStar_" + index
+                                    visible: Boolean(modelData && modelData.required)
+                                    Layout.alignment: Qt.AlignTop
+                                    textFormat: Text.PlainText
+                                    text: "*"
+                                    color: ClarityTokens.danger
+                                    font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                    font.weight: Font.Bold
+                                }
+
+                                Text {
                                     objectName: "spaceApplyCounter_" + index
                                     visible: maxLen > 0
                                     Layout.alignment: Qt.AlignTop
                                     textFormat: Text.PlainText
-                                    text: curVal.length + " / " + maxLen
+                                    text: curCodePoints + " / " + maxLen
                                     color: overLimit ? ClarityTokens.danger : ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                 }
@@ -265,7 +293,9 @@ Rectangle {
                                         id: answerArea
                                         objectName: "spaceApplyAnswerInput_" + index
                                         enabled: !root.submitting
-                                        placeholderText: ClarityStrings.spacesApplyMessagePlaceholder
+                                        placeholderText: (modelData && modelData.required)
+                                                         ? qsTr("Write your answer…")
+                                                         : ClarityStrings.spacesApplyMessagePlaceholder
                                         color: ClarityTokens.textPrimary
                                         placeholderTextColor: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_bodySmall

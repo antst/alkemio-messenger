@@ -22,6 +22,8 @@ Rectangle {
     readonly property var buckets: (appController && appController.spaceSearchBuckets) ? appController.spaceSearchBuckets : []
     readonly property bool loading: Boolean(appController && appController.spaceSearchLoading)
     readonly property bool hasMore: Boolean(appController && appController.spaceSearchHasMore)
+    readonly property bool hasSearched: Boolean(appController && appController.spaceSearchHasSearched)
+    readonly property string errorText: (appController && appController.spaceSearchError) ? String(appController.spaceSearchError) : ""
 
     visible: open
     anchors.fill: parent
@@ -71,23 +73,15 @@ Rectangle {
             Boolean(loadMore))
     }
 
+    // Blocker #4: Only seed the search input ONCE when opening — NEVER overwrite user typing
+    // or trailing spaces on `spaceSearchChanged` / debounce / result arrival!
     onOpenChanged: {
         if (open) {
-            if (root.appController && root.appController.spaceSearchQuery) {
-                searchInput.text = String(root.appController.spaceSearchQuery)
-            }
+            searchInput.text = (root.appController && root.appController.spaceSearchQuery)
+                               ? String(root.appController.spaceSearchQuery) : ""
             Qt.callLater(function() { searchInput.forceActiveFocus() })
-        }
-    }
-
-    Connections {
-        target: root.appController
-        ignoreUnknownSignals: true
-        function onSpaceSearchChanged() {
-            if (root.open && root.appController &&
-                searchInput.text !== String(root.appController.spaceSearchQuery || "")) {
-                searchInput.text = String(root.appController.spaceSearchQuery || "")
-            }
+        } else {
+            searchDebounce.stop()
         }
     }
 
@@ -418,10 +412,46 @@ Rectangle {
                         onClicked: root.executeSearch(root.scope, root.category, true)
                     }
 
-                    // Empty state
+                    // Search error state (distinct from "No matching results")
+                    Rectangle {
+                        objectName: "spaceSearchErrorBanner"
+                        visible: !root.loading && root.errorText.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: searchErrTxt.implicitHeight + ClarityTokens.space_s16
+                        radius: ClarityTokens.radius_r10
+                        color: ClarityTokens.surfaceRaised
+                        border.width: 1
+                        border.color: ClarityTokens.danger
+
+                        Text {
+                            id: searchErrTxt
+                            anchors.fill: parent
+                            anchors.margins: ClarityTokens.space_s8
+                            textFormat: Text.PlainText
+                            text: root.errorText
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            wrapMode: Text.Wrap
+                        }
+                    }
+
+                    // Loading state
+                    Text {
+                        objectName: "spaceSearchLoadingText"
+                        visible: root.loading && root.buckets.length === 0
+                        Layout.fillWidth: true
+                        Layout.topMargin: ClarityTokens.space_s24
+                        horizontalAlignment: Text.AlignHCenter
+                        textFormat: Text.PlainText
+                        text: ClarityStrings.chatlistSearchPlaceholder + "…"
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                    }
+
+                    // Empty state (ONLY after a search ran without error!)
                     Text {
                         objectName: "spaceSearchEmptyText"
-                        visible: !root.loading && root.buckets.length === 0
+                        visible: root.hasSearched && !root.loading && root.errorText.length === 0 && root.buckets.length === 0
                         Layout.fillWidth: true
                         Layout.topMargin: ClarityTokens.space_s24
                         horizontalAlignment: Text.AlignHCenter

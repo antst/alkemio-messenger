@@ -1392,7 +1392,7 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("can"),
          QVariantMap{
              {QStringLiteral("read"), true},
-             {QStringLiteral("edit"), true},
+             {QStringLiteral("update"), true},
              {QStringLiteral("delete"), true},
              {QStringLiteral("publish"), true},
              {QStringLiteral("comment"), true},
@@ -1411,9 +1411,9 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("handle"), QStringLiteral("q3-pilot-budget")},
         {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/posts/q3-pilot-budget")},
         {QStringLiteral("title"), QStringLiteral("Q3 Pilot Budget.ods")},
-        {QStringLiteral("tagline"), QStringLiteral("Collabora spreadsheet comparing site costs & municipal matching grants.")},
+        {QStringLiteral("tagline"), QStringLiteral("Shared spreadsheet comparing site costs & municipal matching grants.")},
         {QStringLiteral("description"),
-         QStringLiteral("Opens in an isolated Collabora Office pop-out window with its attached Discussion drawer.")},
+         QStringLiteral("Opens in a dedicated spreadsheet window with its attached Discussion drawer.")},
         {QStringLiteral("tags"), QStringList{QStringLiteral("Budget"), QStringLiteral("Spreadsheet")}},
         {QStringLiteral("sort_order"), 2},
         {QStringLiteral("status"), QStringLiteral("published")},
@@ -1708,7 +1708,7 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("can"),
          QVariantMap{
              {QStringLiteral("read"), true},
-             {QStringLiteral("edit"), true},
+             {QStringLiteral("update"), true},
              {QStringLiteral("delete"), true},
              {QStringLiteral("comment"), true},
              {QStringLiteral("react"), true},
@@ -1818,6 +1818,7 @@ void MockAlkemioBackend::seedDemoData() {
         QVariantMap{
             {QStringLiteral("id"), QStringLiteral("resp-coastal-1")},
             {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
             {QStringLiteral("parent_post_id"), QStringLiteral("post-coastal-callout")},
             {QStringLiteral("title"), QStringLiteral("Rotterdam South — Floating Breakwater")},
             {QStringLiteral("tagline"), QStringLiteral("Modular recycled-concrete attenuation blocks with €40k pilot cap.")},
@@ -1841,6 +1842,7 @@ void MockAlkemioBackend::seedDemoData() {
         QVariantMap{
             {QStringLiteral("id"), QStringLiteral("resp-coastal-2")},
             {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
             {QStringLiteral("parent_post_id"), QStringLiteral("post-coastal-callout")},
             {QStringLiteral("title"), QStringLiteral("Zeeland Delta — Saltmarsh Buffer")},
             {QStringLiteral("tagline"), QStringLiteral("Nature-based tidal wetland restoration along the western dike.")},
@@ -1864,6 +1866,7 @@ void MockAlkemioBackend::seedDemoData() {
         QVariantMap{
             {QStringLiteral("id"), QStringLiteral("resp-coastal-3")},
             {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
             {QStringLiteral("parent_post_id"), QStringLiteral("post-coastal-callout")},
             {QStringLiteral("title"), QStringLiteral("North Pier — Early-Warning Telemetry")},
             {QStringLiteral("tagline"), QStringLiteral("Solar LoRaWAN surge beacons connected to neighborhood alerts.")},
@@ -6090,11 +6093,13 @@ void MockAlkemioBackend::publishPostDraftJson(const QString &draftId,
     if (!m_failNextDraftPublishError.isEmpty()) {
         const QString errMsg = m_failNextDraftPublishError;
         m_failNextDraftPublishError.clear();
+        // Mirror Rust core: persist authoritative `last_error` on the draft (e.g. "check the Space before retrying")
+        // while returning a shorter transport error to verify the UI reloads and preserves the core draft's `last_error`.
         draft.insert(QStringLiteral("publish_state"), QStringLiteral("failed"));
         draft.insert(QStringLiteral("last_error"), errMsg);
         draft.insert(QStringLiteral("updated_at_ms"), QDateTime::currentMSecsSinceEpoch());
         m_postDrafts.insert(draftId, draft);
-        cb(BackendResult<QString>::err(BackendError{ErrorKind::Network, errMsg, 0}));
+        cb(BackendResult<QString>::err(BackendError{ErrorKind::Network, QStringLiteral("network request failed"), 0}));
         return;
     }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -6188,7 +6193,7 @@ void MockAlkemioBackend::publishPostDraftJson(const QString &draftId,
         {QStringLiteral("can"),
          QVariantMap{
              {QStringLiteral("read"), true},
-             {QStringLiteral("edit"), true},
+             {QStringLiteral("update"), true},
              {QStringLiteral("delete"), true},
              {QStringLiteral("publish"), true},
              {QStringLiteral("comment"), true},
@@ -6500,6 +6505,11 @@ void MockAlkemioBackend::searchAlkemioJson(const QString &queryJson,
             !tagline.toLower().contains(needle)) {
             continue;
         }
+        const QString resolvedSpaceTitle =
+            !p.value(QStringLiteral("space_title")).toString().isEmpty()
+                ? p.value(QStringLiteral("space_title")).toString()
+                : m_spaceDetails.value(sid).value(QStringLiteral("summary")).toMap()
+                      .value(QStringLiteral("display_name")).toString();
         const bool isDoc = p.value(QStringLiteral("content_kind")).toString() == QLatin1String("document") &&
                            !p.value(QStringLiteral("document")).toMap().isEmpty();
         if (isDoc && allowsCategory(QStringLiteral("COLLABORATION_TOOLS"))) {
@@ -6518,7 +6528,7 @@ void MockAlkemioBackend::searchAlkemioJson(const QString &queryJson,
                 {QStringLiteral("score_millis"), 910},
                 {QStringLiteral("matched_fields"), QStringList{QStringLiteral("title")}},
                 {QStringLiteral("space_id"), sid},
-                {QStringLiteral("space_title"), p.value(QStringLiteral("space_title"))},
+                {QStringLiteral("space_title"), resolvedSpaceTitle},
                 {QStringLiteral("parent_post_id"), p.value(QStringLiteral("id"))},
                 {QStringLiteral("document_kind"), dtype},
                 {QStringLiteral("room_id"), p.value(QStringLiteral("room")).toMap().value(QStringLiteral("id"))},
@@ -6535,7 +6545,7 @@ void MockAlkemioBackend::searchAlkemioJson(const QString &queryJson,
                 {QStringLiteral("score_millis"), 880},
                 {QStringLiteral("matched_fields"), QStringList{QStringLiteral("title")}},
                 {QStringLiteral("space_id"), sid},
-                {QStringLiteral("space_title"), p.value(QStringLiteral("space_title"))},
+                {QStringLiteral("space_title"), resolvedSpaceTitle},
                 {QStringLiteral("room_id"), p.value(QStringLiteral("room")).toMap().value(QStringLiteral("id"))},
             });
         }

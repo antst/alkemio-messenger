@@ -234,6 +234,8 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QVariantList spaceSearchBuckets READ spaceSearchBuckets NOTIFY spaceSearchChanged)
     Q_PROPERTY(bool spaceSearchLoading READ spaceSearchLoading NOTIFY spaceSearchChanged)
     Q_PROPERTY(bool spaceSearchHasMore READ spaceSearchHasMore NOTIFY spaceSearchChanged)
+    Q_PROPERTY(bool spaceSearchHasSearched READ spaceSearchHasSearched NOTIFY spaceSearchChanged)
+    Q_PROPERTY(QString spaceSearchError READ spaceSearchError NOTIFY spaceSearchChanged)
 
     Q_PROPERTY(bool spaceApplyDialogOpen READ spaceApplyDialogOpen NOTIFY spaceApplyChanged)
     Q_PROPERTY(QString spaceApplySpaceId READ spaceApplySpaceId NOTIFY spaceApplyChanged)
@@ -758,6 +760,8 @@ public:
     QVariantList spaceSearchBuckets() const { return m_spaceSearchBuckets; }
     bool spaceSearchLoading() const { return m_spaceSearchLoading; }
     bool spaceSearchHasMore() const { return m_spaceSearchHasMore; }
+    bool spaceSearchHasSearched() const { return m_spaceSearchHasSearched; }
+    QString spaceSearchError() const { return m_spaceSearchError; }
 
     bool spaceApplyDialogOpen() const { return m_spaceApplyDialogOpen; }
     QString spaceApplySpaceId() const { return m_spaceApplySpaceId; }
@@ -1174,6 +1178,12 @@ private:
     QVariantMap m_spaceSearchCursors;
     bool m_spaceSearchLoading = false;
     bool m_spaceSearchHasMore = false;
+    bool m_spaceSearchHasSearched = false;
+    QString m_spaceSearchError;
+    QStringList m_spaceSearchSnapTerms;
+    QString m_spaceSearchSnapScopeId;
+    QString m_spaceSearchSnapStageId;
+    QString m_spaceSearchSnapCategory;
     std::uint64_t m_spaceSearchGen = 0;
 
     bool m_spaceApplyDialogOpen = false;
@@ -1188,6 +1198,12 @@ private:
     QString m_forumId;
     QVariantList m_forumCategories;
     QString m_activeForumCategoryId;
+    QString m_savedSpacePostIdBeforeForum;
+    QVariantMap m_savedSpacePostDetailBeforeForum;
+    bool m_savedSpaceReviewModeBeforeForum = false;
+    QString m_savedSpaceResponseIdBeforeForum;
+    QVariantMap m_savedSpaceResponseDetailBeforeForum;
+    QVariantList m_savedSpacePostResponsesBeforeForum;
 
     bool m_spaceLiveUpdatedVisible = false;
     QTimer m_spaceLiveUpdatedTimer;

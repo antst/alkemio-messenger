@@ -31,7 +31,7 @@ Rectangle {
     readonly property bool hasActiveWorkSurface: hasActiveLens || isForumActive
     readonly property string currentScope: (appController && appController.spaceScope) ? appController.spaceScope : "all"
     readonly property var postCan: (post && post.can) ? post.can : ({})
-    readonly property bool canEditPost: Boolean(postCan && postCan.edit)
+    readonly property bool canEditPost: Boolean(postCan && (postCan.update || postCan.edit))
     readonly property bool canDeletePost: Boolean(postCan && postCan.delete)
     readonly property bool canPublishPost: Boolean(postCan && postCan.publish)
     readonly property bool canReactPost: Boolean(postCan && postCan.react)
@@ -1243,7 +1243,7 @@ Rectangle {
                                             textFormat: Text.PlainText
                                             text: modelData
                                             color: isMine ? ClarityTokens.accentText : ClarityTokens.textPrimary
-                                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                            font.pixelSize: 16
                                         }
 
                                         MouseArea {
@@ -1269,7 +1269,9 @@ Rectangle {
                                         id: totalReactTxt
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
-                                        text: String(root.postReactionTotal)
+                                        text: root.postReactionTotal === 1
+                                              ? qsTr("1 reaction")
+                                              : (root.postReactionTotal + " " + ClarityStrings.boardReactions.toLowerCase())
                                         color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                         font.weight: Font.DemiBold
@@ -2123,11 +2125,16 @@ Rectangle {
 
     // Native Delete Post confirmation modal (`WP-M7-2`)
     Rectangle {
+        id: deleteConfirmOverlay
         objectName: "spacePostDeleteConfirmDialog"
         visible: root.deleteConfirmOpen
+        focus: visible
         anchors.fill: parent
         z: 50
         color: Qt.rgba(0, 0, 0, ClarityTokens.isDark ? 0.52 : 0.32)
+
+        onVisibleChanged: if (visible) Qt.callLater(function() { deleteConfirmOverlay.forceActiveFocus() })
+        Keys.onEscapePressed: root.deleteConfirmOpen = false
 
         MouseArea {
             anchors.fill: parent

@@ -107,6 +107,8 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("activity-grouped-expanded") ||
                             scene == QLatin1String("spaces-docked-memo") ||
                             scene == QLatin1String("spaces-post-composer") ||
+                            scene == QLatin1String("spaces-drafts-strip") ||
+                            scene == QLatin1String("spaces-add-response") ||
                             scene == QLatin1String("spaces-reactions-watch") ||
                             scene == QLatin1String("spaces-scoped-search") ||
                             scene == QLatin1String("spaces-apply-form") ||

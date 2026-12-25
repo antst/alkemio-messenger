@@ -25,6 +25,7 @@ Rectangle {
     property string selectedKind: "text"
     property bool notifyMembers: true
     property bool hydrating: false
+    property string hydratedDraftId: ""
 
     visible: open
     anchors.fill: parent
@@ -70,20 +71,42 @@ Rectangle {
         autosaveTimer.restart()
     }
 
-    onOpenChanged: {
+    function flushPendingAutosave() {
+        if (!autosaveTimer.running) return
         autosaveTimer.stop()
-        if (open) {
-            hydrateFromDraft()
-            Qt.callLater(function() { titleInput.forceActiveFocus() })
+        if (root.appController && !root.isEdit && !root.isPublishing &&
+            (titleInput.text.trim().length > 0 || bodyInput.text.trim().length > 0 || linkInput.text.trim().length > 0)) {
+            root.appController.savePostComposerDraft(root.collectFields())
         }
     }
 
+    function requestClose() {
+        if (root.isPublishing) return
+        flushPendingAutosave()
+        if (root.appController) root.appController.closePostComposer()
+    }
+
+    onOpenChanged: {
+        autosaveTimer.stop()
+        if (open) {
+            hydratedDraftId = (root.draft && root.draft.id) ? String(root.draft.id) : ""
+            hydrateFromDraft()
+            Qt.callLater(function() { titleInput.forceActiveFocus() })
+        } else {
+            hydratedDraftId = ""
+        }
+    }
+
+    // Blocker #3: NEVER reload fields from `draft` on `onPostComposerChanged` during a failed edit
+    // or active compose — only re-hydrate if a DIFFERENT draft ID was opened while already visible!
     Connections {
         target: root.appController
         ignoreUnknownSignals: true
         function onPostComposerChanged() {
-            if (root.open && !titleInput.activeFocus && !taglineInput.activeFocus &&
-                !linkInput.activeFocus && !bodyInput.activeFocus) {
+            if (!root.open || root.isEdit) return
+            const nextId = (root.draft && root.draft.id) ? String(root.draft.id) : ""
+            if (nextId.length > 0 && nextId !== root.hydratedDraftId) {
+                root.hydratedDraftId = nextId
                 root.hydrateFromDraft()
             }
         }
@@ -103,12 +126,10 @@ Rectangle {
 
     MouseArea {
         anchors.fill: parent
-        onClicked: if (!root.isPublishing && root.appController) root.appController.closePostComposer()
+        onClicked: root.requestClose()
     }
 
-    Keys.onEscapePressed: {
-        if (!root.isPublishing && root.appController) root.appController.closePostComposer()
-    }
+    Keys.onEscapePressed: root.requestClose()
 
     Rectangle {
         id: dialogCard
@@ -178,7 +199,7 @@ Rectangle {
                     enabled: !root.isPublishing
                     iconSource: ClarityIcons.actionClose
                     accessibleLabel: ClarityStrings.inspectorClose
-                    onClicked: if (root.appController) root.appController.closePostComposer()
+                    onClicked: root.requestClose()
                 }
             }
 
@@ -415,8 +436,8 @@ Rectangle {
                                 y: parent.height / 2 - height / 2
                                 radius: ClarityTokens.radius_r4
                                 color: notifyToggle.checked ? ClarityTokens.accent : ClarityTokens.surfaceRaised
-                                border.width: 1
-                                border.color: notifyToggle.checked ? ClarityTokens.accent : ClarityTokens.separator
+                                border.width: 1.5
+                                border.color: notifyToggle.checked ? ClarityTokens.accent : ClarityTokens.textSecondary
 
                                 ClarityIcon {
                                     visible: notifyToggle.checked

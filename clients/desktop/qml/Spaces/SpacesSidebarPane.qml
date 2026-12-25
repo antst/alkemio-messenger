@@ -75,6 +75,13 @@ Rectangle {
         savedWorkingListContentY = 0
     }
 
+    function escapeToolTipHtml(raw) {
+        return String(raw || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+    }
+
     function iconForPost(post) {
         if (!post) return ClarityIcons.docMemo
         const ck = post.content_kind ? String(post.content_kind) : ""
@@ -307,7 +314,7 @@ Rectangle {
                     iconSource: ClarityIcons.actionClose
                     accessibleLabel: ClarityStrings.inspectorClose
                     ToolTip.visible: hovered
-                    ToolTip.text: root.activeSpaceName
+                    ToolTip.text: root.escapeToolTipHtml(root.activeSpaceName)
                     onClicked: if (root.appController && typeof root.appController.closeSpacesSidebarSwitcher === "function") {
                         root.appController.closeSpacesSidebarSwitcher()
                     }
@@ -485,6 +492,24 @@ Rectangle {
                             text: ClarityStrings.spacesCreateOfficeSlides
                             onTriggered: if (root.appController) root.appController.openNewPostComposer("office_slides")
                         }
+                        MenuItem {
+                            visible: root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.officeTypeDrawing
+                            onTriggered: if (root.appController) root.appController.openNewPostComposer("office_drawing")
+                        }
+                        MenuItem {
+                            visible: root.canCreateDocument && !root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateMemo
+                            onTriggered: if (root.appController) root.appController.createStandaloneDocument("memo", ClarityStrings.spacesCreateMemo)
+                        }
+                        MenuItem {
+                            visible: root.canCreateDocument && !root.canCreatePost
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesCreateWhiteboard
+                            onTriggered: if (root.appController) root.appController.createStandaloneDocument("whiteboard", ClarityStrings.spacesCreateWhiteboard)
+                        }
                     }
                 }
 
@@ -497,7 +522,7 @@ Rectangle {
                     iconSource: ClarityIcons.actionSearch
                     accessibleLabel: ClarityStrings.chatlistSearchPlaceholder
                     ToolTip.visible: hovered
-                    ToolTip.text: ClarityStrings.format(ClarityStrings.spacesSearchPlaceholder, { space: root.activeSpaceName })
+                    ToolTip.text: root.escapeToolTipHtml(ClarityStrings.format(ClarityStrings.spacesSearchPlaceholder, { space: root.activeSpaceName }))
                     onClicked: if (root.appController) root.appController.openSpaceSearch("space")
                 }
 
