@@ -6691,4 +6691,139 @@ class AlkemioStoreTest {
         )
         assertFalse(RustSpacesContractHelpers.isPersonalMentionNotification("org_mention"))
     }
+
+    @Test
+    fun multiQuoteAppendsAtBottomWithoutOverwritingDraftOrPriorQuoteInChatAndDiscussion() = runTest(testDispatcher) {
+        assertEquals(
+            "My note\n\n> Line 1\n> Line 2\n\n",
+            appendQuotedExcerptToDraft("My note", "Line 1\nLine 2"),
+        )
+
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Space Discussion: first quote sets chip; second quote appends at bottom preserving chip + draft!
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        val callout = store.uiState.value.spacePosts.first { it.id == DemoFixtureFactory.DEMO_POST_CALLOUT_1_ID }
+        val discRoomId = callout.room!!.id
+        store.quoteInDiscussion("First excerpt", roomId = discRoomId, kind = FfiRoomKind.COMMENTS, title = callout.title)
+        advanceUntilIdle()
+        assertEquals("First excerpt", store.uiState.value.activeDiscussion?.quotedExcerpt)
+        assertEquals("", store.uiState.value.activeDiscussion?.composerText)
+
+        store.updateDiscussionComposerText("My first thought")
+        store.quoteInDiscussion("Second excerpt", roomId = discRoomId, kind = FfiRoomKind.COMMENTS, title = callout.title)
+        assertEquals("First excerpt", store.uiState.value.activeDiscussion?.quotedExcerpt)
+        assertEquals("My first thought\n\n> Second excerpt\n\n", store.uiState.value.activeDiscussion?.composerText)
+
+        store.updateDiscussionComposerText(store.uiState.value.activeDiscussion!!.composerText + "My second thought")
+        store.sendDiscussionMessage()
+        advanceUntilIdle()
+        assertEquals(
+            "> First excerpt\n\nMy first thought\n\n> Second excerpt\n\nMy second thought",
+            gateway.sentTextMessages.last().second,
+        )
+
+        // Space Discussion: quoting into existing draft with NO prior chip appends at bottom (never prepends!)
+        store.updateDiscussionComposerText("Already drafting")
+        store.quoteInDiscussion("Appended excerpt", roomId = discRoomId, kind = FfiRoomKind.COMMENTS, title = callout.title)
+        assertNull(store.uiState.value.activeDiscussion?.quotedExcerpt)
+        assertEquals("Already drafting\n\n> Appended excerpt\n\n", store.uiState.value.activeDiscussion?.composerText)
+        store.updateDiscussionComposerText(store.uiState.value.activeDiscussion!!.composerText + "Closing thought")
+        store.sendDiscussionMessage()
+        advanceUntilIdle()
+        assertEquals(
+            "Already drafting\n\n> Appended excerpt\n\nClosing thought",
+            gateway.sentTextMessages.last().second,
+        )
+
+        // 2. Main Chat Reply: first quote sets reply chip; second quote appends at bottom preserving chip + draft!
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+        val timeline = store.uiState.value.timeline
+        val msg1 = timeline[0]
+        val msg2 = timeline[1]
+
+        store.setReplyTarget(msg1, "First chat quote")
+        assertEquals(ComposerMode.Reply(msg1, "First chat quote"), store.uiState.value.composerMode)
+        assertEquals("", store.uiState.value.composerText)
+
+        store.updateComposerText("Reply part 1")
+        store.setReplyTarget(msg2, "Second chat quote")
+        assertEquals(ComposerMode.Reply(msg1, "First chat quote"), store.uiState.value.composerMode)
+        assertEquals("Reply part 1\n\n> Second chat quote\n\n", store.uiState.value.composerText)
+
+        store.updateComposerText(store.uiState.value.composerText + "Reply part 2")
+        store.sendCurrentMessage()
+        advanceUntilIdle()
+        assertEquals(
+            "> First chat quote\n\nReply part 1\n\n> Second chat quote\n\nReply part 2",
+            gateway.sentTextMessages.last().second,
+        )
+
+        // Main Chat Reply: quoting into existing draft with NO prior quote appends at bottom (never prepends!)
+        store.updateComposerText("Started typing first")
+        store.setReplyTarget(msg1, "Quoted later")
+        assertEquals(ComposerMode.Reply(msg1, null), store.uiState.value.composerMode)
+        assertEquals("Started typing first\n\n> Quoted later\n\n", store.uiState.value.composerText)
+        store.updateComposerText(store.uiState.value.composerText + "Final line")
+        store.sendCurrentMessage()
+        advanceUntilIdle()
+        assertEquals(
+            "Started typing first\n\n> Quoted later\n\nFinal line",
+            gateway.sentTextMessages.last().second,
+        )
+    }
+
+    @Test
+    fun clarityKeyboardOptionsEnableSpellcheckOnProseAndDisableAutocorrectOnUrlSearchAndIdentifiers() {
+        assertEquals(
+            androidx.compose.ui.text.input.KeyboardCapitalization.Sentences,
+            io.alkem.messenger.design.ClarityProseKeyboardOptions.capitalization,
+        )
+        assertEquals(true, io.alkem.messenger.design.ClarityProseKeyboardOptions.autoCorrectEnabled)
+        assertEquals(
+            androidx.compose.ui.text.input.KeyboardType.Text,
+            io.alkem.messenger.design.ClarityProseKeyboardOptions.keyboardType,
+        )
+
+        val memoFlags = io.alkem.messenger.design.CLARITY_MEMO_FLOW_INPUT_TYPE
+        assertTrue((memoFlags and android.view.inputmethod.EditorInfo.TYPE_CLASS_TEXT) != 0)
+        assertTrue((memoFlags and android.view.inputmethod.EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0)
+        assertTrue((memoFlags and android.view.inputmethod.EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0)
+        assertTrue((memoFlags and android.view.inputmethod.EditorInfo.TYPE_TEXT_FLAG_AUTO_CORRECT) != 0)
+
+        assertEquals(false, io.alkem.messenger.design.ClarityUrlKeyboardOptions.autoCorrectEnabled)
+        assertEquals(
+            androidx.compose.ui.text.input.KeyboardType.Uri,
+            io.alkem.messenger.design.ClarityUrlKeyboardOptions.keyboardType,
+        )
+        assertEquals(
+            androidx.compose.ui.text.input.KeyboardCapitalization.None,
+            io.alkem.messenger.design.ClarityUrlKeyboardOptions.capitalization,
+        )
+
+        assertEquals(false, io.alkem.messenger.design.ClaritySearchKeyboardOptions.autoCorrectEnabled)
+        assertEquals(
+            androidx.compose.ui.text.input.ImeAction.Search,
+            io.alkem.messenger.design.ClaritySearchKeyboardOptions.imeAction,
+        )
+        assertEquals(
+            androidx.compose.ui.text.input.KeyboardCapitalization.None,
+            io.alkem.messenger.design.ClaritySearchKeyboardOptions.capitalization,
+        )
+
+        assertEquals(false, io.alkem.messenger.design.ClarityPlainIdentifierKeyboardOptions.autoCorrectEnabled)
+    }
 }

@@ -51,6 +51,7 @@ import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
+import io.alkem.messenger.design.ClarityUrlKeyboardOptions
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -359,6 +360,7 @@ fun SignInScreen(
                         placeholder = { Text(ClarityStrings.signinServerPlaceholder) },
                         singleLine = true,
                         isError = customServerError != null,
+                        keyboardOptions = ClarityUrlKeyboardOptions,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (customServerError != null) {

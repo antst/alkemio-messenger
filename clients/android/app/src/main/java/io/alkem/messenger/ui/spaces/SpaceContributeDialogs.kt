@@ -70,7 +70,10 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
+import io.alkem.messenger.design.ClaritySearchKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
+import io.alkem.messenger.design.ClarityUrlKeyboardOptions
 import io.alkem.messenger.ui.trackTextInputFocus
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioSearchHit
@@ -346,6 +349,7 @@ private fun PostComposerBody(
             onValueChange = { v -> onUpdate { it.copy(title = v, lastError = null) } },
             enabled = !locked,
             singleLine = true,
+            keyboardOptions = ClarityProseKeyboardOptions,
             placeholder = {
                 Text(ClarityStrings.spacesDraftTitlePlaceholder, style = type.bodySmall, color = colors.textSecondary)
             },
@@ -364,6 +368,7 @@ private fun PostComposerBody(
                 onValueChange = { v -> onUpdate { it.copy(tagline = v) } },
                 enabled = !locked,
                 singleLine = true,
+                keyboardOptions = ClarityProseKeyboardOptions,
                 placeholder = {
                     Text(ClarityStrings.spacesDraftTaglinePlaceholder, style = type.bodySmall, color = colors.textSecondary)
                 },
@@ -382,6 +387,7 @@ private fun PostComposerBody(
                 onValueChange = { v -> onUpdate { it.copy(linkUrl = v, lastError = null) } },
                 enabled = !locked,
                 singleLine = true,
+                keyboardOptions = ClarityUrlKeyboardOptions,
                 placeholder = {
                     Text(ClarityStrings.spacesDraftLinkPlaceholder, style = type.bodySmall, color = colors.textSecondary)
                 },
@@ -409,6 +415,7 @@ private fun PostComposerBody(
                 }
             },
             enabled = !locked,
+            keyboardOptions = ClarityProseKeyboardOptions,
             minLines = 3,
             maxLines = 7,
             placeholder = {
@@ -730,6 +737,7 @@ private fun SpaceApplicationBody(
                 value = msg,
                 onValueChange = { onAnswerChanged("", it) },
                 enabled = !state.isSubmitting,
+                keyboardOptions = ClarityProseKeyboardOptions,
                 minLines = 3,
                 maxLines = 6,
                 placeholder = {
@@ -782,6 +790,7 @@ private fun SpaceApplicationBody(
                         value = answer,
                         onValueChange = { onAnswerChanged(q.question, it) },
                         enabled = !state.isSubmitting,
+                        keyboardOptions = ClarityProseKeyboardOptions,
                         minLines = 2,
                         maxLines = 5,
                         textStyle = type.bodySmall.copy(color = colors.textPrimary),
@@ -974,6 +983,7 @@ private fun AlkemioSearchContent(
                 value = search.queryText,
                 onValueChange = onQueryChanged,
                 singleLine = true,
+                keyboardOptions = ClaritySearchKeyboardOptions,
                 leadingIcon = {
                     ClarityIconView(icon = ClarityIcon.ActionSearch, size = 16.dp, tint = colors.textSecondary)
                 },

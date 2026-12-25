@@ -2273,10 +2273,32 @@ class AlkemioStore(
     }
 
     fun setReplyTarget(item: FfiTimelineItem?, quoteExcerpt: String? = null) {
-        _uiState.update {
-            it.copy(
-                composerMode = if (item == null) ComposerMode.Normal else ComposerMode.Reply(item, quoteExcerpt),
-            )
+        _uiState.update { state ->
+            if (item == null) {
+                return@update state.copy(composerMode = ComposerMode.Normal)
+            }
+            val trimmedQuote = quoteExcerpt?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmedQuote == null) {
+                return@update state.copy(composerMode = ComposerMode.Reply(item, null))
+            }
+            val existingReply = state.composerMode as? ComposerMode.Reply
+            val hasExistingQuote = !existingReply?.quoteExcerpt.isNullOrBlank()
+            val hasExistingDraft = state.composerText.isNotBlank()
+            if (hasExistingQuote || hasExistingDraft) {
+                // Multi-quote or quoting into an existing draft: NEVER overwrite the first quote
+                // and NEVER prepend above existing draft text — append cleanly at the bottom!
+                val preservedMode = if (hasExistingQuote) {
+                    existingReply!!
+                } else {
+                    ComposerMode.Reply(item, quoteExcerpt = null)
+                }
+                state.copy(
+                    composerMode = preservedMode,
+                    composerText = appendQuotedExcerptToDraft(state.composerText, trimmedQuote),
+                )
+            } else {
+                state.copy(composerMode = ComposerMode.Reply(item, trimmedQuote))
+            }
         }
     }
 
@@ -8261,9 +8283,10 @@ class AlkemioStore(
         if (trimmed.isEmpty()) return
         val current = _uiState.value.activeDiscussion
         if (current != null && (roomId == null || current.roomId == roomId)) {
+            val nextDiscussion = applyDiscussionQuote(current, trimmed)
             _uiState.update {
                 it.copy(
-                    activeDiscussion = current.copy(quotedExcerpt = trimmed),
+                    activeDiscussion = nextDiscussion,
                     showPhoneDiscussionSheet = if (openPhoneSheet) true else it.showPhoneDiscussionSheet,
                     phoneDiscussionDetentIndex = if (openPhoneSheet && it.phoneDiscussionDetentIndex == 0) 1 else it.phoneDiscussionDetentIndex,
                 )
@@ -8279,10 +8302,26 @@ class AlkemioStore(
             _uiState.update { st ->
                 val cur = st.activeDiscussion ?: return@update st
                 st.copy(
-                    activeDiscussion = cur.copy(quotedExcerpt = trimmed),
+                    activeDiscussion = applyDiscussionQuote(cur, trimmed),
                     phoneDiscussionDetentIndex = if (openPhoneSheet) 1 else st.phoneDiscussionDetentIndex,
                 )
             }
+        }
+    }
+
+    private fun applyDiscussionQuote(
+        discussion: ActiveDiscussionState,
+        trimmedQuote: String,
+    ): ActiveDiscussionState {
+        val hasExistingQuote = !discussion.quotedExcerpt.isNullOrBlank()
+        val hasExistingDraft = discussion.composerText.isNotBlank()
+        return if (hasExistingQuote || hasExistingDraft) {
+            // Preserve any existing quote chip and existing draft text; append new quote at the bottom!
+            discussion.copy(
+                composerText = appendQuotedExcerptToDraft(discussion.composerText, trimmedQuote),
+            )
+        } else {
+            discussion.copy(quotedExcerpt = trimmedQuote)
         }
     }
 
@@ -11226,5 +11265,24 @@ class AlkemioStore(
         const val TIMELINE_PAGE_STEP: UInt = 80u
         const val DEFAULT_NOTIFICATION_DWELL_MS: Long = 1_000L
         const val BOARD_VIEWPORT_THROTTLE_MS: Long = 100L
+    }
+}
+
+/**
+ * Appends a quoted excerpt as a markdown blockquote at the bottom of an existing draft,
+ * never prepending above text the user already wrote and preserving multi-line excerpts.
+ */
+internal fun appendQuotedExcerptToDraft(existingDraft: String, excerpt: String): String {
+    val trimmed = excerpt.trim()
+    if (trimmed.isEmpty()) return existingDraft
+    val quotedBlock = trimmed.lines().joinToString("\n") { line ->
+        val clean = line.trimEnd()
+        if (clean.isEmpty()) ">" else "> $clean"
+    }
+    val base = existingDraft.trimEnd()
+    return if (base.isEmpty()) {
+        "$quotedBlock\n\n"
+    } else {
+        "$base\n\n$quotedBlock\n\n"
     }
 }

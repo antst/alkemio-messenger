@@ -70,6 +70,8 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
+import io.alkem.messenger.design.ClaritySearchKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import io.alkem.messenger.design.formatMessageTime
@@ -781,6 +783,7 @@ private fun ThreadInspector(
                     maxLines = 4,
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
+                    keyboardOptions = ClarityProseKeyboardOptions,
                     modifier = Modifier
                         .fillMaxWidth()
                         .onFocusChanged { threadComposerFocused = it.isFocused },
@@ -858,6 +861,7 @@ private fun InChatSearchInspector(
             onValueChange = onSearchInRoom,
             placeholder = { Text(ClarityStrings.headerSearchInChat) },
             singleLine = true,
+            keyboardOptions = ClaritySearchKeyboardOptions,
             modifier = Modifier.fillMaxWidth(),
         )
 

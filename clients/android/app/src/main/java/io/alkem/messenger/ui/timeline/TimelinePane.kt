@@ -129,6 +129,7 @@ import io.alkem.messenger.design.ClarityPalette
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatDatePill
 import io.alkem.messenger.design.formatMessageTime
@@ -2563,6 +2564,7 @@ private fun ComposerBar(
                         maxLines = 5,
                         textStyle = type.body.copy(color = colors.textPrimary),
                         cursorBrush = SolidColor(colors.accent),
+                        keyboardOptions = ClarityProseKeyboardOptions,
                         modifier = Modifier
                             .fillMaxWidth()
                             .onFocusChanged { onComposerFocusChanged(it.isFocused) },

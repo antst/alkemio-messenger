@@ -36,7 +36,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -84,6 +83,7 @@ import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.BoardFloatingReaction
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
 import kotlinx.coroutines.Dispatchers
@@ -774,7 +774,7 @@ private fun InlineBoardTextEditor(
                     fontFamily = family,
                 ),
                 cursorBrush = SolidColor(colors.accent),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardOptions = ClarityProseKeyboardOptions.copy(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { commitOnce() }),
                 modifier = Modifier
                     .focusRequester(focusRequester)

@@ -62,6 +62,7 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatMessageTime
 import io.alkem.messenger.ui.trackTextInputFocus
@@ -632,6 +633,7 @@ fun DiscussionPanel(
                             )
                         },
                         textStyle = type.bodySmall.copy(color = colors.textPrimary),
+                        keyboardOptions = ClarityProseKeyboardOptions,
                         minLines = 1,
                         maxLines = 5,
                         shape = RoundedCornerShape(ClarityRadius.r10.dp),

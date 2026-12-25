@@ -57,6 +57,9 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityPlainIdentifierKeyboardOptions
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
+import io.alkem.messenger.design.ClaritySearchKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.AvatarReadResult
 import io.alkem.messenger.platform.MediaFileHelper
@@ -118,6 +121,7 @@ fun NewChatBottomSheet(
                     onValueChange = { groupName = it },
                     placeholder = { Text(ClarityStrings.newChatGroupNamePlaceholder) },
                     singleLine = true,
+                    keyboardOptions = ClarityProseKeyboardOptions,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -125,6 +129,7 @@ fun NewChatBottomSheet(
                     onValueChange = { groupTopic = it },
                     placeholder = { Text(ClarityStrings.newChatGroupTopicPlaceholder) },
                     singleLine = true,
+                    keyboardOptions = ClarityProseKeyboardOptions,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -137,6 +142,7 @@ fun NewChatBottomSheet(
                 },
                 placeholder = { Text(ClarityStrings.newChatSearchPlaceholder) },
                 singleLine = true,
+                keyboardOptions = ClaritySearchKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -279,6 +285,7 @@ fun FolderEditorBottomSheet(
                 onValueChange = { title = it },
                 placeholder = { Text(ClarityStrings.foldersNamePlaceholder) },
                 singleLine = true,
+                keyboardOptions = ClarityProseKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -512,6 +519,7 @@ fun ProfileEditorBottomSheet(
                 label = { Text("Display name") },
                 isError = nameError != null,
                 singleLine = true,
+                keyboardOptions = ClarityPlainIdentifierKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
             if (nameError != null) {
@@ -523,6 +531,7 @@ fun ProfileEditorBottomSheet(
                 onValueChange = { tagline = it },
                 label = { Text("Tagline") },
                 singleLine = true,
+                keyboardOptions = ClarityProseKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -531,6 +540,7 @@ fun ProfileEditorBottomSheet(
                 onValueChange = { bio = it },
                 label = { Text("Bio") },
                 maxLines = 4,
+                keyboardOptions = ClarityProseKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -584,6 +594,7 @@ fun QuickSwitcherDialog(
                 },
                 placeholder = { Text(ClarityStrings.quickSwitcherPlaceholder) },
                 singleLine = true,
+                keyboardOptions = ClaritySearchKeyboardOptions,
                 modifier = Modifier.fillMaxWidth(),
             )
 

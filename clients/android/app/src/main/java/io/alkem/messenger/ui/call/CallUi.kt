@@ -80,6 +80,7 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityProseKeyboardOptions
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatMessageTime
 import io.alkem.messenger.platform.CallAudioRoute
@@ -1021,6 +1022,7 @@ private fun CallInCallChatPane(
                     maxLines = 4,
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
+                    keyboardOptions = ClarityProseKeyboardOptions,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
