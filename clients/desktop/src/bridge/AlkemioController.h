@@ -200,6 +200,10 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool hasReturnTarget READ hasReturnTarget NOTIFY returnTargetChanged)
     Q_PROPERTY(int activityQueueIndex READ activityQueueIndex NOTIFY selectedNotificationChanged)
     Q_PROPERTY(int activityQueueTotal READ activityQueueTotal NOTIFY selectedNotificationChanged)
+    Q_PROPERTY(QString dockedMemoId READ dockedMemoId NOTIFY dockedMemoChanged)
+    Q_PROPERTY(QString dockedMemoTitle READ dockedMemoTitle NOTIFY dockedMemoChanged)
+    Q_PROPERTY(QObject *dockedMemoController READ dockedMemoController NOTIFY dockedMemoChanged)
+    Q_PROPERTY(bool hasDockedMemo READ hasDockedMemo NOTIFY dockedMemoChanged)
 
 public:
     static constexpr auto kDefaultServerUrl = "https://alkem.io";
@@ -500,6 +504,7 @@ public:
     Q_INVOKABLE void toggleNotificationRead(const QString &notificationId);
     Q_INVOKABLE void toggleSelectedNotificationRead();
     Q_INVOKABLE void markAllNotificationsRead();
+    Q_INVOKABLE void markNotificationIdsRead(const QStringList &notificationIds);
     Q_INVOKABLE void copyNotificationLink(const QString &url);
     Q_INVOKABLE QString notificationTargetType(const QString &notificationId) const;
     Q_INVOKABLE void openDocument(const QString &documentId,
@@ -579,20 +584,38 @@ public:
     int activityQueueIndex() const;
     int activityQueueTotal() const;
 
+    QString dockedMemoId() const { return m_dockedMemoId; }
+    QString dockedMemoTitle() const { return m_dockedMemoTitle; }
+    QObject *dockedMemoController() const;
+    bool hasDockedMemo() const { return !m_dockedMemoId.isEmpty() && m_dockedMemoController != nullptr; }
+
     // WP-M7 Q_INVOKABLE actions
     Q_INVOKABLE void refreshSpaces();
+    Q_INVOKABLE void evictSpaceLocalState(const QString &spaceId);
     Q_INVOKABLE void activateSpaceLens(const QString &spaceId);
     Q_INVOKABLE void clearSpaceLens();
     Q_INVOKABLE void setSpaceScope(const QString &scope);
     Q_INVOKABLE void setSpaceStageId(const QString &stageId);
+    Q_INVOKABLE void stepSpaceStage(int delta);
     Q_INVOKABLE void pinSpace(const QString &spaceId, bool pinned);
     Q_INVOKABLE void openSpaceOutline();
     Q_INVOKABLE void closeSpaceOutline();
+    Q_INVOKABLE void toggleSpaceOutline();
     Q_INVOKABLE void dismissSpaceWelcome();
     Q_INVOKABLE void selectSpacePost(const QString &postId, bool userInitiated = true);
     Q_INVOKABLE void closeSpacePost();
     Q_INVOKABLE void enterReviewMode(const QString &postId);
     Q_INVOKABLE void exitReviewMode();
+    Q_INVOKABLE void toggleSpaceReviewModeForActivePost();
+    Q_INVOKABLE void toggleSpaceDiscussionForActivePost();
+    Q_INVOKABLE void navigateSpaceJourneyBack();
+    Q_INVOKABLE void dockMemoInSpace(const QString &documentId,
+                                     const QString &fallbackTitle = QString(),
+                                     const QString &webUrl = QString(),
+                                     const QString &discussionRoomId = QString());
+    Q_INVOKABLE void closeDockedMemo();
+    Q_INVOKABLE void popOutDockedMemo();
+    Q_INVOKABLE void toggleDockedMemoForActivePost();
     Q_INVOKABLE void selectSpaceResponse(const QString &responseId);
     Q_INVOKABLE void stepSpaceResponse(int delta);
     Q_INVOKABLE void submitPollVote(const QString &postId, const QStringList &optionIds);
@@ -642,6 +665,7 @@ public:
     Q_INVOKABLE void loadMoreSpaceMembers();
     Q_INVOKABLE void seedActivityStillOpenForDemo();
     Q_INVOKABLE void seedActivityOfficeAndPdfForDemo();
+    Q_INVOKABLE void seedGroupedActivityRepliesForDemo();
 
 signals:
     void authStateChanged();
@@ -700,6 +724,7 @@ signals:
     void returnTargetChanged();
     void pollVoteFinished(const QString &postId, bool ok);
     void activityOpenPollsChanged();
+    void dockedMemoChanged();
 
 private:
     void setAuthState(const QString &state);
@@ -934,6 +959,13 @@ private:
     bool m_spaceDiscussionSlotActive = false;
 
     QVariantMap m_returnTarget;
+    QSet<QString> m_knownSpaceIds;
+
+    QString m_dockedMemoId;
+    QString m_dockedMemoTitle;
+    QString m_dockedMemoWebUrl;
+    QString m_dockedMemoDiscussionRoomId;
+    MemoDocumentController *m_dockedMemoController = nullptr;
 };
 
 } // namespace alkemio::bridge

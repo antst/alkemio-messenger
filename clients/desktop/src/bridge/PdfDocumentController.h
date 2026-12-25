@@ -65,6 +65,7 @@ class PdfDocumentController final : public QObject {
     Q_PROPERTY(bool hasDiscussion READ hasDiscussion NOTIFY discussionChanged)
     Q_PROPERTY(bool discussionVisible READ discussionVisible NOTIFY discussionChanged)
     Q_PROPERTY(QString statusToast READ statusToast NOTIFY statusToastChanged)
+    Q_PROPERTY(QString lastSavedFilename READ lastSavedFilename NOTIFY statusToastChanged)
 
 public:
     explicit PdfDocumentController(AlkemioBackend *backend,
@@ -94,12 +95,14 @@ public:
     bool hasDiscussion() const { return m_discussion && m_discussion->hasRoom(); }
     bool discussionVisible() const { return m_discussion && m_discussion->visible(); }
     QString statusToast() const { return m_statusToast; }
+    QString lastSavedFilename() const { return m_lastSavedFilename; }
 
     void updateContext(const QString &fallbackTitle,
                        const QString &webUrl,
                        const QString &discussionRoomId);
 
     Q_INVOKABLE void reloadPdf();
+    Q_INVOKABLE void reloadDocument();
     Q_INVOKABLE void setCurrentPage(int page1Based);
     Q_INVOKABLE void setZoomFactor(double factor);
     Q_INVOKABLE void zoomIn();
@@ -134,6 +137,7 @@ signals:
     void statusToastChanged();
 
 private:
+    void loadPdfInternal(bool forceReload);
     static int probePageCountPoppler(const QString &path,
                                      const std::shared_ptr<PdfRenderState> &state);
     static QImage renderPagePoppler(const QString &path,
@@ -157,6 +161,7 @@ private:
     bool m_closed = false;
     quint64 m_loadGen = 0;
     QString m_statusToast;
+    QString m_lastSavedFilename;
 
     DocumentDiscussionController *m_discussion = nullptr;
     std::function<void(const QString &)> m_openExternalUrlFn;

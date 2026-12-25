@@ -60,6 +60,44 @@ Rectangle {
         return ClarityStrings.activityEarlier
     }
 
+    function isListLike(v) {
+        return v !== null && v !== undefined && typeof v !== "string" && v.length !== undefined
+    }
+
+    function listContains(seq, target) {
+        if (!isListLike(seq) || !target) return false
+        for (let i = 0; i < seq.length; ++i) {
+            if (String(seq[i]) === String(target)) return true
+        }
+        return false
+    }
+
+    function formatGroupSummary(actorNames, totalCount, targetTitle) {
+        const names = isListLike(actorNames) ? actorNames : []
+        const first = names.length > 0 && String(names[0]).length > 0 ? String(names[0]) : ClarityStrings.appName
+        const second = names.length > 1 ? String(names[1]) : ""
+        const target = (targetTitle && String(targetTitle).length > 0) ? String(targetTitle) : ClarityStrings.spacesComments
+        const count = Number(totalCount || 0)
+        if (names.length <= 1) {
+            return ClarityStrings.format(ClarityStrings.activityGroupSummarySingleActor, {
+                first: first, count: count, target: target
+            })
+        }
+        if (names.length === 2) {
+            return ClarityStrings.format(ClarityStrings.activityGroupSummaryTwo, {
+                first: first, second: second, count: count, target: target
+            })
+        }
+        if (names.length === 3) {
+            return ClarityStrings.format(ClarityStrings.activityGroupSummaryThree, {
+                first: first, second: second, count: count, target: target
+            })
+        }
+        return ClarityStrings.format(ClarityStrings.activityGroupSummaryMany, {
+            first: first, second: second, others: names.length - 2, count: count, target: target
+        })
+    }
+
     readonly property bool hasBriefingModel: Boolean(feedModel && feedModel.briefingEntries !== undefined)
 
     onSelectedNotificationIdChanged: {
@@ -472,10 +510,18 @@ Rectangle {
                                                targetSpaceId)
                         : ""
 
+                    readonly property string groupId: modelData && modelData.groupId ? String(modelData.groupId) : ""
+                    readonly property bool groupExpanded: Boolean(modelData && modelData.isExpanded)
+                    readonly property bool groupSelected: entryType === "group" &&
+                        ((modelData.primaryItemId && root.selectedNotificationId === String(modelData.primaryItemId)) ||
+                         root.listContains(modelData.itemIds, root.selectedNotificationId))
+
                     width: ListView.view.width
                     height: entryType === "section"
                             ? 28
-                            : (entryType === "caught_up_divider" ? 36 : briefCard.implicitHeight)
+                            : (entryType === "caught_up_divider"
+                                   ? 36
+                                   : (entryType === "group" ? groupCardWrapper.implicitHeight : briefCard.implicitHeight))
 
                     // Section Header: NEEDS YOU / MOVED / STILL OPEN / EARLIER
                     RowLayout {
@@ -546,6 +592,293 @@ Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
                             color: ClarityTokens.separator
+                        }
+                    }
+
+                    // Grouped Activity Reply Card (`WP-M7-1d` Rust `group_activity_briefing_items`)
+                    Item {
+                        id: groupCardWrapper
+                        visible: briefDelegate.entryType === "group"
+                        x: ClarityTokens.space_s8
+                        width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                        implicitHeight: groupCard.implicitHeight + (briefDelegate.groupExpanded ? 0 : 4)
+
+                        // Calm stacked card depth hint when collapsed
+                        Rectangle {
+                            visible: !briefDelegate.groupExpanded
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: ClarityTokens.space_s8
+                            anchors.rightMargin: ClarityTokens.space_s8
+                            anchors.bottom: parent.bottom
+                            height: 10
+                            radius: ClarityTokens.radius_r6
+                            color: ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+                        }
+
+                        Rectangle {
+                            id: groupCard
+                            objectName: "activityGroupCard_" + briefDelegate.groupId
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            implicitHeight: groupCol.implicitHeight + ClarityTokens.space_s16
+                            radius: ClarityTokens.radius_r10
+                            clip: true
+                            color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
+                                   ? ClarityTokens.surfaceSelected
+                                   : (groupHover.hovered && !briefDelegate.groupExpanded
+                                          ? ClarityTokens.surfaceHover
+                                          : ClarityTokens.surfaceCanvas)
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: briefDelegate.groupSelected ? ClarityTokens.accent : ClarityTokens.separator
+
+                            HoverHandler { id: groupHover }
+
+                            ColumnLayout {
+                                id: groupCol
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: ClarityTokens.space_s8
+                                spacing: ClarityTokens.space_s8
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s8
+
+                                    Item {
+                                        Layout.alignment: Qt.AlignTop
+                                        Layout.preferredWidth: ClarityTokens.avatar_message
+                                        Layout.preferredHeight: ClarityTokens.avatar_message
+
+                                        readonly property var prim: (briefDelegate.modelData && briefDelegate.modelData.primaryItem)
+                                                                    ? briefDelegate.modelData.primaryItem : ({})
+
+                                        ClarityAvatar {
+                                            anchors.centerIn: parent
+                                            mxcUri: parent.prim.actorAvatarMxc ? String(parent.prim.actorAvatarMxc) : ""
+                                            monogram: parent.prim.actorAvatarMonogram ? String(parent.prim.actorAvatarMonogram) : "AL"
+                                            colorIndex: parent.prim.actorAvatarColorIndex !== undefined ? parent.prim.actorAvatarColorIndex : 0
+                                            size: ClarityTokens.avatar_message
+                                            ringColor: briefDelegate.groupSelected ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceCanvas
+                                        }
+
+                                        Rectangle {
+                                            visible: Number(briefDelegate.modelData && briefDelegate.modelData.unreadCount || 0) > 0
+                                            anchors.top: parent.top
+                                            anchors.left: parent.left
+                                            width: 8
+                                            height: 8
+                                            radius: 4
+                                            color: ClarityTokens.accent
+                                        }
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 2
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: ClarityTokens.space_s8
+
+                                            Rectangle {
+                                                visible: Number(briefDelegate.modelData && briefDelegate.modelData.totalCount || 0) >= 2
+                                                radius: ClarityTokens.radius_capsule
+                                                color: ClarityTokens.surfaceSelected
+                                                implicitHeight: 18
+                                                implicitWidth: groupBadgeTxt.implicitWidth + ClarityTokens.space_s8
+
+                                                Text {
+                                                    id: groupBadgeTxt
+                                                    anchors.centerIn: parent
+                                                    textFormat: Text.PlainText
+                                                    text: String(briefDelegate.modelData && briefDelegate.modelData.totalCount || 0)
+                                                    color: ClarityTokens.accentText
+                                                    font.pixelSize: ClarityTokens.fontSize_badge
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                textFormat: Text.PlainText
+                                                text: (briefDelegate.modelData && briefDelegate.modelData.primaryItem && briefDelegate.modelData.primaryItem.category)
+                                                      ? String(briefDelegate.modelData.primaryItem.category) : ClarityStrings.spacesComments
+                                                color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
+                                                       ? ClarityTokens.accentText
+                                                       : (!briefDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary)
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: Font.DemiBold
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Text {
+                                                textFormat: Text.PlainText
+                                                text: (briefDelegate.modelData && briefDelegate.modelData.timestampText)
+                                                      ? String(briefDelegate.modelData.timestampText) : ""
+                                                color: (briefDelegate.groupSelected && !briefDelegate.groupExpanded)
+                                                       ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                            }
+                                        }
+
+                                        Text {
+                                            objectName: "activityGroupSummary_" + briefDelegate.groupId
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            textFormat: Text.PlainText
+                                            text: briefDelegate.entryType === "group"
+                                                  ? root.formatGroupSummary(briefDelegate.modelData.actorNames,
+                                                                            briefDelegate.modelData.totalCount,
+                                                                            briefDelegate.modelData.targetTitle)
+                                                  : ""
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                            font.weight: briefDelegate.isRead ? Font.Normal : Font.DemiBold
+                                            wrapMode: Text.Wrap
+                                            maximumLineCount: 2
+                                            elide: Text.ElideRight
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: if (root.appController && briefDelegate.modelData && briefDelegate.modelData.primaryItemId) {
+                                                    root.appController.selectNotification(String(briefDelegate.modelData.primaryItemId))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Expand/Collapse + Single Mark-All-Read actions (full card width, zero clipping)
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s8
+
+                                    ClarityButton {
+                                        objectName: "activityGroupToggleBtn_" + briefDelegate.groupId
+                                        variant: "secondary"
+                                        implicitHeight: 26
+                                        text: briefDelegate.groupExpanded
+                                              ? ClarityStrings.activityGroupCollapse
+                                              : ClarityStrings.format(ClarityStrings.activityGroupExpand, {
+                                                    count: Number(briefDelegate.modelData && briefDelegate.modelData.totalCount || 0)
+                                                })
+                                        onClicked: if (root.feedModel && typeof root.feedModel.toggleGroupExpanded === "function") {
+                                            root.feedModel.toggleGroupExpanded(briefDelegate.groupId)
+                                        }
+                                    }
+
+                                    ClarityButton {
+                                        objectName: "activityGroupMarkReadBtn_" + briefDelegate.groupId
+                                        visible: Number(briefDelegate.modelData && briefDelegate.modelData.unreadCount || 0) > 0
+                                        variant: "ghost"
+                                        implicitHeight: 26
+                                        iconSource: ClarityIcons.actionCheckDouble
+                                        text: ClarityStrings.feedMarkRead
+                                        onClicked: if (root.appController && typeof root.appController.markNotificationIdsRead === "function" &&
+                                                       briefDelegate.modelData && root.isListLike(briefDelegate.modelData.itemIds)) {
+                                            const ids = []
+                                            for (let i = 0; i < briefDelegate.modelData.itemIds.length; ++i) {
+                                                ids.push(String(briefDelegate.modelData.itemIds[i]))
+                                            }
+                                            root.appController.markNotificationIdsRead(ids)
+                                        }
+                                    }
+                                }
+
+                                // Expanded child items (explicit Text.PlainText on ALL user-derived strings!)
+                                ColumnLayout {
+                                    objectName: "activityGroupChildren_" + briefDelegate.groupId
+                                    visible: briefDelegate.groupExpanded
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s4
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                                        color: ClarityTokens.separator
+                                    }
+
+                                    Repeater {
+                                        model: (briefDelegate.entryType === "group" && briefDelegate.groupExpanded && root.isListLike(briefDelegate.modelData.children))
+                                               ? briefDelegate.modelData.children : []
+
+                                        Rectangle {
+                                            required property var modelData
+                                            readonly property string childId: modelData && modelData.notificationId ? String(modelData.notificationId) : ""
+                                            readonly property bool childSelected: root.selectedNotificationId === childId
+                                            objectName: "activityGroupChild_" + childId
+                                            Layout.fillWidth: true
+                                            implicitHeight: childCol.implicitHeight + ClarityTokens.space_s12
+                                            radius: ClarityTokens.radius_r6
+                                            color: childSelected
+                                                   ? ClarityTokens.surfaceSelected
+                                                   : (childHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                                            HoverHandler { id: childHover }
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: if (root.appController && childId.length > 0) {
+                                                    root.appController.selectNotification(childId)
+                                                }
+                                            }
+
+                                            ColumnLayout {
+                                                id: childCol
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.top: parent.top
+                                                anchors.margins: ClarityTokens.space_s8
+                                                spacing: 2
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: ClarityTokens.space_s8
+
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        textFormat: Text.PlainText
+                                                        text: modelData && modelData.actorName ? String(modelData.actorName) : ""
+                                                        color: childSelected ? ClarityTokens.accentText : ClarityTokens.textPrimary
+                                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                                        font.weight: Font.DemiBold
+                                                        elide: Text.ElideRight
+                                                    }
+
+                                                    Text {
+                                                        textFormat: Text.PlainText
+                                                        text: modelData && modelData.timestampText ? String(modelData.timestampText) : ""
+                                                        color: childSelected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                                    }
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    textFormat: Text.PlainText
+                                                    text: (modelData && modelData.body && String(modelData.body).length > 0)
+                                                          ? String(modelData.body)
+                                                          : (modelData && modelData.title ? String(modelData.title) : "")
+                                                    color: childSelected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                                    wrapMode: Text.Wrap
+                                                    maximumLineCount: 2
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -637,7 +970,7 @@ Rectangle {
                                             textFormat: Text.PlainText
                                             text: (briefDelegate.modelData && briefDelegate.modelData.category) ? String(briefDelegate.modelData.category) : ""
                                             color: briefDelegate.isSelected
-                                                   ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                                   ? ClarityTokens.accentText
                                                    : (!briefDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary)
                                             font.pixelSize: ClarityTokens.fontSize_caption
                                             font.weight: (briefDelegate.isSelected || !briefDelegate.isRead) ? Font.DemiBold : Font.Medium
@@ -656,7 +989,7 @@ Rectangle {
                                             iconUrl: briefDelegate.trailingIcon
                                             size: 13
                                             color: briefDelegate.isSelected
-                                                   ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                                   ? ClarityTokens.accentText
                                                    : ClarityTokens.textSecondary
                                         }
                                     }
@@ -718,7 +1051,7 @@ Rectangle {
                 topMargin: ClarityTokens.space_s8
                 bottomMargin: ClarityTokens.space_s16
                 spacing: ClarityTokens.space_s2
-                model: root.feedModel
+                model: !root.hasBriefingModel ? root.feedModel : null
                 boundsBehavior: Flickable.StopAtBounds
 
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -915,7 +1248,7 @@ Rectangle {
                                               ? notifDelegate.category
                                               : notifDelegate.actorName
                                         color: notifDelegate.isSelected
-                                               ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                               ? ClarityTokens.accentText
                                                : (!notifDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary)
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                         font.weight: (notifDelegate.isSelected || !notifDelegate.isRead) ? Font.DemiBold : Font.Medium
@@ -934,7 +1267,7 @@ Rectangle {
                                         iconUrl: notifDelegate.trailingIcon
                                         size: 13
                                         color: notifDelegate.isSelected
-                                               ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                               ? ClarityTokens.accentText
                                                : ClarityTokens.textSecondary
                                     }
                                 }

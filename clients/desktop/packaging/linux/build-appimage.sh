@@ -30,6 +30,16 @@ cmake --build "${BUILD_DIR}" --parallel
 rm -rf "${APPDIR}"
 DESTDIR="${APPDIR}" cmake --install "${BUILD_DIR}" --prefix /usr
 
+# When built without Qt6::Pdf, bundle Poppler `pdfinfo`/`pdftoppm` into AppDir so native PDF
+# pop-out windows work self-contained on every Linux distro.
+if ! grep -q "ALKEMIO_HAS_QT_PDF" "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null; then
+  for tool in pdfinfo pdftoppm; do
+    if tool_path="$(command -v "${tool}" 2>/dev/null)"; then
+      install -Dm755 "${tool_path}" "${APPDIR}/usr/bin/${tool}"
+    fi
+  done
+fi
+
 command -v linuxdeploy >/dev/null 2>&1 || {
   echo "error: linuxdeploy not found in PATH (AppDir staged cleanly at ${APPDIR})" >&2
   exit 1

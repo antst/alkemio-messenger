@@ -5632,6 +5632,79 @@ void LiveAlkemioBackend::fetchDocumentPdfJson(const QString &documentId,
     });
 }
 
+void LiveAlkemioBackend::reloadDocumentPdfJson(const QString &documentId,
+                                               std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, documentId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->reload_document_pdf_json(documentId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::evictSpaceLocalState(const QString &spaceId,
+                                              const QStringList &spaceRoomIds,
+                                              std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::ok(Unit{}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_roomInterestPool.start([self, inst, spaceId, spaceRoomIds, cbFn = std::move(cbFn)]() mutable {
+        std::vector<rust::String> rooms;
+        rooms.reserve(static_cast<std::size_t>(spaceRoomIds.size()));
+        for (const QString &rid : spaceRoomIds) {
+            const QString t = rid.trimmed();
+            if (!t.isEmpty()) {
+                rooms.emplace_back(t.toStdString());
+            }
+        }
+        const auto res = inst->client->evict_space_local_state(
+            spaceId.toStdString(),
+            rust::Slice<const rust::String>(rooms.data(), rooms.size()));
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
 } // namespace alkemio::bridge
 
 #endif // ALKEMIO_HAS_CPP_BRIDGE

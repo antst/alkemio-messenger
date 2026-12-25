@@ -253,11 +253,46 @@ void NotificationFeedModel::markQueueItemCompletedLocally(const QString &notific
     rebuildVisible();
 }
 
+void NotificationFeedModel::toggleGroupExpanded(const QString &groupId) {
+    const QString gid = groupId.trimmed();
+    if (gid.isEmpty()) {
+        return;
+    }
+    if (m_expandedGroupIds.contains(gid)) {
+        m_expandedGroupIds.remove(gid);
+    } else {
+        m_expandedGroupIds.insert(gid);
+    }
+    rebuildBriefing();
+}
+
+void NotificationFeedModel::setGroupExpanded(const QString &groupId, bool expanded) {
+    const QString gid = groupId.trimmed();
+    if (gid.isEmpty()) {
+        return;
+    }
+    const bool already = m_expandedGroupIds.contains(gid);
+    if (already == expanded) {
+        return;
+    }
+    if (expanded) {
+        m_expandedGroupIds.insert(gid);
+    } else {
+        m_expandedGroupIds.remove(gid);
+    }
+    rebuildBriefing();
+}
+
+bool NotificationFeedModel::isGroupExpanded(const QString &groupId) const {
+    return m_expandedGroupIds.contains(groupId.trimmed());
+}
+
 void NotificationFeedModel::clear() {
     m_allItems.clear();
     m_respondedRequestIds.clear();
     m_votedPollPostIds.clear();
     m_completedQueueItemIds.clear();
+    m_expandedGroupIds.clear();
     m_endCursor.clear();
     m_hasNextPage = false;
     if (m_unreadCount != 0) {
@@ -415,41 +450,93 @@ QVariantMap NotificationFeedModel::itemToVariantMapForModel(const AlkemioNotific
 }
 
 void NotificationFeedModel::rebuildBriefing() {
-    QVector<AlkemioNotificationItemDto> needsYou;
-    QVector<AlkemioNotificationItemDto> moved;
-    QVector<AlkemioNotificationItemDto> stillOpen;
-    QVector<AlkemioNotificationItemDto> earlier;
+    const QStringList answered(m_respondedRequestIds.begin(), m_respondedRequestIds.end());
+    const QStringList voted(m_votedPollPostIds.begin(), m_votedPollPostIds.end());
+    const QStringList completed(m_completedQueueItemIds.begin(), m_completedQueueItemIds.end());
+
+    QHash<QString, AlkemioNotificationItemDto> byId;
+    byId.reserve(m_visibleItems.size());
     for (const auto &it : m_visibleItems) {
-        const QString bucket = classifyBucketForItem(it);
-        if (bucket == QLatin1String("needs_you")) {
-            needsYou.append(it);
-        } else if (bucket == QLatin1String("moved")) {
-            moved.append(it);
-        } else if (bucket == QLatin1String("still_open")) {
-            stillOpen.append(it);
+        byId.insert(it.id, it);
+    }
+
+    const QVector<ActivityBriefingGroupDto> groups =
+        RustCoreHelpers::groupActivityBriefingItems(m_visibleItems, answered, voted, completed);
+
+    QVector<ActivityBriefingGroupDto> needsYou;
+    QVector<ActivityBriefingGroupDto> moved;
+    QVector<ActivityBriefingGroupDto> stillOpen;
+    QVector<ActivityBriefingGroupDto> earlier;
+    for (const auto &g : groups) {
+        if (g.section == QLatin1String("needs_you")) {
+            needsYou.append(g);
+        } else if (g.section == QLatin1String("moved")) {
+            moved.append(g);
+        } else if (g.section == QLatin1String("still_open")) {
+            stillOpen.append(g);
         } else {
-            earlier.append(it);
+            earlier.append(g);
         }
     }
 
     QStringList queueIds;
     queueIds.reserve(needsYou.size());
-    for (const auto &it : needsYou) {
-        queueIds.append(it.id);
+    for (const auto &g : needsYou) {
+        if (!g.primaryItemId.isEmpty()) {
+            queueIds.append(g.primaryItemId);
+        }
     }
 
     QVariantList entries;
-    auto appendSection = [this, &entries](const QString &bucket, const QVector<AlkemioNotificationItemDto> &items) {
-        if (items.isEmpty()) {
+    auto appendSection = [this, &entries, &byId](const QString &bucket,
+                                                 const QVector<ActivityBriefingGroupDto> &secGroups) {
+        if (secGroups.isEmpty()) {
             return;
+        }
+        int totalItems = 0;
+        for (const auto &g : secGroups) {
+            totalItems += qMax(1, g.totalCount);
         }
         entries.append(QVariantMap{
             {QStringLiteral("entryType"), QStringLiteral("section")},
             {QStringLiteral("bucket"), bucket},
-            {QStringLiteral("count"), static_cast<int>(items.size())},
+            {QStringLiteral("count"), totalItems},
         });
-        for (const auto &it : items) {
-            entries.append(itemToVariantMapForModel(it));
+        for (const auto &g : secGroups) {
+            const auto primIt = byId.constFind(g.primaryItemId);
+            if (!g.isGrouped || g.totalCount < 2) {
+                if (primIt != byId.constEnd()) {
+                    entries.append(itemToVariantMapForModel(*primIt));
+                }
+                continue;
+            }
+            QVariantList children;
+            children.reserve(g.itemIds.size());
+            for (const QString &cid : g.itemIds) {
+                const auto cit = byId.constFind(cid);
+                if (cit != byId.constEnd()) {
+                    children.append(itemToVariantMapForModel(*cit));
+                }
+            }
+            const QVariantMap primMap =
+                (primIt != byId.constEnd()) ? itemToVariantMapForModel(*primIt) : QVariantMap{};
+            entries.append(QVariantMap{
+                {QStringLiteral("entryType"), QStringLiteral("group")},
+                {QStringLiteral("groupId"), g.groupId},
+                {QStringLiteral("bucket"), bucket},
+                {QStringLiteral("primaryItemId"), g.primaryItemId},
+                {QStringLiteral("itemIds"), g.itemIds},
+                {QStringLiteral("targetPostId"), g.targetPostId},
+                {QStringLiteral("targetTitle"), g.targetTitle},
+                {QStringLiteral("actorNames"), g.actorNames},
+                {QStringLiteral("totalCount"), g.totalCount},
+                {QStringLiteral("unreadCount"), g.unreadCount},
+                {QStringLiteral("isRead"), g.unreadCount == 0},
+                {QStringLiteral("timestampText"), formatRelativeTimestamp(g.latestCreatedAtMs)},
+                {QStringLiteral("isExpanded"), m_expandedGroupIds.contains(g.groupId)},
+                {QStringLiteral("primaryItem"), primMap},
+                {QStringLiteral("children"), children},
+            });
         }
     };
 

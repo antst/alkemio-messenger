@@ -126,6 +126,37 @@ if (Test-Path $LicenseFile) {
     (Join-Path $StageDir "alkemio-desktop.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 
+# Verify optional Qt6Pdf & Qt6WebEngineQuick runtime staging (native PDF + Collabora WOPI)
+$QtBinDir = Join-Path $QtRoot "bin"
+if (Test-Path (Join-Path $StageDir "Qt6Pdf.dll")) {
+    Write-Host "==> Verified Qt6Pdf.dll staged for native PDF rendering"
+} elseif (Test-Path (Join-Path $QtBinDir "Qt6Pdf.dll")) {
+    Copy-Item -Force (Join-Path $QtBinDir "Qt6Pdf.dll") $StageDir
+    Write-Host "==> Staged Qt6Pdf.dll from $QtBinDir"
+} else {
+    Write-Warning "Qt6Pdf.dll not present in $QtRoot; install Qt PDF module (`qtpdf`) for built-in Windows PDF rendering."
+}
+if (Test-Path (Join-Path $StageDir "Qt6WebEngineCore.dll")) {
+    foreach ($helper in @("QtWebEngineProcess.exe")) {
+        $srcHelper = Join-Path $QtBinDir $helper
+        if ((Test-Path $srcHelper) -and -not (Test-Path (Join-Path $StageDir $helper))) {
+            Copy-Item -Force $srcHelper $StageDir
+        }
+    }
+    $QtResources = Join-Path $QtRoot "resources"
+    if ((Test-Path $QtResources) -and -not (Test-Path (Join-Path $StageDir "resources"))) {
+        Copy-Item -Recurse -Force $QtResources (Join-Path $StageDir "resources")
+    }
+    $WebEngineLocales = Join-Path $QtRoot "translations\qtwebengine_locales"
+    if (Test-Path $WebEngineLocales) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "translations") | Out-Null
+        if (-not (Test-Path (Join-Path $StageDir "translations\qtwebengine_locales"))) {
+            Copy-Item -Recurse -Force $WebEngineLocales (Join-Path $StageDir "translations\qtwebengine_locales")
+        }
+    }
+    Write-Host "==> Verified Qt6WebEngineQuick resources & QtWebEngineProcess.exe staged"
+}
+
 # Bundle MSVC C++ redistributable runtime DLLs (vcruntime140 / msvcp140) when available
 # so both the portable ZIP and per-user installer run on fresh Windows 11 systems.
 if ($env:VCToolsRedistDir) {

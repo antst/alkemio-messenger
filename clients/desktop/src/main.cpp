@@ -101,6 +101,9 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("activity-briefing") ||
                             scene == QLatin1String("activity-office-pdf") ||
                             scene == QLatin1String("activity-office-detail") ||
+                            scene == QLatin1String("activity-grouped-collapsed") ||
+                            scene == QLatin1String("activity-grouped-expanded") ||
+                            scene == QLatin1String("spaces-docked-memo") ||
                             scene == QLatin1String("wopi-office") ||
                             scene == QLatin1String("wopi-office-readonly") ||
                             scene == QLatin1String("pdf-popout") ||

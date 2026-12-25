@@ -194,6 +194,23 @@ ApplicationWindow {
                     }
                 }
 
+                // Reload PDF (invalidates local cache via Rust `reload_document_pdf_json`)
+                ClarityButton {
+                    objectName: "pdfReloadBtn"
+                    variant: "secondary"
+                    implicitHeight: 32
+                    iconSource: ClarityIcons.statusRefresh
+                    text: ClarityStrings.officeReload
+                    enabled: !win.isLoading
+                    onClicked: {
+                        if (win.docController && typeof win.docController.reloadDocument === "function") {
+                            win.docController.reloadDocument()
+                        } else if (win.docController && typeof win.docController.reloadPdf === "function") {
+                            win.docController.reloadPdf()
+                        }
+                    }
+                }
+
                 // Save PDF…
                 ClarityButton {
                     objectName: "pdfSaveBtn"
@@ -383,7 +400,13 @@ ApplicationWindow {
                             variant: "primary"
                             implicitHeight: 34
                             text: ClarityStrings.officeReload
-                            onClicked: if (win.docController) win.docController.reloadPdf()
+                            onClicked: {
+                                if (win.docController && typeof win.docController.reloadDocument === "function") {
+                                    win.docController.reloadDocument()
+                                } else if (win.docController && typeof win.docController.reloadPdf === "function") {
+                                    win.docController.reloadPdf()
+                                }
+                            }
                         }
 
                         ClarityButton {
@@ -405,6 +428,35 @@ ApplicationWindow {
                             text: ClarityStrings.officeOpenInBrowser
                             onClicked: if (win.docController) win.docController.openInBrowser()
                         }
+                    }
+                }
+
+                // Subtle save confirmation toast (`ClarityStrings.pdfSavedTo`)
+                Rectangle {
+                    objectName: "pdfSavedToast"
+                    readonly property string savedName:
+                        (win.docController && win.docController.lastSavedFilename)
+                        ? String(win.docController.lastSavedFilename) : ""
+                    visible: savedName.length > 0
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: ClarityTokens.space_s16
+                    radius: ClarityTokens.radius_capsule
+                    color: ClarityTokens.surfaceOverlay
+                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    border.color: ClarityTokens.separator
+                    implicitHeight: 30
+                    implicitWidth: savedToastTxt.implicitWidth + ClarityTokens.space_s20
+
+                    Text {
+                        id: savedToastTxt
+                        objectName: "pdfSavedToastText"
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: ClarityStrings.format(ClarityStrings.pdfSavedTo, { filename: parent.savedName })
+                        color: ClarityTokens.textPrimary
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.Medium
                     }
                 }
             }

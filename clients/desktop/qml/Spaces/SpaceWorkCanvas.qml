@@ -2,6 +2,7 @@ import QtQuick 6.8
 import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
+import Alkemio.App
 
 // Spaces Column 3 Active Work Canvas (`ADR-0018`):
 // - Zero Space homepage: when no lens is active, shows calm Continue Working & Pinned quick-launch.
@@ -37,6 +38,12 @@ Rectangle {
     readonly property int commentsCount: (roomRef && roomRef.message_count !== undefined) ? Number(roomRef.message_count) : 0
     readonly property int responseCount: (post && post.response_count !== undefined) ? Number(post.response_count) : 0
     readonly property bool hasCommentsRoom: commentsRoomId.length > 0
+    readonly property bool isMemoDoc: Boolean(doc && (!doc.doc_type || String(doc.doc_type).toLowerCase() === "memo"))
+    readonly property bool hasDockedMemo: Boolean(appController && appController.hasDockedMemo)
+    readonly property string dockedMemoId: (appController && appController.dockedMemoId) ? String(appController.dockedMemoId) : ""
+    readonly property string dockedMemoTitle: (appController && appController.dockedMemoTitle) ? String(appController.dockedMemoTitle) : ClarityStrings.docKindMemo
+    readonly property var dockedMemoCtrl: (appController && appController.dockedMemoController) ? appController.dockedMemoController : null
+    readonly property bool isCurrentMemoDocked: Boolean(isMemoDoc && doc && doc.id && dockedMemoId === String(doc.id))
 
     // Inline Poll local selection (NEVER auto-votes on click — requires explicit Submit button!)
     property var selectedPollOptionIds: []
@@ -582,6 +589,27 @@ Rectangle {
                         elide: Text.ElideRight
                     }
 
+                    // Optional Docked Memo toggle in Top Reader Bar (`Ctrl+\`)
+                    ClarityButton {
+                        objectName: "spaceHeaderDockMemoBtn"
+                        visible: root.isMemoDoc
+                        variant: root.isCurrentMemoDocked ? "tonal" : "secondary"
+                        implicitHeight: 32
+                        iconSource: ClarityIcons.docMemo
+                        text: ClarityStrings.spacesMemoDock
+                        onClicked: if (root.appController && root.doc) {
+                            if (root.isCurrentMemoDocked) {
+                                root.appController.closeDockedMemo()
+                            } else {
+                                root.appController.dockMemoInSpace(
+                                    String(root.doc.id),
+                                    root.doc.title ? String(root.doc.title) : "",
+                                    root.doc.url ? String(root.doc.url) : "",
+                                    root.commentsRoomId)
+                            }
+                        }
+                    }
+
                     // Quote in discussion
                     ClarityButton {
                         objectName: "spaceQuoteInDiscussionBtn"
@@ -632,13 +660,20 @@ Rectangle {
                 }
             }
 
-            Flickable {
+            RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                contentWidth: width
-                contentHeight: readerCol.implicitHeight + ClarityTokens.space_s32 * 2
-                boundsBehavior: Flickable.StopAtBounds
+                spacing: 0
+
+                Flickable {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumWidth: root.hasDockedMemo ? 280 : 0
+                    Layout.preferredWidth: root.hasDockedMemo ? Math.round(root.width * 0.40) : root.width
+                    clip: true
+                    contentWidth: width
+                    contentHeight: readerCol.implicitHeight + ClarityTokens.space_s32 * 2
+                    boundsBehavior: Flickable.StopAtBounds
 
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
@@ -941,73 +976,107 @@ Rectangle {
                         }
                     }
 
-                    // ---- TYPED CARD 3: DOCUMENT (Memo / Whiteboard / Collabora Office WOPI) ----
+                    // ---- TYPED CARD 3: DOCUMENT (Memo / Whiteboard / Collabora Office WOPI / PDF) ----
                     Rectangle {
                         visible: root.doc !== null
                         objectName: "spaceDocumentCard"
                         Layout.fillWidth: true
-                        implicitHeight: docRow.implicitHeight + ClarityTokens.space_s24
+                        implicitHeight: docCardCol.implicitHeight + ClarityTokens.space_s24
                         radius: ClarityTokens.radius_r10
                         color: ClarityTokens.surfaceRaised
                         border.width: Clarity.hairline(Screen.devicePixelRatio)
                         border.color: ClarityTokens.separator
+                        clip: true
 
-                        RowLayout {
-                            id: docRow
+                        ColumnLayout {
+                            id: docCardCol
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.top: parent.top
                             anchors.margins: ClarityTokens.space_s16
                             spacing: ClarityTokens.space_s12
 
-                            Rectangle {
-                                Layout.preferredWidth: 40
-                                Layout.preferredHeight: 40
-                                radius: ClarityTokens.radius_r10
-                                color: ClarityTokens.surfaceSelected
-
-                                ClarityIcon {
-                                    anchors.centerIn: parent
-                                    iconUrl: root.doc ? root.docIconForType(String(root.doc.doc_type)) : ClarityIcons.docMemo
-                                    size: 20
-                                    color: ClarityTokens.accent
-                                }
-                            }
-
-                            ColumnLayout {
+                            RowLayout {
                                 Layout.fillWidth: true
-                                spacing: 2
+                                spacing: ClarityTokens.space_s12
 
-                                Text {
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: (root.doc && root.doc.title) ? String(root.doc.title) : ""
-                                    color: ClarityTokens.textPrimary
-                                    font.pixelSize: ClarityTokens.fontSize_rowTitle
-                                    font.weight: Font.DemiBold
-                                    elide: Text.ElideRight
+                                Rectangle {
+                                    Layout.preferredWidth: 40
+                                    Layout.preferredHeight: 40
+                                    radius: ClarityTokens.radius_r10
+                                    color: ClarityTokens.surfaceSelected
+
+                                    ClarityIcon {
+                                        anchors.centerIn: parent
+                                        iconUrl: root.doc ? root.docIconForType(String(root.doc.doc_type)) : ClarityIcons.docMemo
+                                        size: 20
+                                        color: ClarityTokens.accentText
+                                    }
                                 }
 
-                                Text {
-                                    textFormat: Text.PlainText
-                                    text: root.doc ? root.docKindLabelForType(String(root.doc.doc_type)) : ""
-                                    color: ClarityTokens.textSecondary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    spacing: 2
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: (root.doc && root.doc.title) ? String(root.doc.title) : ""
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        textFormat: Text.PlainText
+                                        text: root.doc ? root.docKindLabelForType(String(root.doc.doc_type)) : ""
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                    }
                                 }
                             }
 
-                            ClarityButton {
-                                objectName: "spaceOpenDocumentBtn"
-                                variant: "primary"
-                                implicitHeight: 34
-                                text: root.doc ? root.docActionLabelForType(String(root.doc.doc_type)) : ClarityStrings.officeOpenDocument
-                                onClicked: if (root.appController && root.doc) {
-                                    root.appController.openSpaceDocument(
-                                        String(root.doc.id),
-                                        String(root.doc.doc_type),
-                                        root.doc.title ? String(root.doc.title) : "",
-                                        root.doc.url ? String(root.doc.url) : "",
-                                        root.commentsRoomId)
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                ClarityButton {
+                                    objectName: "spaceDockMemoBtn"
+                                    visible: root.isMemoDoc
+                                    variant: root.isCurrentMemoDocked ? "tonal" : "secondary"
+                                    implicitHeight: 34
+                                    iconSource: ClarityIcons.docMemo
+                                    text: ClarityStrings.spacesMemoDock
+                                    onClicked: if (root.appController && root.doc) {
+                                        if (root.isCurrentMemoDocked) {
+                                            root.appController.closeDockedMemo()
+                                        } else {
+                                            root.appController.dockMemoInSpace(
+                                                String(root.doc.id),
+                                                root.doc.title ? String(root.doc.title) : "",
+                                                root.doc.url ? String(root.doc.url) : "",
+                                                root.commentsRoomId)
+                                        }
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "spaceOpenDocumentBtn"
+                                    variant: "primary"
+                                    implicitHeight: 34
+                                    text: root.isMemoDoc
+                                          ? ClarityStrings.spacesMemoPopout
+                                          : (root.doc ? root.docActionLabelForType(String(root.doc.doc_type)) : ClarityStrings.officeOpenDocument)
+                                    onClicked: if (root.appController && root.doc) {
+                                        root.appController.openSpaceDocument(
+                                            String(root.doc.id),
+                                            String(root.doc.doc_type),
+                                            root.doc.title ? String(root.doc.title) : "",
+                                            root.doc.url ? String(root.doc.url) : "",
+                                            root.commentsRoomId)
+                                    }
                                 }
                             }
                         }
@@ -1214,6 +1283,101 @@ Rectangle {
                         }
                     }
                 }
+            }
+
+            // Optional Docked Native Yjs Memo Split View (`WP-M7-1d`, `Ctrl+\`)
+            Rectangle {
+                id: dockedMemoPane
+                objectName: "spaceDockedMemoPane"
+                visible: root.hasDockedMemo && root.dockedMemoCtrl !== null
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.minimumWidth: 380
+                Layout.preferredWidth: Math.round(root.width * 0.60)
+                color: ClarityTokens.surfaceCanvas
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 1
+                    spacing: 0
+
+                    // Compact 44 px Docked Memo Header
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 44
+                        color: ClarityTokens.surfaceSidebar
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: ClarityTokens.space_s12
+                            anchors.rightMargin: ClarityTokens.space_s8
+                            spacing: ClarityTokens.space_s8
+
+                            ClarityIcon {
+                                iconUrl: ClarityIcons.docMemo
+                                size: 16
+                                color: ClarityTokens.accent
+                            }
+
+                            Text {
+                                objectName: "spaceDockedMemoTitle"
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: root.dockedMemoTitle
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+
+                            ClarityButton {
+                                objectName: "spaceDockedMemoPopoutBtn"
+                                variant: "secondary"
+                                implicitHeight: 28
+                                iconSource: ClarityIcons.messageExternalLink
+                                text: ClarityStrings.spacesMemoPopout
+                                onClicked: if (root.appController && typeof root.appController.popOutDockedMemo === "function") {
+                                    root.appController.popOutDockedMemo()
+                                }
+                            }
+
+                            ClarityButton {
+                                objectName: "spaceDockedMemoCloseBtn"
+                                variant: "icon"
+                                iconSource: ClarityIcons.actionClose
+                                accessibleLabel: ClarityStrings.inspectorClose
+                                onClicked: if (root.appController && typeof root.appController.closeDockedMemo === "function") {
+                                    root.appController.closeDockedMemo()
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+                    }
+
+                    MemoEditorView {
+                        id: dockedMemoEditor
+                        objectName: "spaceDockedMemoEditor"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        docController: root.dockedMemoCtrl
+                    }
+                }
+            }
             }
         }
     }

@@ -902,7 +902,7 @@ Rectangle {
                                 iconUrl: root.iconForPost(modelData)
                                 size: 16
                                 color: selected
-                                       ? (ClarityTokens.dark ? "#5CE1F5" : "#085968")
+                                       ? ClarityTokens.accentText
                                        : ClarityTokens.textSecondary
                             }
 
