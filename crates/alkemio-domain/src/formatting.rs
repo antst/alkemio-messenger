@@ -3135,20 +3135,20 @@ fn parse_matrix_html_blocks_inner(
                         in_list_item = false;
                     }
                 }
-                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    if !in_pre && active_link.is_none() {
-                        flush_spoiler(&mut cur_spans, &mut spoiler_buf);
-                        flush_style(&mut cur_spans, &mut active_style);
-                        style_stack.clear();
-                        outer_style_depths = [0; 4];
-                        flush_current(
-                            &mut blocks,
-                            &mut cur_spans,
-                            in_blockquote,
-                            &mut active_list,
-                            in_list_item,
-                        );
-                    }
+                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    if !in_pre && active_link.is_none() =>
+                {
+                    flush_spoiler(&mut cur_spans, &mut spoiler_buf);
+                    flush_style(&mut cur_spans, &mut active_style);
+                    style_stack.clear();
+                    outer_style_depths = [0; 4];
+                    flush_current(
+                        &mut blocks,
+                        &mut cur_spans,
+                        in_blockquote,
+                        &mut active_list,
+                        in_list_item,
+                    );
                 }
                 _ => {}
             }

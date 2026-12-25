@@ -9460,8 +9460,8 @@ async fn reconcile_single_room(
         .dirty_targets
         .iter()
         .map(|(id, _)| *id)
-        .chain(backfill_targets.into_iter())
-        .chain(backfill_edit_targets.into_iter())
+        .chain(backfill_targets)
+        .chain(backfill_edit_targets)
     {
         if queued_or_seen.insert(tid) {
             queue.push_back(tid);
@@ -11461,10 +11461,7 @@ pub fn is_incoming_call_active_in_room(call: &IncomingCall, room: &RoomSummary) 
         {
             return false;
         }
-        if !call.call_id.is_empty() && m.call_id != call.call_id {
-            return false;
-        }
-        true
+        call.call_id.is_empty() || m.call_id == call.call_id
     })
 }
 
@@ -13888,7 +13885,7 @@ mod tests {
             release: release.clone(),
         }));
         // Poll `rx.recv()` once with our blocking waker so it registers in Tokio's waiter list.
-        let mut recv_fut = Box::pin(rx.recv());
+        let mut recv_fut = std::pin::pin!(rx.recv());
         let mut cx = Context::from_waker(&waker);
         assert!(recv_fut.as_mut().poll(&mut cx).is_pending());
 
@@ -14128,7 +14125,7 @@ mod tests {
             entered: entered.clone(),
             release: release.clone(),
         }));
-        let mut recv_fut = Box::pin(rx_blocked.recv());
+        let mut recv_fut = std::pin::pin!(rx_blocked.recv());
         let mut cx = Context::from_waker(&waker);
         assert!(recv_fut.as_mut().poll(&mut cx).is_pending());
 
@@ -15083,6 +15080,7 @@ mod tests {
             bus: CoreEventBus,
             dropped: Arc<AtomicUsize>,
         }
+        #[allow(clippy::manual_noop_waker)]
         impl Wake for ReentrantDropWaker {
             fn wake(self: Arc<Self>) {}
         }

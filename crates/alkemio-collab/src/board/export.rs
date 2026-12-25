@@ -487,7 +487,7 @@ impl Pdf {
         let height = pixels.height;
         let mut rgb = Vec::with_capacity(pixels.rgba.len() / 4 * 3);
         let mut alpha = Vec::with_capacity(pixels.rgba.len() / 4);
-        for pixel in pixels.rgba.chunks_exact(4) {
+        for pixel in pixels.rgba.as_chunks::<4>().0 {
             rgb.extend_from_slice(&pixel[..3]);
             alpha.push(pixel[3]);
         }

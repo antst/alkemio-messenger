@@ -112,7 +112,7 @@ impl SimpleCookieJar {
             .collect();
 
         // Longer paths have higher precedence per RFC 6265 §5.4.
-        matched.sort_by(|a, b| b.2.cmp(&a.2));
+        matched.sort_by_key(|a| std::cmp::Reverse(a.2));
 
         if matched.is_empty() {
             None

@@ -857,7 +857,7 @@ async fn logout_provider_cancel_during_adopt_inflight_preserves_rotated_token() 
     // `adopt_inflight_if_present()` and suspends on `wait_raw_refresh(rx)` -> Poll::Pending,
     // then DROP the future to cancel it mid-handoff!
     {
-        let mut fut = Box::pin(logout_provider.access_token());
+        let mut fut = std::pin::pin!(logout_provider.access_token());
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         assert!(

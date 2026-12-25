@@ -1267,20 +1267,18 @@ impl CallMediaEngine {
                 let mut has_screen_share = false;
                 for pub_track in remote.track_publications().values() {
                     match pub_track.source() {
-                        TrackSource::Microphone => {
-                            if !pub_track.is_muted() {
-                                is_muted = false;
-                            }
+                        TrackSource::Microphone if !pub_track.is_muted() => {
+                            is_muted = false;
                         }
-                        TrackSource::Camera => {
-                            if pub_track.track().is_some() && !pub_track.is_muted() {
-                                has_camera = true;
-                            }
+                        TrackSource::Camera
+                            if pub_track.track().is_some() && !pub_track.is_muted() =>
+                        {
+                            has_camera = true;
                         }
-                        TrackSource::Screenshare => {
-                            if pub_track.track().is_some() && !pub_track.is_muted() {
-                                has_screen_share = true;
-                            }
+                        TrackSource::Screenshare
+                            if pub_track.track().is_some() && !pub_track.is_muted() =>
+                        {
+                            has_screen_share = true;
                         }
                         _ => {}
                     }

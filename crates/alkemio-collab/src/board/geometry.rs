@@ -31,7 +31,7 @@ pub(super) fn color(s: &str) -> Option<Color> {
             }
         }
         6 | 8 => {
-            for (out, pair) in result.iter_mut().zip(hex.chunks_exact(2)) {
+            for (out, pair) in result.iter_mut().zip(hex.as_chunks::<2>().0) {
                 *out = nibble(pair[0])? * 16 + nibble(pair[1])?;
             }
         }
@@ -600,13 +600,13 @@ pub(super) fn bounds(rect: BoardRect, angle: f64, ops: &[Op]) -> BoardRect {
         match op {
             Op::Move(p) | Op::Line(p) => add_point(*p),
             Op::Quad(p) => {
-                for p in p.chunks_exact(2) {
-                    add_point([p[0], p[1]]);
+                for p in p.as_chunks::<2>().0 {
+                    add_point(*p);
                 }
             }
             Op::Cubic(p) => {
-                for p in p.chunks_exact(2) {
-                    add_point([p[0], p[1]]);
+                for p in p.as_chunks::<2>().0 {
+                    add_point(*p);
                 }
             }
             Op::Stroke { width, .. } => padding = padding.max(width / 2.0),
