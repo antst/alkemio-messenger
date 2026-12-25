@@ -42,6 +42,8 @@ import uniffi.alkemio_ffi.FfiActorCapabilities
 import uniffi.alkemio_ffi.FfiActorKind
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
+import uniffi.alkemio_ffi.FfiAlkemioSearchBucket
+import uniffi.alkemio_ffi.FfiAlkemioSearchHit
 import uniffi.alkemio_ffi.FfiAppBadgeMode
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiAppearancePreference
@@ -54,6 +56,8 @@ import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiContinueWorkingItem
 import uniffi.alkemio_ffi.FfiEventContentView
+import uniffi.alkemio_ffi.FfiForumCategoryView
+import uniffi.alkemio_ffi.FfiForumView
 import uniffi.alkemio_ffi.FfiInlineSpan
 import uniffi.alkemio_ffi.FfiInvitationAction
 import uniffi.alkemio_ffi.FfiJoiningSpacePreview
@@ -69,6 +73,8 @@ import uniffi.alkemio_ffi.FfiPollOptionItem
 import uniffi.alkemio_ffi.FfiPollStatus
 import uniffi.alkemio_ffi.FfiPostCan
 import uniffi.alkemio_ffi.FfiPostContentKind
+import uniffi.alkemio_ffi.FfiPostDraftKind
+import uniffi.alkemio_ffi.FfiPostDraftPublishState
 import uniffi.alkemio_ffi.FfiPostItem
 import uniffi.alkemio_ffi.FfiPostRoomRef
 import uniffi.alkemio_ffi.FfiPostStatus
@@ -79,6 +85,8 @@ import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRichBlock
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiSpaceActorSummary
+import uniffi.alkemio_ffi.FfiSpaceApplicationForm
+import uniffi.alkemio_ffi.FfiSpaceApplicationQuestion
 import uniffi.alkemio_ffi.FfiSpaceAudience
 import uniffi.alkemio_ffi.FfiSpaceCan
 import uniffi.alkemio_ffi.FfiSpaceDetail
@@ -87,6 +95,7 @@ import uniffi.alkemio_ffi.FfiSpaceKind
 import uniffi.alkemio_ffi.FfiSpaceMemberItem
 import uniffi.alkemio_ffi.FfiSpaceMembershipStatus
 import uniffi.alkemio_ffi.FfiSpaceMembershipSummary
+import uniffi.alkemio_ffi.FfiSpacePostDraft
 import uniffi.alkemio_ffi.FfiSpaceStage
 import uniffi.alkemio_ffi.FfiSpaceStatus
 import uniffi.alkemio_ffi.FfiSpaceSummary
@@ -1620,6 +1629,12 @@ object DemoFixtureFactory {
             "phone-space-review-comments",
             "phone-space-review-comments-peek",
             "phone-space-review-comments-full",
+            "phone-space-composer",
+            "phone-space-drafts",
+            "phone-space-post-reactions",
+            "phone-space-search",
+            "phone-space-apply",
+            "phone-forum",
             -> MobileRootTab.Spaces
             "phone-activity",
             "phone-activity-detail-space",
@@ -1644,7 +1659,13 @@ object DemoFixtureFactory {
             scene == "tablet-space-poll-selected" ||
             scene == "tablet-space-outline" ||
             scene == "tablet-space-review-comments" ||
-            scene == "tablet-space-docked-memo"
+            scene == "tablet-space-docked-memo" ||
+            scene == "tablet-space-composer" ||
+            scene == "tablet-space-drafts" ||
+            scene == "tablet-space-post-reactions" ||
+            scene == "tablet-space-search" ||
+            scene == "tablet-space-apply" ||
+            scene == "tablet-forum"
         val selectedNotifId = when (scene) {
             "tablet-activity-detail-memo" -> DEMO_NOTIF_1_ID
             "tablet-activity-briefing" -> DEMO_NOTIF_POLL_1_ID
@@ -1670,6 +1691,16 @@ object DemoFixtureFactory {
             "phone-space-review-comments-full",
             "tablet-space-review-comments",
             "tablet-space-docked-memo",
+            "phone-space-composer",
+            "tablet-space-composer",
+            "phone-space-drafts",
+            "tablet-space-drafts",
+            "phone-space-post-reactions",
+            "tablet-space-post-reactions",
+            "phone-space-search",
+            "tablet-space-search",
+            "phone-space-apply",
+            "tablet-space-apply",
             -> "space-climate-lab"
             else -> null
         }
@@ -1682,12 +1713,15 @@ object DemoFixtureFactory {
             "phone-space-review-comments-full",
             "tablet-space-review-comments",
             "tablet-space-lens",
+            "phone-space-post-reactions",
+            "tablet-space-post-reactions",
             -> activeSpacePosts.firstOrNull { it.id == DEMO_POST_CALLOUT_1_ID }
             "phone-space-poll-selected",
             "tablet-space-poll-selected",
             -> activeSpacePosts.firstOrNull { it.id == DEMO_POST_POLL_1_ID }
             "tablet-space-docked-memo",
             -> activeSpacePosts.firstOrNull { it.id == "post-doc-memo-1" }
+            "tablet-forum" -> platformForum().categories.firstOrNull()?.posts?.firstOrNull()
             else -> null
         }
         val reviewPost = if (scene == "phone-space-review-comments" ||
@@ -1726,6 +1760,21 @@ object DemoFixtureFactory {
                 canSend = true,
                 canReact = true,
                 ownerTag = "response",
+            )
+            "tablet-space-post-reactions",
+            "tablet-forum",
+            -> ActiveDiscussionState(
+                slot = ROOM_INTEREST_SLOT_MAIN,
+                roomId = "room-post-comments",
+                kind = FfiRoomKind.COMMENTS,
+                title = activeSpacePost?.title ?: "Municipal Mobility Proposals",
+                isConnecting = false,
+                timeline = discussionTimeline("room-post-comments"),
+                highlightedMessageId = null,
+                composerText = "",
+                canSend = true,
+                canReact = true,
+                ownerTag = "post",
             )
             "tablet-space-docked-memo",
             -> ActiveDiscussionState(
@@ -2031,10 +2080,72 @@ object DemoFixtureFactory {
             spacePosts = activeSpacePosts,
             showSpaceOutlineSheet = scene == "phone-space-outline" || scene == "tablet-space-outline",
             activeSpacePost = activeSpacePost,
+            spaceReturnTarget = if (scene == "tablet-space-post-reactions") {
+                SpaceReturnTarget(title = "Climate Lab", spaceId = "space-climate-lab")
+            } else {
+                null
+            },
             reviewModeActive = reviewPost != null,
             reviewModeResponses = activeSpacePost?.let { postResponses(it.id) } ?: emptyList(),
             pollDraftSelections = pollDrafts,
             activeDiscussion = demoDiscussion,
+            spacePostDrafts = if (scene == "phone-space-drafts" || scene == "tablet-space-drafts" || scene == "phone-space-composer" || scene == "tablet-space-composer") {
+                samplePostDrafts()
+            } else {
+                emptyList()
+            },
+            postComposer = if (scene == "phone-space-composer" || scene == "tablet-space-composer") {
+                PostComposerState(
+                    mode = PostComposerMode.CREATE_POST,
+                    draftId = "draft-1",
+                    spaceId = "space-climate-lab",
+                    parentId = "space-climate-lab",
+                    parentTitle = "Climate Lab",
+                    stageId = "stage-2",
+                    kind = FfiPostDraftKind.TEXT,
+                    title = "Q3 Substation Capacity Roadmap",
+                    tagline = "Joint depot load-sharing proposal across partner municipalities.",
+                    description = "Summarise peak off-peak tariff alignment before next week's partner vote.",
+                    publishState = FfiPostDraftPublishState.FAILED,
+                    lastError = "Network timeout while publishing — review and tap Retry publish.",
+                    draftSavedNotice = true,
+                )
+            } else {
+                null
+            },
+            watchedRoomIds = if (scene == "tablet-space-post-reactions" || scene == "tablet-forum") {
+                setOf("room-post-comments")
+            } else {
+                emptySet()
+            },
+            alkemioSearch = if (scene == "phone-space-search" || scene == "tablet-space-search") {
+                AlkemioSearchState(
+                    visible = true,
+                    queryText = "depot",
+                    scope = AlkemioSearchScope.SPACE,
+                    selectedCategory = null,
+                    buckets = searchResults("depot", "space-climate-lab", null),
+                    hasSearched = true,
+                )
+            } else {
+                AlkemioSearchState()
+            },
+            spaceApplicationDialog = if (scene == "phone-space-apply" || scene == "tablet-space-apply") {
+                SpaceApplicationDialogState(
+                    spaceId = "space-open-energy",
+                    spaceTitle = "Open Energy Transition",
+                    form = sampleApplicationForm(),
+                    answersByQuestion = mapOf(
+                        sampleApplicationForm().questions[0].question to "Lead transit electrification planner for Rotterdam.",
+                        sampleApplicationForm().questions[1].question to "Co-authoring open depot telemetry schemas.",
+                    ),
+                )
+            } else {
+                null
+            },
+            platformForum = platformForum(),
+            showPlatformForum = scene == "phone-forum" || scene == "tablet-forum",
+            activeForumCategoryId = platformForum().categories.firstOrNull()?.id,
             showPhoneDiscussionSheet = scene == "phone-space-review-comments" ||
                 scene == "phone-space-review-comments-peek" ||
                 scene == "phone-space-review-comments-full" ||
@@ -2250,7 +2361,277 @@ object DemoFixtureFactory {
                 invite = true,
                 readActivity = true,
                 join = spaceId == "space-open-energy",
-                apply = false,
+                apply = spaceId != "space-climate-lab",
+            ),
+            applicationForm = sampleApplicationForm(),
+        )
+    }
+
+    fun sampleApplicationForm(): FfiSpaceApplicationForm = FfiSpaceApplicationForm(
+        messageMaxLength = 1000u,
+        description = "Tell the Space leads about your municipal work and how you'd like to contribute.",
+        questions = listOf(
+            FfiSpaceApplicationQuestion(
+                question = "What city or working group are you representing?",
+                required = true,
+                maxLength = 240u,
+                sortOrder = 1.0,
+                explanation = "Helps leads connect you with the right stage working group.",
+            ),
+            FfiSpaceApplicationQuestion(
+                question = "Which pilot deliverables do you plan to contribute to?",
+                required = false,
+                maxLength = 400u,
+                sortOrder = 2.0,
+                explanation = "Optional summary of your focus areas or shared datasets.",
+            ),
+        ),
+    )
+
+    fun samplePostDrafts(): List<FfiSpacePostDraft> = listOf(
+        FfiSpacePostDraft(
+            id = "draft-1",
+            spaceId = "space-climate-lab",
+            parentId = "space-climate-lab",
+            parentIsPost = false,
+            stageId = "stage-2",
+            kind = FfiPostDraftKind.TEXT,
+            title = "Q3 Substation Capacity Roadmap",
+            tagline = "Joint depot load-sharing proposal across partner municipalities.",
+            description = "Summarise peak off-peak tariff alignment before next week's partner vote.",
+            linkUrl = null,
+            initialMarkdown = null,
+            tags = listOf("Grid", "Q3"),
+            commentsEnabled = true,
+            publishImmediately = true,
+            notifyMembers = true,
+            publishState = FfiPostDraftPublishState.FAILED,
+            lastError = "Network timeout while publishing — review and tap Retry publish.",
+            createdAtMs = BASE_TS_MS - 900_000L,
+            updatedAtMs = BASE_TS_MS - 300_000L,
+        ),
+        FfiSpacePostDraft(
+            id = "draft-2",
+            spaceId = "space-climate-lab",
+            parentId = "space-climate-lab",
+            parentIsPost = false,
+            stageId = "stage-2",
+            kind = FfiPostDraftKind.MEMO,
+            title = "Ghent Depot Tariff Annex",
+            tagline = "Draft collaborative memo for off-peak bus charging benchmarks.",
+            description = null,
+            linkUrl = null,
+            initialMarkdown = "# Ghent Depot Tariff Annex\nDraft notes for Stage 2 review.",
+            tags = listOf("Memo"),
+            commentsEnabled = true,
+            publishImmediately = true,
+            notifyMembers = false,
+            publishState = FfiPostDraftPublishState.DRAFT,
+            lastError = null,
+            createdAtMs = BASE_TS_MS - 1_800_000L,
+            updatedAtMs = BASE_TS_MS - 600_000L,
+        ),
+    )
+
+    fun searchResults(
+        query: String,
+        scopeSpaceId: String?,
+        category: String?,
+    ): List<FfiAlkemioSearchBucket> {
+        val q = query.trim().lowercase()
+        val framingHits = listOf(
+            FfiAlkemioSearchHit(
+                id = DEMO_POST_CALLOUT_1_ID,
+                entityType = "CALLOUT",
+                title = "Municipal Mobility Proposals",
+                snippet = "Depot charging corridors and protected commuter cycle lanes for Q2.",
+                url = "https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals",
+                scoreMillis = 960u,
+                matchedFields = listOf("title", "description"),
+                spaceId = "space-climate-lab",
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                parentPostTitle = null,
+                documentKind = null,
+                roomId = "room-post-comments",
+            ),
+            FfiAlkemioSearchHit(
+                id = "post-grid-criteria-1",
+                entityType = "POST",
+                title = "Depot Grid-Interconnect Criteria",
+                snippet = "Technical checklist for substation capacity and off-peak tariff alignment.",
+                url = "https://example.org/spaces/climate-lab/posts/depot-grid-interconnect-criteria",
+                scoreMillis = 910u,
+                matchedFields = listOf("title", "tagline"),
+                spaceId = "space-climate-lab",
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                parentPostTitle = null,
+                documentKind = null,
+                roomId = "room-post-comments",
+            ),
+        )
+        val docHits = listOf(
+            FfiAlkemioSearchHit(
+                id = "doc-memo-policy",
+                entityType = "MEMO",
+                title = "Climate Lab Policy Sprint",
+                snippet = "Depot tariff alignment and shared municipal telemetry schema v1.4.",
+                url = "https://example.org/climate-lab/collaboration/policy-sprint",
+                scoreMillis = 880u,
+                matchedFields = listOf("title", "body"),
+                spaceId = "space-climate-lab",
+                spaceTitle = "Climate Lab",
+                parentPostId = "post-doc-memo-1",
+                parentPostTitle = "Climate Lab Policy Sprint",
+                documentKind = DocumentKind.MEMO,
+                roomId = "room-doc-discussion",
+            ),
+            FfiAlkemioSearchHit(
+                id = "doc-office-budget",
+                entityType = "COLLABORA_DOCUMENT",
+                title = "Q2 Regional Impact Budget.xlsx",
+                snippet = "Municipal depot co-financing allocations across 18 transit corridors.",
+                url = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+                scoreMillis = 840u,
+                matchedFields = listOf("title"),
+                spaceId = "space-climate-lab",
+                spaceTitle = "Climate Lab",
+                parentPostId = DEMO_POST_DOC_OFFICE_1_ID,
+                parentPostTitle = "Q2 Regional Impact Budget",
+                documentKind = DocumentKind.OFFICE_SHEET,
+                roomId = "room-doc-discussion",
+            ),
+        )
+        val spaceHits = listOf(
+            FfiAlkemioSearchHit(
+                id = "space-open-energy",
+                entityType = "SPACE",
+                title = "Open Energy Transition",
+                snippet = "Shared grid models, tariff research, and community microgrid kits.",
+                url = "https://example.org/spaces/open-energy",
+                scoreMillis = 790u,
+                matchedFields = listOf("title", "tagline"),
+                spaceId = "space-open-energy",
+                spaceTitle = "Open Energy Transition",
+                parentPostId = null,
+                parentPostTitle = null,
+                documentKind = null,
+                roomId = null,
+            ),
+        )
+        val rawBuckets = listOf(
+            FfiAlkemioSearchBucket("FRAMINGS", framingHits.size.toUInt(), null, framingHits),
+            FfiAlkemioSearchBucket("COLLABORATION_TOOLS", docHits.size.toUInt(), "cursor-docs-2", docHits),
+            FfiAlkemioSearchBucket("SPACES", spaceHits.size.toUInt(), null, spaceHits),
+        )
+        return rawBuckets.mapNotNull { bucket ->
+            if (category != null && !bucket.category.equals(category, ignoreCase = true)) return@mapNotNull null
+            val matched = bucket.hits.filter { hit ->
+                (scopeSpaceId == null || hit.spaceId == scopeSpaceId) &&
+                    (q.isEmpty() || hit.title.lowercase().contains(q) || (hit.snippet?.lowercase()?.contains(q) == true))
+            }
+            if (matched.isEmpty()) null else bucket.copy(total = matched.size.toUInt(), hits = matched)
+        }
+    }
+
+    fun platformForum(): FfiForumView {
+        val lead = FfiSpaceActorSummary("actor-marcus", "Marcus Chen", "marcus", "USER", null, "MC", 1u)
+        val sofia = FfiSpaceActorSummary("actor-sofia", "Sofia Lind", "sofia", "USER", null, "SL", 4u)
+        val forumCan = FfiPostCan(true, true, false, false, false, true, true, false, true)
+        return FfiForumView(
+            id = "forum-platform-1",
+            canRead = true,
+            categories = listOf(
+                FfiForumCategoryView(
+                    id = "forum-cat-general",
+                    handle = "general",
+                    title = "General Discussions",
+                    archived = false,
+                    canCreatePost = true,
+                    posts = listOf(
+                        FfiPostItem(
+                            id = "forum-post-1",
+                            spaceId = "forum-platform-1",
+                            spaceTitle = "Forum",
+                            parentPostId = null,
+                            stageId = null,
+                            stageName = null,
+                            handle = "welcome-partner-cities",
+                            url = "https://example.org/forum/welcome-partner-cities",
+                            title = "Q2 Cross-City Partner Synthesis Priorities",
+                            tagline = "Share topics for the open cross-hub quarterly exchange.",
+                            description = "Drop your city's top two decarbonisation coordination questions so leads can structure next Thursday's open synthesis call.",
+                            tags = listOf("Forum", "Q2"),
+                            sortOrder = 1,
+                            status = FfiPostStatus.PUBLISHED,
+                            contentKind = FfiPostContentKind.TEXT,
+                            responseKind = null,
+                            responseCount = 0u,
+                            commentsEnabled = true,
+                            author = lead,
+                            createdAtMs = BASE_TS_MS - 14_400_000L,
+                            updatedAtMs = BASE_TS_MS - 3_600_000L,
+                            reactionTotal = 5u,
+                            myReactionEmoji = "👍",
+                            room = FfiPostRoomRef("room-post-comments", FfiRoomKind.COMMENTS, 2u, BASE_TS_MS - 1_200_000L, true, true),
+                            can = forumCan,
+                            document = null,
+                            poll = null,
+                            event = null,
+                            link = null,
+                            gallery = emptyList(),
+                            curatedContributors = emptyList(),
+                            curatedSpaces = emptyList(),
+                            reactionEmojis = listOf("👍", "💡"),
+                            allowedReactionEmojis = listOf("👍", "❤️", "🎉", "💡", "👏"),
+                        ),
+                        FfiPostItem(
+                            id = "forum-post-2",
+                            spaceId = "forum-platform-1",
+                            spaceTitle = "Forum",
+                            parentPostId = null,
+                            stageId = null,
+                            stageName = null,
+                            handle = "open-telemetry-schema-v1-4",
+                            url = "https://example.org/forum/open-telemetry-schema-v1-4",
+                            title = "Open Telemetry Schema v1.4 Adoption Notes",
+                            tagline = "Feedback from Rotterdam, Utrecht, and Ghent depot deployments.",
+                            description = "All three pilot cities have validated the EUPL-1.2 JSON schema for off-peak bus depot load reporting.",
+                            tags = listOf("Telemetry"),
+                            sortOrder = 2,
+                            status = FfiPostStatus.PUBLISHED,
+                            contentKind = FfiPostContentKind.TEXT,
+                            responseKind = null,
+                            responseCount = 0u,
+                            commentsEnabled = true,
+                            author = sofia,
+                            createdAtMs = BASE_TS_MS - 28_800_000L,
+                            updatedAtMs = BASE_TS_MS - 7_200_000L,
+                            reactionTotal = 3u,
+                            myReactionEmoji = null,
+                            room = FfiPostRoomRef("room-doc-discussion", FfiRoomKind.COMMENTS, 2u, BASE_TS_MS - 2_400_000L, true, true),
+                            can = forumCan,
+                            document = null,
+                            poll = null,
+                            event = null,
+                            link = null,
+                            gallery = emptyList(),
+                            curatedContributors = emptyList(),
+                            curatedSpaces = emptyList(),
+                            reactionEmojis = listOf("🎉"),
+                            allowedReactionEmojis = listOf("👍", "❤️", "🎉", "💡", "👏"),
+                        ),
+                    ),
+                ),
+                FfiForumCategoryView(
+                    id = "forum-cat-standards",
+                    handle = "transit-standards",
+                    title = "Transit Standards",
+                    archived = false,
+                    canCreatePost = true,
+                    posts = emptyList(),
+                ),
             ),
         )
     }
@@ -2276,13 +2657,14 @@ object DemoFixtureFactory {
         )
         val defaultCan = FfiPostCan(
             read = true,
-            update = false,
-            delete = false,
+            update = true,
+            delete = true,
             respond = true,
             readAllResponses = true,
             comment = true,
             react = true,
             vote = true,
+            publish = true,
         )
         return listOf(
             FfiPostItem(
@@ -2363,7 +2745,7 @@ object DemoFixtureFactory {
                 createdAtMs = BASE_TS_MS - 14_400_000L,
                 updatedAtMs = BASE_TS_MS - 3_600_000L,
                 reactionTotal = 9u,
-                myReactionEmoji = null,
+                myReactionEmoji = "👍",
                 room = FfiPostRoomRef(
                     id = "room-post-comments",
                     kind = FfiRoomKind.COMMENTS,
@@ -2380,6 +2762,9 @@ object DemoFixtureFactory {
                 gallery = emptyList(),
                 curatedContributors = emptyList(),
                 curatedSpaces = emptyList(),
+                reactionEmojis = listOf("👍", "💡"),
+                allowedReactionEmojis = listOf("👍", "❤️", "🎉", "💡", "👏"),
+                availableEvents = listOf("archive"),
             ),
             FfiPostItem(
                 id = DEMO_POST_DOC_OFFICE_1_ID,

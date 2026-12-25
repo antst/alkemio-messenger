@@ -61,6 +61,8 @@ fun SpacesSwitcherScreen(
     onSelectSpace: (String) -> Unit,
     onTogglePinSpace: (String) -> Unit,
     onOpenContinueWorking: (FfiContinueWorkingItem) -> Unit,
+    onOpenSearch: () -> Unit = {},
+    onOpenForum: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -96,6 +98,20 @@ fun SpacesSwitcherScreen(
                     modifier = Modifier.size(16.dp),
                     strokeWidth = 2.dp,
                     color = colors.accent,
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenSearch)
+                    .semantics { contentDescription = ClarityStrings.inspectorSearch },
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.ActionSearch,
+                    size = 18.dp,
+                    tint = colors.textSecondary,
                 )
             }
         }
@@ -169,6 +185,60 @@ fun SpacesSwitcherScreen(
                             )
                         }
                         item(key = "spacer-after-cw") { Spacer(Modifier.height(6.dp)) }
+                    }
+
+                    // Quiet Platform Forum entry when readable (`getPlatformForum`, WP-M7-2b)
+                    val forum = uiState.platformForum?.takeIf { it.canRead }
+                    if (forum != null) {
+                        item(key = "section-forum-entry") {
+                            val shape = RoundedCornerShape(ClarityRadius.r10.dp)
+                            val activeCats = forum.categories.count { !it.archived }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(colors.surfaceRaised)
+                                    .border(1.dp, colors.separator, shape)
+                                    .clickable(onClick = onOpenForum)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                                        .background(colors.surfaceSelected),
+                                ) {
+                                    ClarityIconView(
+                                        icon = ClarityIcon.SpacesDiscussion,
+                                        size = 18.dp,
+                                        tint = colors.accentText,
+                                    )
+                                }
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = ClarityStrings.spacesForumTitle,
+                                        style = type.rowTitle,
+                                        color = colors.textPrimary,
+                                    )
+                                    Text(
+                                        text = "$activeCats ${if (activeCats == 1) "category" else "categories"}",
+                                        style = type.caption,
+                                        color = colors.textSecondary,
+                                    )
+                                }
+                                ClarityIconView(
+                                    icon = ClarityIcon.ActionChevronRight,
+                                    size = 16.dp,
+                                    tint = colors.textTertiary,
+                                )
+                            }
+                        }
                     }
 
                     // Section 2: Pinned Spaces (local lens pins)
@@ -302,13 +372,30 @@ private fun ContinueWorkingRow(
             verticalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier.weight(1f),
         ) {
-            Text(
-                text = item.title,
-                style = type.rowTitle,
-                color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = item.title,
+                    style = type.rowTitle,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (item.isLocalDraft) {
+                    Text(
+                        text = ClarityStrings.spacesDraftBadge,
+                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.accentText,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surfaceSelected)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
             val subtitle = buildList {
                 add(kindLabel)
                 item.spaceTitle?.takeIf { it.isNotBlank() && it != item.title }?.let { add(it) }

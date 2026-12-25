@@ -822,17 +822,17 @@ private fun BriefingGroupOrRow(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                // Up to 3 gently overlapped avatars (+ `+N` chip) with primary on top so monograms never clip
+                // Up to 3 compact overlapped avatars (+ `+N` chip) with primary on top so monograms stay crisp & titles get wider space
                 Box {
                     val distinctItems = groupView.items.distinctBy { it.actorName ?: it.id }
                     val shown = distinctItems.take(3)
                     val extra = (distinctItems.size - 3).coerceAtLeast(0)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy((-4).dp),
+                        horizontalArrangement = Arrangement.spacedBy((-5).dp),
                     ) {
                         shown.forEachIndexed { idx, member ->
                             Box(
@@ -844,7 +844,7 @@ private fun BriefingGroupOrRow(
                                 ClarityAvatar(
                                     monogram = member.actorAvatarMonogram,
                                     colorIndex = member.actorAvatarColorIndex,
-                                    size = 26.dp,
+                                    size = 24.dp,
                                     localImagePath = member.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                                     presenceBorderColor = cardBg,
                                 )
@@ -854,7 +854,7 @@ private fun BriefingGroupOrRow(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(26.dp)
+                                    .size(24.dp)
                                     .clip(CircleShape)
                                     .background(colors.surfaceRaised)
                                     .border(1.5.dp, cardBg, CircleShape),
@@ -906,12 +906,11 @@ private fun BriefingGroupOrRow(
                                 modifier = Modifier.weight(1f, fill = false),
                             )
                             if (group.unreadCount > 0u) {
-                                val countSuffix = ClarityStrings.activityGroupNewCount
-                                    .substringAfter("{title}", " · {count} new")
+                                val countSuffix = " · " + ClarityStrings.activityGroupNewSuffix
                                     .replace("{count}", group.unreadCount.toString())
                                 Text(
                                     text = countSuffix,
-                                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
                                     color = colors.accentText,
                                     maxLines = 1,
                                 )

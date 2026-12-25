@@ -25,6 +25,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -432,5 +433,30 @@ class AdaptiveShellUiTest {
             "Typed characters must land in Activity search field",
             store.uiState.value.activitySearchQuery.contains("jkM"),
         )
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
+    fun wpM72bComposerReactionsWatchApplySearchAndForumRenderCleanly() {
+        val composerStore = createDemoStore("tablet-space-composer")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = composerStore, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(ClarityStrings.spacesNewPost).assertIsDisplayed()
+        composeRule.onAllNodesWithText(ClarityStrings.spacesDraftRetryPublish).onFirst().assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
+    fun wpM72bPostReactionsWatchAndWriteCommentPlaceholderRenderCleanly() {
+        val store = createDemoStore("tablet-space-post-reactions")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(ClarityStrings.spacesRoomWatching).assertIsDisplayed()
+        composeRule.onNodeWithText(ClarityStrings.spacesWriteCommentPlaceholder).assertIsDisplayed()
+        composeRule.onNodeWithText(ClarityStrings.spacesAddResponse).assertIsDisplayed()
     }
 }

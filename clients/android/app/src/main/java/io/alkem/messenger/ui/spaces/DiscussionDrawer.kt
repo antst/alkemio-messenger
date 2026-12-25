@@ -215,6 +215,9 @@ fun PhoneDiscussionBottomSheet(
     initialDetentIndex: Int = 1,
     detentIndexOverride: Int? = null,
     onDetentIndexChanged: ((Int) -> Unit)? = null,
+    isWatched: Boolean? = null,
+    isTogglingWatch: Boolean = false,
+    onToggleWatch: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
@@ -304,6 +307,9 @@ fun PhoneDiscussionBottomSheet(
             mediaPathCache = mediaPathCache,
             showHeader = true,
             showCloseButton = true,
+            isWatched = isWatched,
+            isTogglingWatch = isTogglingWatch,
+            onToggleWatch = onToggleWatch,
             onClose = onDismiss,
             onOpenLink = onOpenLink,
             onComposerTextChanged = onComposerTextChanged,
@@ -339,6 +345,9 @@ fun DiscussionPanel(
     mediaPathCache: Map<String, String>,
     showHeader: Boolean = true,
     showCloseButton: Boolean = true,
+    isWatched: Boolean? = null,
+    isTogglingWatch: Boolean = false,
+    onToggleWatch: (() -> Unit)? = null,
     onClose: () -> Unit,
     onOpenLink: (String) -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
@@ -403,6 +412,46 @@ fun DiscussionPanel(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                if (onToggleWatch != null && isWatched != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(enabled = !isTogglingWatch, onClick = onToggleWatch)
+                            .semantics {
+                                contentDescription = if (isWatched) {
+                                    ClarityStrings.spacesRoomWatching
+                                } else {
+                                    ClarityStrings.spacesRoomWatch
+                                }
+                            },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (isWatched) colors.surfaceSelected else colors.surfaceCanvas)
+                                .border(
+                                    1.dp,
+                                    if (isWatched) colors.accent else colors.separator,
+                                    CircleShape,
+                                )
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            ClarityIconView(
+                                icon = ClarityIcon.NavActivity,
+                                size = 13.dp,
+                                tint = if (isWatched) colors.accentText else colors.textSecondary,
+                            )
+                            Text(
+                                text = if (isWatched) ClarityStrings.spacesRoomWatching else ClarityStrings.spacesRoomWatch,
+                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (isWatched) colors.accentText else colors.textSecondary,
+                            )
+                        }
+                    }
                 }
                 if (showCloseButton) {
                     Box(
@@ -577,7 +626,7 @@ fun DiscussionPanel(
                         onValueChange = onComposerTextChanged,
                         placeholder = {
                             Text(
-                                text = ClarityStrings.spacesComments,
+                                text = ClarityStrings.spacesWriteCommentPlaceholder,
                                 style = type.bodySmall,
                                 color = colors.textSecondary,
                             )
