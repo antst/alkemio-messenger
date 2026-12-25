@@ -326,6 +326,48 @@ pub struct PollContentView {
     pub min_choices: u32,
     /// Maximum selectable options (`0` means unlimited).
     pub max_choices: u32,
+    /// Mirrors `server-go`'s `PollDocument.ResultsVisible == "visible"` (`WP-M7-1e`).
+    /// When `false`, clients MUST hide poll results until the user votes or the poll closes.
+    #[serde(default)]
+    pub results_visible_before_vote: bool,
+}
+
+/// Returns `true` when poll option counts/percentages should be displayed (`docs/SPACES-UX-CONCEPT.md` §3.5).
+pub fn should_show_poll_results(
+    is_closed: bool,
+    has_voted: bool,
+    results_visible_before_vote: bool,
+) -> bool {
+    is_closed || has_voted || results_visible_before_vote
+}
+
+/// Responsive 4-tier layout mode for a docked Memo alongside its owning object and Discussion
+/// (`docs/SPACES-UX-CONCEPT.md` §2, measured in logical window content width before subtracting
+/// the rail and sidebar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockedMemoLayoutMode {
+    /// `>= 1640`: Rail + working-list sidebar + full reference + Memo + side-by-side Discussion.
+    FullWorkbench,
+    /// `1340..=1639`: Rail + full reference + Memo + side-by-side Discussion (sidebar auto-hidden).
+    AutoHideSidebar,
+    /// `1000..=1339`: Rail + 1-line reference strip + Memo + side-by-side Discussion (sidebar hidden).
+    ReferenceStripSideDiscussion,
+    /// `< 1000`: Rail + 1-line reference strip + Memo + attached Discussion overlay drawer.
+    ReferenceStripOverlayDrawer,
+}
+
+/// Resolves the canonical 4-tier docked Memo layout mode from logical window content width.
+pub fn resolve_docked_memo_layout(window_width_logical: u32) -> DockedMemoLayoutMode {
+    if window_width_logical >= 1640 {
+        DockedMemoLayoutMode::FullWorkbench
+    } else if window_width_logical >= 1340 {
+        DockedMemoLayoutMode::AutoHideSidebar
+    } else if window_width_logical >= 1000 {
+        DockedMemoLayoutMode::ReferenceStripSideDiscussion
+    } else {
+        DockedMemoLayoutMode::ReferenceStripOverlayDrawer
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,5 +967,38 @@ mod tests {
         assert_eq!(out[1].space_title.as_deref(), Some("Coastal"));
         // Whiteboard follows by timestamp
         assert_eq!(out[2].object_id, board_id);
+    }
+
+    #[test]
+    fn docked_memo_breakpoints_and_poll_result_visibility_match_spec() {
+        assert_eq!(
+            resolve_docked_memo_layout(1640),
+            DockedMemoLayoutMode::FullWorkbench
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1639),
+            DockedMemoLayoutMode::AutoHideSidebar
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1340),
+            DockedMemoLayoutMode::AutoHideSidebar
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1339),
+            DockedMemoLayoutMode::ReferenceStripSideDiscussion
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(1000),
+            DockedMemoLayoutMode::ReferenceStripSideDiscussion
+        );
+        assert_eq!(
+            resolve_docked_memo_layout(999),
+            DockedMemoLayoutMode::ReferenceStripOverlayDrawer
+        );
+
+        assert!(!should_show_poll_results(false, false, false));
+        assert!(should_show_poll_results(false, true, false));
+        assert!(should_show_poll_results(true, false, false));
+        assert!(should_show_poll_results(false, false, true));
     }
 }

@@ -686,6 +686,8 @@ pub struct FfiAlkemioNotificationItem {
     #[uniffi(default = None)]
     pub target_space_id: Option<String>,
     #[uniffi(default = None)]
+    pub target_space_name: Option<String>,
+    #[uniffi(default = None)]
     pub target_post_id: Option<String>,
     #[uniffi(default = None)]
     pub target_request_id: Option<String>,
@@ -713,6 +715,7 @@ impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
             target_room_id: n.referenced_room_ids.first().map(|r| r.0.to_string()),
             target_message_id: n.target_message_id.map(|m| m.0.to_string()),
             target_space_id: n.target_space_id.map(|id| id.to_string()),
+            target_space_name: n.target_space_name,
             target_post_id: n.target_post_id.map(|id| id.to_string()),
             target_request_id: n.target_request_id.map(|id| id.to_string()),
             invitation_action: n.invitation_action.map(Into::into),

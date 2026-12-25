@@ -786,6 +786,11 @@ impl WirePost {
                         .and_then(|v| u32::try_from(v).ok())
                         .unwrap_or(1);
                     let allows_multiple = max_choices == 0 || max_choices > 1;
+                    let results_visible_before_vote = settings
+                        .as_ref()
+                        .and_then(|s| s.get("results_visibility"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v.eq_ignore_ascii_case("visible"));
                     poll = Some(PollContentView {
                         question,
                         status: if status.eq_ignore_ascii_case("CLOSED") {
@@ -810,6 +815,7 @@ impl WirePost {
                         allows_multiple,
                         min_choices,
                         max_choices,
+                        results_visible_before_vote,
                     });
                 }
                 WirePostContent::EventContent {

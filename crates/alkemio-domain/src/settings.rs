@@ -347,7 +347,32 @@ pub fn classify_activity_briefing_section(
     }
 }
 
-/// Grouped card representation for the finite Activity briefing (`WP-M7-1d`).
+/// Priority-ordered reason for Line 2 of a collapsed Activity briefing card (`docs/SPACES-UX-CONCEPT.md` §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityGroupReasonKind {
+    Mention,
+    Reply,
+    CommentsOnResponse,
+    #[default]
+    LatestUpdate,
+}
+
+/// Summary counters and default disclosure state for the finite Activity briefing (`WP-M7-1e`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ActivityBriefingSummary {
+    /// Total items in `NeedsYou` (counting each item once, even inside collapsed groups).
+    pub needs_you_badge_count: u32,
+    pub moved_count: u32,
+    pub still_open_count: u32,
+    pub earlier_count: u32,
+    /// Distinct Spaces represented in items above the finish line (`NeedsYou` + `Moved`).
+    pub distinct_space_count: u32,
+    /// `true` when nothing new sits above `✓ That's everything` and `StillOpen` has items.
+    pub still_open_expanded_by_default: bool,
+}
+
+/// Grouped card representation for the finite Activity briefing (`WP-M7-1d` / `WP-M7-1e`).
 /// Multiple comment/reply/mention notifications on the same Post within the same briefing
 /// section collapse into one expandable group (`is_grouped == true`), while invitations,
 /// polls, and single items remain standalone (`is_grouped == false`).
@@ -355,11 +380,17 @@ pub fn classify_activity_briefing_section(
 pub struct ActivityBriefingGroup {
     pub group_id: String,
     pub section: ActivityBriefingSection,
+    /// Item opened when tapping the collapsed card: newest mention if present, else newest child.
     pub primary_item_id: Uuid,
     pub item_ids: Vec<Uuid>,
+    pub target_space_id: Option<Uuid>,
+    pub target_space_name: Option<String>,
     pub target_post_id: Option<Uuid>,
     pub target_title: Option<String>,
     pub actor_names: Vec<String>,
+    pub reason_kind: ActivityGroupReasonKind,
+    pub reason_actor: Option<String>,
+    pub reason_excerpt: Option<String>,
     pub total_count: u32,
     pub unread_count: u32,
     pub latest_created_at_ms: i64,
@@ -377,8 +408,87 @@ fn is_groupable_reply_notification(item: &AlkemioNotificationItem) -> bool {
     kind_lc.contains("comment") || kind_lc.contains("reply") || kind_lc.contains("mention")
 }
 
+fn item_reason_priority(item: &AlkemioNotificationItem) -> u8 {
+    let kind_lc = item.kind.trim().to_ascii_lowercase();
+    if kind_lc.contains("mention") {
+        3
+    } else if kind_lc.contains("reply") {
+        2
+    } else {
+        1
+    }
+}
+
+fn clean_excerpt(item: &AlkemioNotificationItem) -> Option<String> {
+    let trimmed = item.body.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn clean_actor(item: &AlkemioNotificationItem) -> Option<String> {
+    item.actor_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn clean_space_name(item: &AlkemioNotificationItem) -> Option<String> {
+    item.target_space_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Computes the header counters, `Needs you` badge count, distinct Space count above the finish
+/// line, and `Still open` default expansion state for the finite Activity briefing (`WP-M7-1e`).
+pub fn summarize_activity_briefing(
+    items: &[AlkemioNotificationItem],
+    answered_request_ids: &std::collections::HashSet<Uuid>,
+    voted_poll_post_ids: &std::collections::HashSet<Uuid>,
+    completed_queue_item_ids: &std::collections::HashSet<Uuid>,
+) -> ActivityBriefingSummary {
+    let mut summary = ActivityBriefingSummary::default();
+    let mut active_spaces = std::collections::HashSet::new();
+
+    for item in items {
+        match classify_activity_briefing_section(
+            item,
+            answered_request_ids,
+            voted_poll_post_ids,
+            completed_queue_item_ids,
+        ) {
+            ActivityBriefingSection::NeedsYou => {
+                summary.needs_you_badge_count = summary.needs_you_badge_count.saturating_add(1);
+                if let Some(sid) = item.target_space_id {
+                    active_spaces.insert(sid);
+                }
+            }
+            ActivityBriefingSection::Moved => {
+                summary.moved_count = summary.moved_count.saturating_add(1);
+                if let Some(sid) = item.target_space_id {
+                    active_spaces.insert(sid);
+                }
+            }
+            ActivityBriefingSection::StillOpen => {
+                summary.still_open_count = summary.still_open_count.saturating_add(1);
+            }
+            ActivityBriefingSection::Earlier => {
+                summary.earlier_count = summary.earlier_count.saturating_add(1);
+            }
+        }
+    }
+
+    summary.distinct_space_count = u32::try_from(active_spaces.len()).unwrap_or(u32::MAX);
+    summary.still_open_expanded_by_default = summary.needs_you_badge_count == 0
+        && summary.moved_count == 0
+        && summary.still_open_count > 0;
+    summary
+}
+
 /// Classifies and collapses same-post reply/comment/mention notifications within each briefing
-/// section into expandable [`ActivityBriefingGroup`] entries (preserving newest-first ordering).
+/// section into expandable [`ActivityBriefingGroup`] entries (preserving newest-first ordering
+/// and selecting mention-first `primary_item_id` + line-2 reason per `docs/SPACES-UX-CONCEPT.md` §3.4).
 pub fn group_activity_briefing_items(
     items: &[AlkemioNotificationItem],
     answered_request_ids: &std::collections::HashSet<Uuid>,
@@ -387,7 +497,15 @@ pub fn group_activity_briefing_items(
 ) -> Vec<ActivityBriefingGroup> {
     use std::collections::HashMap;
 
-    let mut groups: Vec<ActivityBriefingGroup> = Vec::with_capacity(items.len());
+    struct GroupMeta {
+        group: ActivityBriefingGroup,
+        newest_mention_ts: Option<i64>,
+        best_reason_prio: u8,
+        best_reason_ts: i64,
+        has_response_comment: bool,
+    }
+
+    let mut groups: Vec<GroupMeta> = Vec::with_capacity(items.len());
     let mut index_by_key: HashMap<(ActivityBriefingSection, Uuid), usize> = HashMap::new();
 
     for item in items {
@@ -397,36 +515,66 @@ pub fn group_activity_briefing_items(
             voted_poll_post_ids,
             completed_queue_item_ids,
         );
+        let prio = item_reason_priority(item);
+        let is_mention = prio == 3;
+        let is_response_comment = item.kind.to_ascii_lowercase().contains("response");
+        let item_reason_kind = match prio {
+            3 => ActivityGroupReasonKind::Mention,
+            2 => ActivityGroupReasonKind::Reply,
+            _ => ActivityGroupReasonKind::LatestUpdate,
+        };
+
         if is_groupable_reply_notification(item)
             && let Some(post_id) = item.target_post_id
         {
             let key = (section, post_id);
             if let Some(&idx) = index_by_key.get(&key) {
-                let g = &mut groups[idx];
+                let meta = &mut groups[idx];
+                let g = &mut meta.group;
                 g.item_ids.push(item.id);
                 g.total_count = g.total_count.saturating_add(1);
                 if !item.is_read {
                     g.unread_count = g.unread_count.saturating_add(1);
                 }
+                if g.target_space_id.is_none() {
+                    g.target_space_id = item.target_space_id;
+                }
+                if g.target_space_name.is_none() {
+                    g.target_space_name = clean_space_name(item);
+                }
                 if item.created_at_ms > g.latest_created_at_ms {
                     g.latest_created_at_ms = item.created_at_ms;
+                    if meta.newest_mention_ts.is_none() {
+                        g.primary_item_id = item.id;
+                    }
+                }
+                if is_mention
+                    && meta
+                        .newest_mention_ts
+                        .is_none_or(|prev| item.created_at_ms > prev)
+                {
+                    meta.newest_mention_ts = Some(item.created_at_ms);
                     g.primary_item_id = item.id;
                 }
-                if let Some(actor) = item.actor_name.as_deref().map(str::trim)
-                    && !actor.is_empty()
-                    && !g.actor_names.iter().any(|a| a.eq_ignore_ascii_case(actor))
+                meta.has_response_comment |= is_response_comment;
+                if prio > meta.best_reason_prio
+                    || (prio == meta.best_reason_prio && item.created_at_ms > meta.best_reason_ts)
                 {
-                    g.actor_names.push(actor.to_string());
+                    meta.best_reason_prio = prio;
+                    meta.best_reason_ts = item.created_at_ms;
+                    g.reason_kind = item_reason_kind;
+                    g.reason_actor = clean_actor(item);
+                    g.reason_excerpt = clean_excerpt(item);
+                }
+                if let Some(actor) = clean_actor(item)
+                    && !g.actor_names.iter().any(|a| a.eq_ignore_ascii_case(&actor))
+                {
+                    g.actor_names.push(actor);
                 }
                 g.is_grouped = g.item_ids.len() > 1;
                 continue;
             }
-            let mut actor_names = Vec::new();
-            if let Some(actor) = item.actor_name.as_deref().map(str::trim)
-                && !actor.is_empty()
-            {
-                actor_names.push(actor.to_string());
-            }
+            let actor_names: Vec<String> = clean_actor(item).into_iter().collect();
             let target_title = item
                 .document_target
                 .as_ref()
@@ -435,44 +583,72 @@ pub fn group_activity_briefing_items(
                 .or_else(|| (!item.title.trim().is_empty()).then(|| item.title.clone()));
             let idx = groups.len();
             index_by_key.insert(key, idx);
-            groups.push(ActivityBriefingGroup {
-                group_id: format!("{:?}:{post_id}", section).to_ascii_lowercase(),
-                section,
-                primary_item_id: item.id,
-                item_ids: vec![item.id],
-                target_post_id: Some(post_id),
-                target_title,
-                actor_names,
-                total_count: 1,
-                unread_count: u32::from(!item.is_read),
-                latest_created_at_ms: item.created_at_ms,
-                is_grouped: false,
+            groups.push(GroupMeta {
+                group: ActivityBriefingGroup {
+                    group_id: format!("{:?}:{post_id}", section).to_ascii_lowercase(),
+                    section,
+                    primary_item_id: item.id,
+                    item_ids: vec![item.id],
+                    target_space_id: item.target_space_id,
+                    target_space_name: clean_space_name(item),
+                    target_post_id: Some(post_id),
+                    target_title,
+                    actor_names,
+                    reason_kind: item_reason_kind,
+                    reason_actor: clean_actor(item),
+                    reason_excerpt: clean_excerpt(item),
+                    total_count: 1,
+                    unread_count: u32::from(!item.is_read),
+                    latest_created_at_ms: item.created_at_ms,
+                    is_grouped: false,
+                },
+                newest_mention_ts: is_mention.then_some(item.created_at_ms),
+                best_reason_prio: prio,
+                best_reason_ts: item.created_at_ms,
+                has_response_comment: is_response_comment,
             });
             continue;
         }
 
-        let mut actor_names = Vec::new();
-        if let Some(actor) = item.actor_name.as_deref().map(str::trim)
-            && !actor.is_empty()
-        {
-            actor_names.push(actor.to_string());
-        }
-        groups.push(ActivityBriefingGroup {
-            group_id: item.id.to_string(),
-            section,
-            primary_item_id: item.id,
-            item_ids: vec![item.id],
-            target_post_id: item.target_post_id,
-            target_title: (!item.title.trim().is_empty()).then(|| item.title.clone()),
-            actor_names,
-            total_count: 1,
-            unread_count: u32::from(!item.is_read),
-            latest_created_at_ms: item.created_at_ms,
-            is_grouped: false,
+        let actor_names: Vec<String> = clean_actor(item).into_iter().collect();
+        groups.push(GroupMeta {
+            group: ActivityBriefingGroup {
+                group_id: item.id.to_string(),
+                section,
+                primary_item_id: item.id,
+                item_ids: vec![item.id],
+                target_space_id: item.target_space_id,
+                target_space_name: clean_space_name(item),
+                target_post_id: item.target_post_id,
+                target_title: (!item.title.trim().is_empty()).then(|| item.title.clone()),
+                actor_names,
+                reason_kind: item_reason_kind,
+                reason_actor: clean_actor(item),
+                reason_excerpt: clean_excerpt(item),
+                total_count: 1,
+                unread_count: u32::from(!item.is_read),
+                latest_created_at_ms: item.created_at_ms,
+                is_grouped: false,
+            },
+            newest_mention_ts: is_mention.then_some(item.created_at_ms),
+            best_reason_prio: prio,
+            best_reason_ts: item.created_at_ms,
+            has_response_comment: is_response_comment,
         });
     }
 
     groups
+        .into_iter()
+        .map(|mut meta| {
+            // Priority #3 (`docs/SPACES-UX-CONCEPT.md` §3.4): when no mention or reply exists and
+            // multiple comments landed on a response, surface `CommentsOnResponse`.
+            if meta.best_reason_prio < 2 && meta.group.total_count > 1 && meta.has_response_comment
+            {
+                meta.group.reason_kind = ActivityGroupReasonKind::CommentsOnResponse;
+            }
+            meta.group
+        })
+        .collect()
 }
 
 /// Non-chat Alkemio in-app notification item resolved from GraphQL `Notification.payload.refs`
@@ -506,6 +682,9 @@ pub struct AlkemioNotificationItem {
     /// Referenced Space UUID (`payload.refs.spaces`) for 1-tap breadcrumb/lens jump.
     #[serde(default)]
     pub target_space_id: Option<Uuid>,
+    /// Resolved display name of the referenced Space (never generic `"Spaces"`).
+    #[serde(default)]
+    pub target_space_name: Option<String>,
     /// Referenced Post UUID (`payload.refs.posts`) for native Post/Response reader landing.
     #[serde(default)]
     pub target_post_id: Option<Uuid>,
@@ -814,6 +993,7 @@ mod tests {
             referenced_room_ids: Vec::new(),
             target_message_id: None,
             target_space_id: None,
+            target_space_name: None,
             target_post_id: None,
             target_request_id: None,
             invitation_action: None,
@@ -919,6 +1099,7 @@ mod tests {
                 referenced_room_ids: Vec::new(),
                 target_message_id: None,
                 target_space_id: None,
+                target_space_name: None,
                 target_post_id: post,
                 target_request_id: None,
                 invitation_action: None,
@@ -970,5 +1151,116 @@ mod tests {
 
         assert!(!groups[3].is_grouped);
         assert_eq!(groups[3].primary_item_id, single.id);
+    }
+
+    #[test]
+    fn activity_briefing_groups_prioritize_mentions_space_names_and_summary_counts() {
+        use std::collections::HashSet;
+
+        let space_a = Uuid::new_v4();
+        let space_b = Uuid::new_v4();
+        let post_a = Uuid::new_v4();
+        let post_b = Uuid::new_v4();
+
+        let mk = |kind: &str,
+                  actor: &str,
+                  body: &str,
+                  space: Option<(Uuid, &str)>,
+                  post: Option<Uuid>,
+                  is_read: bool,
+                  ts: i64| AlkemioNotificationItem {
+            id: Uuid::new_v4(),
+            category: "SPACES".into(),
+            kind: kind.into(),
+            title: "Municipal Mobility Proposals".into(),
+            body: body.into(),
+            actor_name: Some(actor.into()),
+            actor_avatar_mxc: None,
+            actor_avatar_monogram: "M".into(),
+            actor_avatar_color_index: 0,
+            is_read,
+            created_at_ms: ts,
+            browser_url: None,
+            document_target: None,
+            referenced_room_ids: Vec::new(),
+            target_message_id: None,
+            target_space_id: space.map(|(id, _)| id),
+            target_space_name: space.map(|(_, n)| n.to_string()),
+            target_post_id: post,
+            target_request_id: None,
+            invitation_action: None,
+            briefing_section: ActivityBriefingSection::Earlier,
+        };
+
+        // Newer ordinary comment + slightly older mention: mention wins `primary_item_id` & reason!
+        let latest_comment = mk(
+            "comment_created",
+            "Sofia Lind",
+            "Looks great overall",
+            Some((space_a, "Climate Lab")),
+            Some(post_a),
+            false,
+            5000,
+        );
+        let mention = mk(
+            "user_mentioned",
+            "Marcus Chen",
+            "Can we lock the benchmarks?",
+            Some((space_a, "Climate Lab")),
+            Some(post_a),
+            false,
+            4000,
+        );
+        let moved_item = mk(
+            "space_update",
+            "Nora Chen",
+            "Workshop moved to Friday",
+            Some((space_b, "Coastal Hub")),
+            Some(post_b),
+            false,
+            3000,
+        );
+        let still_open = mk(
+            "poll_opened",
+            "Noah Becker",
+            "Vote before Friday",
+            Some((space_a, "Climate Lab")),
+            Some(Uuid::new_v4()),
+            true,
+            2000,
+        );
+
+        let empty = HashSet::new();
+        let all = [
+            latest_comment.clone(),
+            mention.clone(),
+            moved_item.clone(),
+            still_open.clone(),
+        ];
+        let groups = group_activity_briefing_items(&all, &empty, &empty, &empty);
+        assert_eq!(groups[0].primary_item_id, mention.id);
+        assert_eq!(groups[0].reason_kind, ActivityGroupReasonKind::Mention);
+        assert_eq!(groups[0].reason_actor.as_deref(), Some("Marcus Chen"));
+        assert_eq!(
+            groups[0].reason_excerpt.as_deref(),
+            Some("Can we lock the benchmarks?")
+        );
+        assert_eq!(groups[0].target_space_name.as_deref(), Some("Climate Lab"));
+        assert_eq!(groups[0].latest_created_at_ms, 5000);
+
+        let summary = summarize_activity_briefing(&all, &empty, &empty, &empty);
+        assert_eq!(summary.needs_you_badge_count, 2);
+        assert_eq!(summary.moved_count, 1);
+        assert_eq!(summary.still_open_count, 1);
+        assert_eq!(summary.distinct_space_count, 2);
+        assert!(!summary.still_open_expanded_by_default);
+
+        // When nothing new sits above `✓ That's everything`, `Still open` expands by default.
+        let caught_up = summarize_activity_briefing(&[still_open], &empty, &empty, &empty);
+        assert_eq!(caught_up.needs_you_badge_count, 0);
+        assert_eq!(caught_up.moved_count, 0);
+        assert_eq!(caught_up.still_open_count, 1);
+        assert_eq!(caught_up.distinct_space_count, 0);
+        assert!(caught_up.still_open_expanded_by_default);
     }
 }

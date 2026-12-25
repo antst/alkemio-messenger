@@ -254,6 +254,19 @@ int main() {
     assert(alkemio::cpp_bridge::format_call_elapsed_duration(65) == "01:05");
     assert(alkemio::cpp_bridge::infer_mime_type_from_filename("spec.pdf") == "application/pdf");
 
+    // WP-M7-1e: docked Memo breakpoints & poll result visibility over C++20 bridge
+    assert(alkemio::cpp_bridge::resolve_docked_memo_layout(1640) ==
+           alkemio::cpp_bridge::CppDockedMemoLayoutMode::FullWorkbench);
+    assert(alkemio::cpp_bridge::resolve_docked_memo_layout(1340) ==
+           alkemio::cpp_bridge::CppDockedMemoLayoutMode::AutoHideSidebar);
+    assert(alkemio::cpp_bridge::resolve_docked_memo_layout(1000) ==
+           alkemio::cpp_bridge::CppDockedMemoLayoutMode::ReferenceStripSideDiscussion);
+    assert(alkemio::cpp_bridge::resolve_docked_memo_layout(900) ==
+           alkemio::cpp_bridge::CppDockedMemoLayoutMode::ReferenceStripOverlayDrawer);
+    assert(!alkemio::cpp_bridge::should_show_poll_results(false, false, false));
+    assert(alkemio::cpp_bridge::should_show_poll_results(false, true, false));
+    assert(alkemio::cpp_bridge::should_show_poll_results(false, false, true));
+
     // WP-M6: MatrixRTC signaling + LiveKit WebRTC media bridge smoke checks
     auto badJoin = client->join_call("invalid-uuid", "call-1");
     assert(badJoin.error.has_error);
