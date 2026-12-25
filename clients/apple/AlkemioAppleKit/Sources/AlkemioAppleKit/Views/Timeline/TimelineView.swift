@@ -63,19 +63,36 @@ public struct TimelineView: View {
     }
 
     private let showHeader: Bool
+    private let isSurfaceVisible: Bool
     private let onMobileLongPressMessage: ((FfiTimelineItem) -> Void)?
 
     public init(
         store: MessengerStore,
         showHeader: Bool = true,
+        isSurfaceVisible: Bool = true,
         onMobileLongPressMessage: ((FfiTimelineItem) -> Void)? = nil
     ) {
         self.store = store
         self.showHeader = showHeader
+        self.isSurfaceVisible = isSurfaceVisible
         self.onMobileLongPressMessage = onMobileLongPressMessage
     }
 
     public var body: some View {
+        timelineContent
+            .onChange(of: isSurfaceVisible) { _, visible in
+                if !visible {
+                    reactionPopoverTarget = nil
+                    emojiPickerTarget = nil
+                    readByPopoverTarget = nil
+                    hoveredRow = nil
+                    isPointerInHoverToolbar = false
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var timelineContent: some View {
         if let room = store.selectedRoom, !store.pendingUnreadOpenAwaitingRealSummary {
             VStack(spacing: 0) {
                 if showHeader {
@@ -479,6 +496,7 @@ public struct TimelineView: View {
             roomId: room.id,
             roomSelectionEpoch: store.roomSelectionEpoch,
             sessionEpoch: store.sessionEpoch,
+            isSurfaceVisible: isSurfaceVisible,
             rows: rows,
             unreadCount: room.unreadCount,
             isMarkedUnread: room.isMarkedUnread,

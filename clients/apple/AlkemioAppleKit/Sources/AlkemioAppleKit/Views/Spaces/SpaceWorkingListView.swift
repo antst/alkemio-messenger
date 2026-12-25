@@ -187,11 +187,10 @@ public struct SpaceWorkingListView: View {
     private var spaceHeader: some View {
         HStack(spacing: 6) {
             Button {
-                if isCompactPhone {
-                    Task { await store.selectSpaceLens(nil) }
-                } else {
-                    store.openSpacesSwitcherSidebar()
-                }
+                // Per SPACES-UX-CONCEPT.md §3.2: Space header `‹` chevron is a true exit from the
+                // active Space Lens on Desktop, iPad, and Phone alike (while re-tapping the Spaces
+                // rail icon remains the sidebar-only Switcher peek overlay).
+                Task { await store.selectSpaceLens(nil) }
             } label: {
                 ClarityIconView(.actionChevronLeft, size: 15, lineWidth: 2.0)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)

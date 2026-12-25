@@ -222,6 +222,7 @@ extension MessengerStore {
             guard sessionEpoch == capturedEpoch else { return }
             spaces = fetchedSpaces
             continueWorkingItems = fetchedContinue
+            lastSpacesRefreshAt = Date()
         } catch {
             guard sessionEpoch == capturedEpoch else { return }
             spacesError = UserFacingError.message(for: error)

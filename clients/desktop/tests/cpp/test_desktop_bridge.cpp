@@ -6431,6 +6431,21 @@ private slots:
         QCOMPARE(ctrl.spacesSwitcherOpen(), false);
         QCOMPARE(ctrl.activeSpaceLensId(), QStringLiteral("space-coastal"));
 
+        // Whereas `clearSpaceLens()` (`‹` Back button) truly exits the Space so switching
+        // Chats -> Spaces stays on the All Spaces Switcher!
+        ctrl.clearSpaceLens();
+        QCOMPARE(ctrl.activeSpaceLensId(), QString());
+        QCOMPARE(ctrl.spacesSwitcherOpen(), true);
+        ctrl.setActiveNavSection(QStringLiteral("chats"));
+        ctrl.onSpacesRailClicked();
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
+        QCOMPARE(ctrl.activeSpaceLensId(), QString());
+        QCOMPARE(ctrl.spacesSwitcherOpen(), true);
+
+        // Re-enter Space lens for subsequent docked-Memo assertions
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+
         // Docking a Memo NEVER closes an open Discussion drawer!
         ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"), QStringLiteral("Evaluation criteria"));
         QCOMPARE(ctrl.spaceDiscussionVisible(), true);

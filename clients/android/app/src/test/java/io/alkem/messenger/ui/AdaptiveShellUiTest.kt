@@ -24,8 +24,10 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -521,5 +523,41 @@ class AdaptiveShellUiTest {
         composeRule.onNodeWithContentDescription(ClarityStrings.spacesQuickCreate).performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText(ClarityStrings.officeTypeDrawing).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
+    fun tabletSpaceBackExitsSpaceWhileRailRetapTogglesSidebarSwitcherPeek() {
+        val store = createDemoStore("tablet-space-lens")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
+        }
+        composeRule.waitForIdle()
+        assertEquals("space-climate-lab", store.uiState.value.activeSpaceLensId)
+        assertFalse(store.uiState.value.showTabletSpacesSwitcher)
+
+        // 1. Re-tapping the Tablet Spaces rail icon toggles sidebar-only Switcher peek while keeping Space open
+        store.selectTabletSection(io.alkem.messenger.core.TabletPrimarySection.Spaces)
+        composeRule.waitForIdle()
+        assertTrue(store.uiState.value.showTabletSpacesSwitcher)
+        assertEquals("space-climate-lab", store.uiState.value.activeSpaceLensId)
+
+        // Re-tap again dismisses peek and restores the Space working list header with Back chevron
+        store.selectTabletSection(io.alkem.messenger.core.TabletPrimarySection.Spaces)
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.showTabletSpacesSwitcher)
+        assertEquals("space-climate-lab", store.uiState.value.activeSpaceLensId)
+
+        // 2. Clicking the Space Lens Back chevron exits the Space cleanly (`activeSpaceLensId == null`)
+        composeRule.onAllNodesWithContentDescription(ClarityStrings.spacesTitle).onLast().performClick()
+        composeRule.waitForIdle()
+        assertNull("Tablet Space Lens Back chevron must exit Space cleanly", store.uiState.value.activeSpaceLensId)
+
+        // 3. Switching to Chats and back to Spaces stays on All Spaces Switcher
+        store.selectTabletSection(io.alkem.messenger.core.TabletPrimarySection.Chats)
+        store.selectTabletSection(io.alkem.messenger.core.TabletPrimarySection.Spaces)
+        composeRule.waitForIdle()
+        assertNull(store.uiState.value.activeSpaceLensId)
+        composeRule.onNodeWithText(ClarityStrings.spacesContinueWorking.uppercase()).assertIsDisplayed()
     }
 }

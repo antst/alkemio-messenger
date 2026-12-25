@@ -430,6 +430,206 @@ final class WPM7Phase2Tests: XCTestCase {
         XCTAssertTrue(store.completedActivityQueueItemIds.contains(mention.id))
     }
 
+    func testTimelineViewportReadReceiptBlockedWhenSurfaceHidden() {
+        XCTAssertFalse(
+            TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: true,
+                isWindowVisible: true,
+                isSurfaceVisible: false
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: false,
+                isWindowVisible: true,
+                isSurfaceVisible: true
+            )
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.canAcknowledgeViewportReadReceipt(
+                isAppActive: true,
+                isWindowVisible: true,
+                isSurfaceVisible: true
+            )
+        )
+    }
+
+    @MainActor
+    func testCachedActivityNeedsYouBadgeCountStaysConsistentAcrossMutationsAndSignOut() async {
+        let (store, _) = makeMockStore()
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 0)
+
+        let spaceUuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let reqUuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let pollPostUuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+        let mentionItem = FfiAlkemioNotificationItem(
+            id: "11111111-1111-4111-8111-111111111111",
+            category: "MENTION",
+            kind: "comment_mention",
+            title: "Watershed Mention",
+            body: "Please review sensor thresholds",
+            actorName: "Elena Novak",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_760_000_000_000,
+            browserUrl: nil,
+            documentTarget: nil,
+            targetRoomId: nil,
+            targetMessageId: nil,
+            targetSpaceId: spaceUuid,
+            targetSpaceName: "Climate Resilience Lab",
+            targetPostId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+        let inviteItem = FfiAlkemioNotificationItem(
+            id: "22222222-2222-4222-8222-222222222222",
+            category: "INVITATION",
+            kind: "invitation_received",
+            title: "Space Invitation",
+            body: "Invited you to Climate Resilience Lab",
+            actorName: "Elena Novak",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 2,
+            isRead: false,
+            createdAtMs: 1_760_000_001_000,
+            browserUrl: nil,
+            documentTarget: nil,
+            targetRoomId: nil,
+            targetMessageId: nil,
+            targetSpaceId: spaceUuid,
+            targetSpaceName: "Climate Resilience Lab",
+            targetPostId: nil,
+            targetRequestId: reqUuid,
+            invitationAction: FfiInvitationAction(
+                requestId: reqUuid,
+                spaceId: spaceUuid,
+                acceptEvent: "ACCEPT",
+                rejectEvent: "REJECT"
+            ),
+            briefingSection: .needsYou
+        )
+        let pollItem = FfiAlkemioNotificationItem(
+            id: "33333333-3333-4333-8333-333333333333",
+            category: "POLL",
+            kind: "poll_created",
+            title: "Vote on pilot site",
+            body: "Poll closes Friday",
+            actorName: "Elena Novak",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 3,
+            isRead: false,
+            createdAtMs: 1_760_000_002_000,
+            browserUrl: nil,
+            documentTarget: nil,
+            targetRoomId: nil,
+            targetMessageId: nil,
+            targetSpaceId: spaceUuid,
+            targetSpaceName: "Climate Resilience Lab",
+            targetPostId: pollPostUuid,
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+
+        // 1. Load notifications -> cached badge reflects all 3 Needs You items
+        store.alkemioNotifications = [mentionItem, inviteItem, pollItem]
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 3)
+
+        // 2. Complete personal mention attention -> drops to 2
+        store.completeActivityAttention(notificationId: mentionItem.id)
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 2)
+
+        // 3. Respond to invitation -> drops to 1
+        store.respondedRequestIds.insert(reqUuid)
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 1)
+
+        // 4. Vote on poll -> drops to 0
+        store.votedPollPostIds.insert(pollPostUuid)
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 0)
+
+        // 5. Fresh unread mention -> count is 1, then sign out resets cleanly to 0
+        let freshMention = FfiAlkemioNotificationItem(
+            id: "44444444-4444-4444-8444-444444444444",
+            category: "MENTION",
+            kind: "comment_mention",
+            title: "Fresh Mention",
+            body: "Follow-up question",
+            actorName: "Elena Novak",
+            actorAvatarMxc: nil,
+            actorAvatarMonogram: "EN",
+            actorAvatarColorIndex: 1,
+            isRead: false,
+            createdAtMs: 1_760_000_003_000,
+            browserUrl: nil,
+            documentTarget: nil,
+            targetRoomId: nil,
+            targetMessageId: nil,
+            targetSpaceId: spaceUuid,
+            targetSpaceName: "Climate Resilience Lab",
+            targetPostId: nil,
+            targetRequestId: nil,
+            invitationAction: nil,
+            briefingSection: .needsYou
+        )
+        store.alkemioNotifications = [freshMention]
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 1)
+        await store.signOut()
+        XCTAssertEqual(store.activityNeedsYouBadgeCount, 0)
+    }
+
+    @MainActor
+    func testSpacesNavSwitchRespectsStalenessWindow() async {
+        let (store, mock) = makeMockStore()
+        let space = FfiSpaceSummary(
+            id: "11111111-1111-4111-8111-111111111111",
+            parentId: nil,
+            parentTitle: nil,
+            handle: "climate-lab",
+            displayName: "Climate Resilience Lab",
+            tagline: nil,
+            url: nil,
+            kind: .space,
+            status: .active,
+            depth: 0,
+            audience: .public,
+            memberCount: 12,
+            currentStageName: nil,
+            avatarMonogram: "CR",
+            avatarColorIndex: 1,
+            isPinnedLocal: false,
+            lastParticipatedAtMs: nil
+        )
+        mock.mockedSpaces = [space]
+        store.spacesRefreshStalenessInterval = 60
+
+        // 1. First switch to Spaces hydrates cachedSpaces synchronously & fires remote refresh
+        store.selectNavSection(.spaces)
+        XCTAssertEqual(store.spaces.count, 1)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(mock.listMySpacesCallCount, 1)
+        XCTAssertNotNil(store.lastSpacesRefreshAt)
+
+        // 2. Switching back to Chats and returning within 60s does NOT fire redundant listMySpaces
+        store.selectNavSection(.chats)
+        store.selectNavSection(.spaces)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(mock.listMySpacesCallCount, 1)
+
+        // 3. Once stale (>60s), switching to Spaces refreshes again
+        store.lastSpacesRefreshAt = Date().addingTimeInterval(-120)
+        store.selectNavSection(.chats)
+        store.selectNavSection(.spaces)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(mock.listMySpacesCallCount, 2)
+    }
+
     // MARK: - Env-Gated Light & Dark Visual QA Capture (`ALKEMIO_CAPTURE_WPM72B_QA=1`)
 
     #if os(macOS)

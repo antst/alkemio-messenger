@@ -3950,6 +3950,60 @@ Item {
                 sb.destroy()
                 bulkMock.destroy()
             }
+
+            // Space header `‹` (`spacesClearLensBtn`) performs true exit (`clearSpaceLens`),
+            // while rail click (`onSpacesRailClicked`) keeps sidebar-only Switcher peek!
+            const exitMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string activeSpaceLensId: "space-coastal"
+                    property bool spacesSwitcherOpen: false
+                    property bool forumActive: false
+                    property bool forumAvailable: false
+                    property bool spaceReviewMode: false
+                    property bool spaceOutlineVisible: false
+                    property string spaceScope: "all"
+                    property string activeSpaceStageId: ""
+                    property var spaceVisibleStages: []
+                    property var activeSpaceDetail: ({ summary: { id: "space-coastal", display_name: "Coastal Resilience" } })
+                    property var mySpaces: [{ id: "space-coastal", display_name: "Coastal Resilience" }]
+                    property var pinnedSpaces: []
+                    property var otherSpaces: [{ id: "space-coastal", display_name: "Coastal Resilience" }]
+                    property var continueWorkingItems: []
+                    property var spaceNeedsYouItems: []
+                    property var spaceWorkingListPosts: []
+                    property var spaceDrafts: []
+                    property var activePostResponses: []
+                    property var activePostDetail: ({})
+                    property bool spacePostsHasNextPage: false
+                    property int clearLensCalls: 0
+                    property int openSwitcherCalls: 0
+                    function clearSpaceLens() {
+                        clearLensCalls += 1
+                        activeSpaceLensId = ""
+                        spacesSwitcherOpen = true
+                    }
+                    function openSpacesSidebarSwitcher() {
+                        openSwitcherCalls += 1
+                        spacesSwitcherOpen = true
+                    }
+                }
+            `, testRoot)
+            const sbExit = sbComp.createObject(testRoot, { appController: exitMock, width: 300, height: 500 })
+            verify(sbExit !== null)
+            try {
+                waitForRendering(sbExit)
+                const backBtn = findChild(sbExit, "spacesClearLensBtn")
+                verify(backBtn !== null && backBtn.visible)
+                backBtn.clicked()
+                compare(exitMock.clearLensCalls, 1)
+                compare(exitMock.openSwitcherCalls, 0)
+                compare(exitMock.activeSpaceLensId, "")
+                compare(exitMock.spacesSwitcherOpen, true)
+            } finally {
+                sbExit.destroy()
+                exitMock.destroy()
+            }
         }
     }
 }
