@@ -410,7 +410,10 @@ fn is_groupable_reply_notification(item: &AlkemioNotificationItem) -> bool {
 
 fn item_reason_priority(item: &AlkemioNotificationItem) -> u8 {
     let kind_lc = item.kind.trim().to_ascii_lowercase();
-    if kind_lc.contains("mention") {
+    if kind_lc.contains("mention")
+        && !kind_lc.contains("organization")
+        && !kind_lc.contains("adminmentioned")
+    {
         3
     } else if kind_lc.contains("reply") {
         2
@@ -517,7 +520,8 @@ pub fn group_activity_briefing_items(
         );
         let prio = item_reason_priority(item);
         let is_mention = prio == 3;
-        let is_response_comment = item.kind.to_ascii_lowercase().contains("response");
+        let kind_lc = item.kind.trim().to_ascii_lowercase();
+        let is_response_comment = kind_lc.contains("contribution") || kind_lc.contains("response");
         let item_reason_kind = match prio {
             3 => ActivityGroupReasonKind::Mention,
             2 => ActivityGroupReasonKind::Reply,
@@ -1262,5 +1266,35 @@ mod tests {
         assert_eq!(caught_up.still_open_count, 1);
         assert_eq!(caught_up.distinct_space_count, 0);
         assert!(caught_up.still_open_expanded_by_default);
+
+        // `CommentsOnResponse` matches `server-go`'s `contribution` comment kind, and
+        // `organization_mention` does NOT trigger personal `Mention` priority.
+        let resp_post = Uuid::new_v4();
+        let rc1 = mk(
+            "core.space_collaboration_callout_post_contribution_comment",
+            "Elena Novak",
+            "Great point on baseline",
+            Some((space_a, "Climate Lab")),
+            Some(resp_post),
+            false,
+            6000,
+        );
+        let rc2 = mk(
+            "core.organization_mention",
+            "Liam Brooks",
+            "Tagged org in thread",
+            Some((space_a, "Climate Lab")),
+            Some(resp_post),
+            false,
+            5500,
+        );
+        let resp_groups =
+            group_activity_briefing_items(&[rc1.clone(), rc2], &empty, &empty, &empty);
+        assert_eq!(resp_groups.len(), 1);
+        assert_eq!(resp_groups[0].primary_item_id, rc1.id);
+        assert_eq!(
+            resp_groups[0].reason_kind,
+            ActivityGroupReasonKind::CommentsOnResponse
+        );
     }
 }

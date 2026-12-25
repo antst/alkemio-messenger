@@ -151,7 +151,7 @@ Zero Space homepage, zero nested tree, zero 4-tab hub. Capture `+` lives on `Spa
 
 - Pin icons show current state. Put pinned Spaces in `Pinned` and list the rest in `Other Spaces`. Use `All my Spaces` when there are no pins.
 - Put manual document `Reload` in `⋯` or reload automatically on error or expiry. Office uses the single `View only` badge and plain fallback copy from the [WOPI contract](#collabora-office-wopi-security--lifecycle-contract).
-- Follow the server's poll result-visibility setting. Hide results until the user votes unless the setting explicitly allows earlier results.
+- Follow the server's poll `results_visibility` setting (`visible` by default, `total-only`, or `hidden`), matching `server-go` `PollResults`, and never fabricate counts when the server omits them.
 - Place `Unpin` and browser actions below the Space structure in Outline. Use `1 response` for the singular response count.
 
 ---

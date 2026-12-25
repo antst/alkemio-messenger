@@ -87,15 +87,15 @@ pub use settings::{
 pub use spaces::{
     ContinueWorkingItem, DockedMemoLayoutMode, EventContentView, GalleryImageView,
     JoiningSpacePreview, LinkContentView, PollChoiceHintKind, PollContentView, PollOptionItem,
-    PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage,
-    PostRoomRef, PostStatus, RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage,
-    SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceKind,
-    SpaceLensState, SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus,
-    SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary, WopiDocumentSession,
-    WopiNavigationDecision, WorkObjectKind, compute_wopi_refresh_delay_ms,
+    PollResultsVisibility, PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostItem,
+    PostOrder, PostPage, PostRoomRef, PostStatus, RoomMessageContextPage, SpaceActivityItem,
+    SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
+    SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceMemberItem, SpaceMemberPage,
+    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
+    WopiDocumentSession, WopiNavigationDecision, WorkObjectKind, compute_wopi_refresh_delay_ms,
     compute_wopi_retry_delay_ms, evaluate_poll_selection, evaluate_wopi_navigation,
     merge_continue_working_items, resolve_docked_memo_layout, safe_wopi_browser_url,
-    should_show_poll_results,
+    should_show_poll_results, should_show_poll_total,
 };
 pub use url_preview::{
     extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,

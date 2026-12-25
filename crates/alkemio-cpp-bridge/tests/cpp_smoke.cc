@@ -263,9 +263,16 @@ int main() {
            alkemio::cpp_bridge::CppDockedMemoLayoutMode::ReferenceStripSideDiscussion);
     assert(alkemio::cpp_bridge::resolve_docked_memo_layout(900) ==
            alkemio::cpp_bridge::CppDockedMemoLayoutMode::ReferenceStripOverlayDrawer);
-    assert(!alkemio::cpp_bridge::should_show_poll_results(false, false, false));
-    assert(alkemio::cpp_bridge::should_show_poll_results(false, true, false));
-    assert(alkemio::cpp_bridge::should_show_poll_results(false, false, true));
+    assert(alkemio::cpp_bridge::should_show_poll_results(
+        false, alkemio::cpp_bridge::CppPollResultsVisibility::Visible, true));
+    assert(!alkemio::cpp_bridge::should_show_poll_results(
+        false, alkemio::cpp_bridge::CppPollResultsVisibility::Hidden, true));
+    assert(alkemio::cpp_bridge::should_show_poll_results(
+        true, alkemio::cpp_bridge::CppPollResultsVisibility::Hidden, true));
+    assert(alkemio::cpp_bridge::should_show_poll_total(
+        false, alkemio::cpp_bridge::CppPollResultsVisibility::TotalOnly, true));
+    assert(!alkemio::cpp_bridge::should_show_poll_total(
+        false, alkemio::cpp_bridge::CppPollResultsVisibility::Hidden, true));
 
     // WP-M6: MatrixRTC signaling + LiveKit WebRTC media bridge smoke checks
     auto badJoin = client->join_call("invalid-uuid", "call-1");

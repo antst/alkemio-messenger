@@ -314,6 +314,32 @@ pub struct PollOptionItem {
     pub mine: bool,
 }
 
+/// Mirrors `server-go`'s `PollDocument.ResultsVisible` (`internal/app/post_content.go:73,131`):
+/// missing/unspecified defaults to `Visible`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PollResultsVisibility {
+    #[default]
+    Visible,
+    TotalOnly,
+    Hidden,
+}
+
+impl PollResultsVisibility {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "hidden" => Self::Hidden,
+            "total-only" | "total_only" => Self::TotalOnly,
+            _ => Self::Visible,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollContentView {
     pub question: String,
@@ -326,19 +352,31 @@ pub struct PollContentView {
     pub min_choices: u32,
     /// Maximum selectable options (`0` means unlimited).
     pub max_choices: u32,
-    /// Mirrors `server-go`'s `PollDocument.ResultsVisible == "visible"` (`WP-M7-1e`).
-    /// When `false`, clients MUST hide poll results until the user votes or the poll closes.
+    /// Mirrors `server-go`'s `PollDocument.ResultsVisible` (`Visible` by default when omitted).
     #[serde(default)]
-    pub results_visible_before_vote: bool,
+    pub results_visibility: PollResultsVisibility,
 }
 
-/// Returns `true` when poll option counts/percentages should be displayed (`docs/SPACES-UX-CONCEPT.md` §3.5).
+/// Returns `true` when per-option poll counts/percentages should be displayed, matching
+/// `server-go`'s `PollResults` (`internal/app/post_content.go:98-126`): requires the server to
+/// have supplied option counts (`has_option_counts`) AND either `Visible` or `has_voted`.
 pub fn should_show_poll_results(
-    is_closed: bool,
     has_voted: bool,
-    results_visible_before_vote: bool,
+    results_visibility: PollResultsVisibility,
+    has_option_counts: bool,
 ) -> bool {
-    is_closed || has_voted || results_visible_before_vote
+    has_option_counts && (results_visibility == PollResultsVisibility::Visible || has_voted)
+}
+
+/// Returns `true` when the poll's total voter count should be displayed, matching `server-go`'s
+/// `PollResults`: shown whenever the server sent a total and visibility is not `Hidden` (or the
+/// user has voted).
+pub fn should_show_poll_total(
+    has_voted: bool,
+    results_visibility: PollResultsVisibility,
+    has_total: bool,
+) -> bool {
+    has_total && (results_visibility != PollResultsVisibility::Hidden || has_voted)
 }
 
 /// Responsive 4-tier layout mode for a docked Memo alongside its owning object and Discussion
@@ -996,9 +1034,77 @@ mod tests {
             DockedMemoLayoutMode::ReferenceStripOverlayDrawer
         );
 
-        assert!(!should_show_poll_results(false, false, false));
-        assert!(should_show_poll_results(false, true, false));
-        assert!(should_show_poll_results(true, false, false));
-        assert!(should_show_poll_results(false, false, true));
+        assert_eq!(
+            PollResultsVisibility::from_wire(None),
+            PollResultsVisibility::Visible
+        );
+        assert_eq!(
+            PollResultsVisibility::from_wire(Some("total-only")),
+            PollResultsVisibility::TotalOnly
+        );
+        assert_eq!(
+            PollResultsVisibility::from_wire(Some("hidden")),
+            PollResultsVisibility::Hidden
+        );
+
+        // Matches server-go PollResults: Visible shows counts when present; TotalOnly shows total
+        // before vote & option counts after vote; Hidden hides both until vote (never draws empty
+        // counts when server omits them).
+        assert!(should_show_poll_results(
+            false,
+            PollResultsVisibility::Visible,
+            true
+        ));
+        assert!(!should_show_poll_results(
+            false,
+            PollResultsVisibility::Visible,
+            false
+        ));
+        assert!(!should_show_poll_results(
+            false,
+            PollResultsVisibility::TotalOnly,
+            true
+        ));
+        assert!(should_show_poll_results(
+            true,
+            PollResultsVisibility::TotalOnly,
+            true
+        ));
+        assert!(!should_show_poll_results(
+            false,
+            PollResultsVisibility::Hidden,
+            true
+        ));
+        assert!(!should_show_poll_results(
+            true,
+            PollResultsVisibility::Hidden,
+            false
+        ));
+        assert!(should_show_poll_results(
+            true,
+            PollResultsVisibility::Hidden,
+            true
+        ));
+
+        assert!(should_show_poll_total(
+            false,
+            PollResultsVisibility::Visible,
+            true
+        ));
+        assert!(should_show_poll_total(
+            false,
+            PollResultsVisibility::TotalOnly,
+            true
+        ));
+        assert!(!should_show_poll_total(
+            false,
+            PollResultsVisibility::Hidden,
+            true
+        ));
+        assert!(should_show_poll_total(
+            true,
+            PollResultsVisibility::Hidden,
+            true
+        ));
     }
 }

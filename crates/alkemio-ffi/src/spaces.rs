@@ -7,10 +7,10 @@ use alkemio_domain::{
     AlkemioNotificationItem, CachedPdfDocument, ContinueWorkingItem, DockedMemoLayoutMode,
     DocumentId, DocumentKind, EventContentView, GalleryImageView, InvitationAction,
     JoiningSpacePreview, LinkContentView, MessageId, NotificationDocumentTarget,
-    PollChoiceHintKind, PollContentView, PollOptionItem, PollSelectionEvaluation, PollStatus,
-    PostCan, PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus,
-    ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage, SpaceActivityItem,
-    SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
+    PollChoiceHintKind, PollContentView, PollOptionItem, PollResultsVisibility,
+    PollSelectionEvaluation, PollStatus, PostCan, PostContentKind, PostItem, PostOrder, PostPage,
+    PostRoomRef, PostStatus, ResolvedDocumentTarget, RoomId, RoomKind, RoomMessageContextPage,
+    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
     SpaceDocumentSummary, SpaceKind, SpaceLensState, SpaceMemberItem, SpaceMemberPage,
     SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
     WopiDocumentSession, WopiNavigationDecision, WorkObjectKind,
@@ -23,6 +23,7 @@ use alkemio_domain::{
     resolve_docked_memo_layout as domain_resolve_docked_memo_layout,
     safe_wopi_browser_url as domain_safe_wopi_browser_url,
     should_show_poll_results as domain_should_show_poll_results,
+    should_show_poll_total as domain_should_show_poll_total,
     summarize_activity_briefing as domain_summarize_activity_briefing,
 };
 use uuid::Uuid;
@@ -503,6 +504,33 @@ impl From<PollOptionItem> for FfiPollOptionItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPollResultsVisibility {
+    Visible,
+    TotalOnly,
+    Hidden,
+}
+
+impl From<PollResultsVisibility> for FfiPollResultsVisibility {
+    fn from(v: PollResultsVisibility) -> Self {
+        match v {
+            PollResultsVisibility::Visible => Self::Visible,
+            PollResultsVisibility::TotalOnly => Self::TotalOnly,
+            PollResultsVisibility::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<FfiPollResultsVisibility> for PollResultsVisibility {
+    fn from(v: FfiPollResultsVisibility) -> Self {
+        match v {
+            FfiPollResultsVisibility::Visible => Self::Visible,
+            FfiPollResultsVisibility::TotalOnly => Self::TotalOnly,
+            FfiPollResultsVisibility::Hidden => Self::Hidden,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPollContentView {
     pub question: String,
@@ -514,8 +542,8 @@ pub struct FfiPollContentView {
     pub allows_multiple: bool,
     pub min_choices: u32,
     pub max_choices: u32,
-    #[uniffi(default = false)]
-    pub results_visible_before_vote: bool,
+    #[uniffi(default = None)]
+    pub results_visibility: Option<FfiPollResultsVisibility>,
 }
 
 impl From<PollContentView> for FfiPollContentView {
@@ -530,7 +558,7 @@ impl From<PollContentView> for FfiPollContentView {
             allows_multiple: p.allows_multiple,
             min_choices: p.min_choices,
             max_choices: p.max_choices,
-            results_visible_before_vote: p.results_visible_before_vote,
+            results_visibility: Some(p.results_visibility.into()),
         }
     }
 }
@@ -1103,18 +1131,23 @@ pub struct FfiActivityBriefingGroup {
     pub section: FfiActivityBriefingSection,
     pub primary_item_id: String,
     pub item_ids: Vec<String>,
-    pub target_space_id: Option<String>,
-    pub target_space_name: Option<String>,
     pub target_post_id: Option<String>,
     pub target_title: Option<String>,
     pub actor_names: Vec<String>,
-    pub reason_kind: FfiActivityGroupReasonKind,
-    pub reason_actor: Option<String>,
-    pub reason_excerpt: Option<String>,
     pub total_count: u32,
     pub unread_count: u32,
     pub latest_created_at_ms: i64,
     pub is_grouped: bool,
+    #[uniffi(default = None)]
+    pub target_space_id: Option<String>,
+    #[uniffi(default = None)]
+    pub target_space_name: Option<String>,
+    #[uniffi(default = None)]
+    pub reason_kind: Option<FfiActivityGroupReasonKind>,
+    #[uniffi(default = None)]
+    pub reason_actor: Option<String>,
+    #[uniffi(default = None)]
+    pub reason_excerpt: Option<String>,
 }
 
 impl From<ActivityBriefingGroup> for FfiActivityBriefingGroup {
@@ -1124,18 +1157,18 @@ impl From<ActivityBriefingGroup> for FfiActivityBriefingGroup {
             section: g.section.into(),
             primary_item_id: g.primary_item_id.to_string(),
             item_ids: g.item_ids.into_iter().map(|id| id.to_string()).collect(),
-            target_space_id: g.target_space_id.map(|id| id.to_string()),
-            target_space_name: g.target_space_name,
             target_post_id: g.target_post_id.map(|id| id.to_string()),
             target_title: g.target_title,
             actor_names: g.actor_names,
-            reason_kind: g.reason_kind.into(),
-            reason_actor: g.reason_actor,
-            reason_excerpt: g.reason_excerpt,
             total_count: g.total_count,
             unread_count: g.unread_count,
             latest_created_at_ms: g.latest_created_at_ms,
             is_grouped: g.is_grouped,
+            target_space_id: g.target_space_id.map(|id| id.to_string()),
+            target_space_name: g.target_space_name,
+            reason_kind: Some(g.reason_kind.into()),
+            reason_actor: g.reason_actor,
+            reason_excerpt: g.reason_excerpt,
         }
     }
 }
@@ -1223,11 +1256,20 @@ pub fn summarize_activity_briefing(
 
 #[uniffi::export]
 pub fn should_show_poll_results(
-    is_closed: bool,
     has_voted: bool,
-    results_visible_before_vote: bool,
+    results_visibility: FfiPollResultsVisibility,
+    has_option_counts: bool,
 ) -> bool {
-    domain_should_show_poll_results(is_closed, has_voted, results_visible_before_vote)
+    domain_should_show_poll_results(has_voted, results_visibility.into(), has_option_counts)
+}
+
+#[uniffi::export]
+pub fn should_show_poll_total(
+    has_voted: bool,
+    results_visibility: FfiPollResultsVisibility,
+    has_total: bool,
+) -> bool {
+    domain_should_show_poll_total(has_voted, results_visibility.into(), has_total)
 }
 
 #[uniffi::export]

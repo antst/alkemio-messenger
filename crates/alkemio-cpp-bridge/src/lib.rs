@@ -19,9 +19,9 @@ use alkemio_domain::{
     ContinueWorkingItem, DockedMemoLayoutMode, DocumentId, DocumentKind, DomainError, DomainResult,
     Draft, InvitationAction, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId,
     MessageReader, NotificationDecision, NotificationDocumentTarget, NotificationPolicyInput,
-    NotificationScope, NotificationSound, PollChoiceHintKind, PostOrder, PresenceState,
-    ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup,
-    ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    NotificationScope, NotificationSound, PollChoiceHintKind, PollResultsVisibility, PostOrder,
+    PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind,
+    ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
     ScreenShareOptimization, SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem,
     SharedContentKind, SpaceLensState, SyncStatus, TimelineItem, UpdateActorProfileInput,
     UserContactPolicy, UserDirectoryEntry, WopiDocumentSession, WopiNavigationDecision,
@@ -46,7 +46,8 @@ use alkemio_domain::{
     resolve_call_surface as domain_resolve_call_surface,
     resolve_docked_memo_layout as domain_resolve_docked_memo_layout,
     safe_wopi_browser_url as domain_safe_wopi_browser_url, search_emojis as domain_search_emojis,
-    should_show_poll_results as domain_should_show_poll_results, strip_leading_reply_quote_plain,
+    should_show_poll_results as domain_should_show_poll_results,
+    should_show_poll_total as domain_should_show_poll_total, strip_leading_reply_quote_plain,
     summarize_activity_briefing as domain_summarize_activity_briefing,
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
     trailing_mention_query as domain_trailing_mention_query,
@@ -534,6 +535,13 @@ pub mod ffi {
         pub earlier_count: u32,
         pub distinct_space_count: u32,
         pub still_open_expanded_by_default: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppPollResultsVisibility {
+        Visible,
+        TotalOnly,
+        Hidden,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2618,9 +2626,14 @@ pub mod ffi {
             completed_queue_item_ids: &[String],
         ) -> CppActivityBriefingSummary;
         fn should_show_poll_results(
-            is_closed: bool,
             has_voted: bool,
-            results_visible_before_vote: bool,
+            results_visibility: CppPollResultsVisibility,
+            has_option_counts: bool,
+        ) -> bool;
+        fn should_show_poll_total(
+            has_voted: bool,
+            results_visibility: CppPollResultsVisibility,
+            has_total: bool,
         ) -> bool;
         fn resolve_docked_memo_layout(window_width_logical: u32) -> CppDockedMemoLayoutMode;
         fn evaluate_poll_selection(
@@ -4358,12 +4371,36 @@ pub fn summarize_activity_briefing(
     }
 }
 
+fn map_poll_results_visibility(v: ffi::CppPollResultsVisibility) -> PollResultsVisibility {
+    match v {
+        ffi::CppPollResultsVisibility::TotalOnly => PollResultsVisibility::TotalOnly,
+        ffi::CppPollResultsVisibility::Hidden => PollResultsVisibility::Hidden,
+        _ => PollResultsVisibility::Visible,
+    }
+}
+
 pub fn should_show_poll_results(
-    is_closed: bool,
     has_voted: bool,
-    results_visible_before_vote: bool,
+    results_visibility: ffi::CppPollResultsVisibility,
+    has_option_counts: bool,
 ) -> bool {
-    domain_should_show_poll_results(is_closed, has_voted, results_visible_before_vote)
+    domain_should_show_poll_results(
+        has_voted,
+        map_poll_results_visibility(results_visibility),
+        has_option_counts,
+    )
+}
+
+pub fn should_show_poll_total(
+    has_voted: bool,
+    results_visibility: ffi::CppPollResultsVisibility,
+    has_total: bool,
+) -> bool {
+    domain_should_show_poll_total(
+        has_voted,
+        map_poll_results_visibility(results_visibility),
+        has_total,
+    )
 }
 
 pub fn resolve_docked_memo_layout(window_width_logical: u32) -> ffi::CppDockedMemoLayoutMode {
