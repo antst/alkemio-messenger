@@ -565,6 +565,7 @@ pub mod ffi {
     pub struct CppActivityFeedTapInput {
         pub has_native_document_target: bool,
         pub has_matched_chat_room: bool,
+        pub has_http_url: bool,
         pub is_compact_phone: bool,
         pub force_browser: bool,
     }
@@ -4609,6 +4610,7 @@ pub fn resolve_activity_feed_tap(
     match alkemio_domain::resolve_activity_feed_tap(alkemio_domain::ActivityFeedTapInput {
         has_native_document_target: input.has_native_document_target,
         has_matched_chat_room: input.has_matched_chat_room,
+        has_http_url: input.has_http_url,
         is_compact_phone: input.is_compact_phone,
         force_browser: input.force_browser,
     }) {

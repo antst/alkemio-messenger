@@ -2931,6 +2931,9 @@ impl MatrixAdapter {
     /// reconciled/history latest message so subsequent metadata-only ticks (such as
     /// cross-device `m.fully_read` / receipt projections) never re-emit an older preview.
     /// Fenced by `expected_reset_epoch` so a concurrent VC reset can never be undone.
+    ///
+    /// Lock order MUST stay `room_reset_epochs` -> `latest_preview_by_room` to match the
+    /// Sliding Sync eviction blocks and prevent any lock-order inversion with `mark_room_reset`.
     pub async fn sync_reconciled_preview(
         &self,
         room_id: RoomId,
@@ -2939,45 +2942,12 @@ impl MatrixAdapter {
         preview: Option<String>,
         ts_ms: i64,
     ) {
-        let cur_epoch = self.room_reset_epoch(room_id).await;
-        if cur_epoch != expected_reset_epoch {
+        let epochs = self.room_reset_epochs.read().await;
+        if epochs.get(&room_id).copied().unwrap_or(0) != expected_reset_epoch {
             return;
         }
         let mut guard = self.latest_preview_by_room.write().await;
-        // Re-check reset epoch while holding the preview write lock so an interleaved
-        // `mark_room_reset` cannot be overwritten.
-        if self
-            .room_reset_epochs
-            .read()
-            .await
-            .get(&room_id)
-            .copied()
-            .unwrap_or(0)
-            != expected_reset_epoch
-        {
-            return;
-        }
-        let should_update = guard.get(&room_id).is_none_or(|cur| {
-            ts_ms > cur.ts_ms || (ts_ms == cur.ts_ms && id.0 >= cur.id.0) || cur.id == id
-        });
-        if !should_update {
-            return;
-        }
-        match preview {
-            Some(text) => {
-                guard.insert(
-                    room_id,
-                    LatestPreview {
-                        id,
-                        preview: text,
-                        ts_ms,
-                    },
-                );
-            }
-            None => {
-                guard.remove(&room_id);
-            }
-        }
+        apply_reconciled_preview(&mut guard, room_id, id, preview, ts_ms);
     }
 
     /// Returns the set of rooms whose reset epoch advanced since `pre_tick`.
@@ -3000,6 +2970,36 @@ impl MatrixAdapter {
             .post_json("/_matrix/client/v3/logout", &serde_json::json!({}))
             .await?;
         Ok(())
+    }
+}
+
+fn apply_reconciled_preview(
+    previews: &mut HashMap<RoomId, LatestPreview>,
+    room_id: RoomId,
+    id: MessageId,
+    preview: Option<String>,
+    ts_ms: i64,
+) {
+    let should_update = previews.get(&room_id).is_none_or(|cur| {
+        ts_ms > cur.ts_ms || (ts_ms == cur.ts_ms && id.0 >= cur.id.0) || cur.id == id
+    });
+    if !should_update {
+        return;
+    }
+    match preview {
+        Some(text) => {
+            previews.insert(
+                room_id,
+                LatestPreview {
+                    id,
+                    preview: text,
+                    ts_ms,
+                },
+            );
+        }
+        None => {
+            previews.remove(&room_id);
+        }
     }
 }
 
@@ -3346,5 +3346,29 @@ mod mxc_tests {
             &[],
         );
         assert_eq!(offline["set_presence"], serde_json::json!("offline"));
+    }
+
+    #[test]
+    fn apply_reconciled_preview_advances_monotonically_and_clears_redacted_latest() {
+        let mut previews = std::collections::HashMap::new();
+        let room_id = super::RoomId(uuid::Uuid::new_v4());
+        let m1 = super::MessageId(uuid::Uuid::new_v4());
+        let m2 = super::MessageId(uuid::Uuid::new_v4());
+
+        super::apply_reconciled_preview(&mut previews, room_id, m1, Some("Old M1".into()), 1_000);
+        assert_eq!(previews[&room_id].id, m1);
+
+        // Newer reconciled message M2 replaces M1.
+        super::apply_reconciled_preview(&mut previews, room_id, m2, Some("New M2".into()), 2_000);
+        assert_eq!(previews[&room_id].id, m2);
+        assert_eq!(previews[&room_id].preview, "New M2");
+
+        // Older M1 cannot regress M2.
+        super::apply_reconciled_preview(&mut previews, room_id, m1, Some("Stale M1".into()), 1_000);
+        assert_eq!(previews[&room_id].id, m2);
+
+        // Redacted M2 (`preview = None`) evicts the stale cached preview cleanly.
+        super::apply_reconciled_preview(&mut previews, room_id, m2, None, 2_000);
+        assert!(!previews.contains_key(&room_id));
     }
 }

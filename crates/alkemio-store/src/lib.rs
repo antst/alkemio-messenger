@@ -3208,19 +3208,18 @@ impl LocalStore {
                     Some(pid) => message_timestamp_on(&tx, &room_key, pid)?,
                     None => None,
                 };
-                let concurrent_sync_pending = expected_fence
-                    .map(|(_, captured_rev)| {
-                        tx.query_row(
+                let concurrent_sync_pending = match expected_fence {
+                    Some((_, captured_rev)) => tx
+                        .query_row(
                             "SELECT dirty_rev FROM room_sync_state WHERE room_id = ?1",
                             params![room_key],
                             |r| r.get::<_, i64>(0),
                         )
                         .optional()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|cur_rev| cur_rev != captured_rev)
-                    })
-                    .unwrap_or(false);
+                        .map_err(sql_err)?
+                        .is_some_and(|cur_rev| cur_rev != captured_rev),
+                    None => false,
+                };
                 // Compare `latest` against `prev_id`'s OWN verified timestamp rather than
                 // `room.last_message_ts_ms` (which may be inflated by non-message events such as
                 // reactions, receipts, or Sliding Sync `recency_stamp`). When `prev_id` is not
@@ -18559,6 +18558,72 @@ mod tests {
         assert_eq!(
             after_fresh.last_message_preview.as_deref(),
             Some("Fresh sync M4")
+        );
+
+        // 6. Concurrent Sliding Sync race: while reconcile was in flight (captured_rev),
+        //    a newer uncached event M5 (ts = 4000) bumped `dirty_rev` and `last_message_id`.
+        //    Committing the older reconcile page (M3 at ts = 2800) MUST NOT regress M5!
+        let m5_id = MessageId(Uuid::new_v4());
+        store.mark_rooms_dirty(&[room_id]).unwrap();
+        let stale_snap = store.snapshot_dirty_room(room_id).unwrap().unwrap();
+        let mut concurrent_m5 = sample_room(room_id.0, RoomKind::Direct, false, 4_000, 1);
+        concurrent_m5.last_message_id = Some(m5_id);
+        concurrent_m5.last_message_preview = Some("In-flight M5".into());
+        store.sync_rooms(&[concurrent_m5]).unwrap();
+        store.mark_rooms_dirty(&[room_id]).unwrap();
+        store
+            .complete_room_reconcile_with_edit_work(
+                RoomReconcileCommit {
+                    room_id,
+                    items: &[m1, m2],
+                    event_timestamps: &[],
+                    missing_events: &[],
+                    rechecked_fully_read: FullyReadRecheckOutcome::NotRequested,
+                    relation_links: &[],
+                    redacted_reactions: &[],
+                    newest_event_id: Some(m2_id),
+                    expected_fence: Some((stale_snap.membership_gen, stale_snap.dirty_rev)),
+                    max_event_write_seq: Some(stale_snap.event_write_seq),
+                    cleared_targets: &stale_snap.dirty_targets,
+                },
+                &[],
+                &HashMap::new(),
+                &[],
+                &HashMap::new(),
+                Some(stale_snap.history_read_ticket),
+            )
+            .unwrap();
+        let after_race = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_race.last_message_id, Some(m5_id));
+        assert_eq!(
+            after_race.last_message_preview.as_deref(),
+            Some("In-flight M5")
+        );
+
+        // 7. Thread reply fetched via `upsert_messages_batch_fenced` becoming newest message
+        //    updates the room preview cleanly.
+        let reply_id = MessageId(Uuid::new_v4());
+        let mut thread_reply = sample_sent(room_id, reply_id, "Latest thread reply");
+        thread_reply.timestamp_ms = 5_000;
+        thread_reply.thread_root_id = Some(m2_id);
+        let fence2 = store.snapshot_room_read_fence(room_id).unwrap();
+        let reply_outcome = store
+            .upsert_messages_batch_fenced(
+                room_id,
+                fence2,
+                &[thread_reply],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+                &[],
+            )
+            .unwrap();
+        assert!(reply_outcome.preview_cleared);
+        let after_reply = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_reply.last_message_id, Some(reply_id));
+        assert_eq!(
+            after_reply.last_message_preview.as_deref(),
+            Some("Latest thread reply")
         );
     }
 }

@@ -209,11 +209,14 @@ int main() {
     assert(alkemio::cpp_bridge::is_personal_mention_notification("user_mentioned"));
     assert(!alkemio::cpp_bridge::is_personal_mention_notification("organization_mention"));
     assert(alkemio::cpp_bridge::resolve_activity_feed_tap(
-               alkemio::cpp_bridge::CppActivityFeedTapInput{false, false, true, false}) ==
+               alkemio::cpp_bridge::CppActivityFeedTapInput{false, false, true, true, false}) ==
            alkemio::cpp_bridge::CppActivityFeedTapAction::SelectOrPushDetail);
     assert(alkemio::cpp_bridge::resolve_activity_feed_tap(
-               alkemio::cpp_bridge::CppActivityFeedTapInput{true, false, true, false}) ==
+               alkemio::cpp_bridge::CppActivityFeedTapInput{true, false, true, true, false}) ==
            alkemio::cpp_bridge::CppActivityFeedTapAction::OpenDocument);
+    assert(alkemio::cpp_bridge::resolve_activity_feed_tap(
+               alkemio::cpp_bridge::CppActivityFeedTapInput{false, false, false, false, true}) ==
+           alkemio::cpp_bridge::CppActivityFeedTapAction::SelectOrPushDetail);
     assert(alkemio::cpp_bridge::resolve_activity_open_target(
                alkemio::cpp_bridge::CppActivityOpenTargetInput{
                    true, false, true, true, true, false, false, false}) ==

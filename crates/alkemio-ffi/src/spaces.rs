@@ -1474,6 +1474,7 @@ impl From<ActivityFeedTapAction> for FfiActivityFeedTapAction {
 pub struct FfiActivityFeedTapInput {
     pub has_native_document_target: bool,
     pub has_matched_chat_room: bool,
+    pub has_http_url: bool,
     pub is_compact_phone: bool,
     pub force_browser: bool,
 }
@@ -1483,6 +1484,7 @@ impl From<FfiActivityFeedTapInput> for ActivityFeedTapInput {
         Self {
             has_native_document_target: v.has_native_document_target,
             has_matched_chat_room: v.has_matched_chat_room,
+            has_http_url: v.has_http_url,
             is_compact_phone: v.is_compact_phone,
             force_browser: v.force_browser,
         }

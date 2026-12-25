@@ -330,6 +330,8 @@ pub struct ActivityFeedTapInput {
     pub has_native_document_target: bool,
     /// `true` iff the item resolves to an already-known native Matrix Chat room in `Chats`.
     pub has_matched_chat_room: bool,
+    /// `true` iff a safe HTTP(S) fallback URL is available (required when `force_browser` is set).
+    pub has_http_url: bool,
     /// `true` on single-column compact phones (iPhone, Android phone); `false` on split layouts.
     pub is_compact_phone: bool,
     /// `true` when the user explicitly requested external browser open (e.g. `Cmd+Click`).
@@ -382,7 +384,11 @@ pub struct ActivityOpenTargetInput {
 /// collapsed stacked group card, or expanded stacked child row).
 pub fn resolve_activity_feed_tap(input: ActivityFeedTapInput) -> ActivityFeedTapAction {
     if input.force_browser {
-        return ActivityFeedTapAction::OpenBrowser;
+        return if input.has_http_url {
+            ActivityFeedTapAction::OpenBrowser
+        } else {
+            ActivityFeedTapAction::SelectOrPushDetail
+        };
     }
     if input.is_compact_phone {
         if input.has_native_document_target {
@@ -1486,6 +1492,7 @@ mod tests {
             resolve_activity_feed_tap(ActivityFeedTapInput {
                 has_native_document_target: true,
                 has_matched_chat_room: false,
+                has_http_url: true,
                 is_compact_phone: true,
                 force_browser: false,
             }),
@@ -1495,6 +1502,7 @@ mod tests {
             resolve_activity_feed_tap(ActivityFeedTapInput {
                 has_native_document_target: false,
                 has_matched_chat_room: true,
+                has_http_url: true,
                 is_compact_phone: true,
                 force_browser: false,
             }),
@@ -1505,6 +1513,7 @@ mod tests {
             resolve_activity_feed_tap(ActivityFeedTapInput {
                 has_native_document_target: false,
                 has_matched_chat_room: false,
+                has_http_url: true,
                 is_compact_phone: true,
                 force_browser: false,
             }),
@@ -1515,20 +1524,32 @@ mod tests {
             resolve_activity_feed_tap(ActivityFeedTapInput {
                 has_native_document_target: true,
                 has_matched_chat_room: true,
+                has_http_url: true,
                 is_compact_phone: false,
                 force_browser: false,
             }),
             ActivityFeedTapAction::SelectOrPushDetail
         );
-        // Explicit Cmd+Click opens browser regardless of layout.
+        // Explicit Cmd+Click opens browser only when an HTTP(S) URL exists; otherwise falls back to Detail.
         assert_eq!(
             resolve_activity_feed_tap(ActivityFeedTapInput {
                 has_native_document_target: true,
                 has_matched_chat_room: false,
+                has_http_url: true,
                 is_compact_phone: false,
                 force_browser: true,
             }),
             ActivityFeedTapAction::OpenBrowser
+        );
+        assert_eq!(
+            resolve_activity_feed_tap(ActivityFeedTapInput {
+                has_native_document_target: true,
+                has_matched_chat_room: false,
+                has_http_url: false,
+                is_compact_phone: false,
+                force_browser: true,
+            }),
+            ActivityFeedTapAction::SelectOrPushDetail
         );
     }
 
