@@ -11,26 +11,25 @@ pub(super) fn file_id(bytes: &[u8]) -> String {
         0x10325476,
         0xc3d2e1f0,
     ];
-    let mut blocks = bytes.chunks_exact(64);
-    for block in &mut blocks {
-        compress(&mut state, block.try_into().expect("full SHA-1 block"));
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
     }
-    let rest = blocks.remainder();
     let mut tail = [0u8; 128];
     tail[..rest.len()].copy_from_slice(rest);
     tail[rest.len()] = 0x80;
     let end = if rest.len() < 56 { 64 } else { 128 };
     tail[end - 8..end].copy_from_slice(&(bytes.len() as u64).wrapping_mul(8).to_be_bytes());
-    for block in tail[..end].chunks_exact(64) {
-        compress(&mut state, block.try_into().expect("full SHA-1 block"));
+    for block in tail[..end].as_chunks::<64>().0 {
+        compress(&mut state, block);
     }
     state.map(|word| format!("{word:08x}")).join("")
 }
 
 fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
     let mut schedule = [0u32; 80];
-    for (word, bytes) in schedule.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes(bytes.try_into().expect("SHA-1 word"));
+    for (word, bytes) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
     for i in 16..80 {
         schedule[i] = (schedule[i - 3] ^ schedule[i - 8] ^ schedule[i - 14] ^ schedule[i - 16])
