@@ -3874,5 +3874,82 @@ Item {
                 bar.destroy()
             }
         }
+
+        function test_spaces_switcher_virtualizes_500_plus_spaces() {
+            const manyOther = []
+            for (let i = 0; i < 520; ++i) {
+                manyOther.push({
+                    id: "space-bulk-" + i,
+                    display_name: "Space " + i,
+                    avatar_monogram: "S" + (i % 10),
+                    avatar_color_index: i % 6,
+                    current_stage_name: "Explore",
+                    member_count: 12
+                })
+            }
+            const bulkMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string activeSpaceLensId: ""
+                    property bool spacesSwitcherOpen: true
+                    property bool forumActive: false
+                    property bool forumAvailable: true
+                    property bool spaceReviewMode: false
+                    property bool spaceOutlineVisible: false
+                    property string spaceScope: "all"
+                    property string activeSpaceStageId: ""
+                    property var spaceVisibleStages: []
+                    property var activeSpaceDetail: ({})
+                    property var mySpaces: []
+                    property var pinnedSpaces: [
+                        { id: "space-pin-1", display_name: "Pinned Hub", avatar_monogram: "PH", avatar_color_index: 1, current_stage_name: "Active" }
+                    ]
+                    property var otherSpaces: []
+                    property var continueWorkingItems: [
+                        { id: "cw-1", title: "Draft brief", space_title: "Pinned Hub", is_local_draft: true, publish_state: "draft" }
+                    ]
+                    property var spaceNeedsYouItems: []
+                    property var spaceWorkingListPosts: []
+                    property var spaceDrafts: []
+                    property var activePostResponses: []
+                    property var activePostDetail: ({})
+                    property bool spacePostsHasNextPage: false
+                }
+            `, testRoot)
+            bulkMock.otherSpaces = manyOther
+            bulkMock.mySpaces = bulkMock.pinnedSpaces.concat(manyOther)
+
+            const sbComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpacesSidebarPane.qml")
+            compare(sbComp.status, Component.Ready)
+            const sb = sbComp.createObject(testRoot, { appController: bulkMock, width: 300, height: 600 })
+            verify(sb !== null)
+            try {
+                waitForRendering(sb)
+                const listView = findChild(sb, "spacesSwitcherList")
+                verify(listView !== null)
+                verify(listView.count > 520)
+                // Virtualization invariant: top rows exist, far-offscreen rows (e.g. #500) are NOT eagerly instantiated!
+                verify(findChild(sb, "spacesSectionContinueWorking") !== null)
+                verify(findChild(sb, "spacesSectionPinned") !== null)
+                verify(findChild(sb, "spacePinnedRow_space-pin-1") !== null)
+                verify(findChild(sb, "spacesSectionOtherOrAll") !== null)
+                verify(findChild(sb, "spaceSwitcherRow_space-bulk-0") !== null)
+                verify(findChild(sb, "spaceSwitcherRow_space-bulk-500") === null)
+
+                // Scrolling to the end materializes the tail Space & Platform Forum entry cleanly
+                listView.positionViewAtEnd()
+                waitForRendering(sb)
+                verify(findChild(sb, "spacesForumEntryRow") !== null)
+
+                // Switching into an active Space Lens empties the virtualized Switcher entries
+                bulkMock.activeSpaceLensId = "space-pin-1"
+                bulkMock.spacesSwitcherOpen = false
+                waitForRendering(sb)
+                compare(listView.count, 0)
+            } finally {
+                sb.destroy()
+                bulkMock.destroy()
+            }
+        }
     }
 }

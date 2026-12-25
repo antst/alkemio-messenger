@@ -230,7 +230,14 @@ public struct SpaceWorkingListView: View {
             }
 
             if let detail = store.activeSpaceDetail, (detail.can.createPost || detail.can.createDocument) {
-                Menu {
+                ClarityIconMenu(
+                    icon: .actionPlus,
+                    size: 14,
+                    lineWidth: 1.9,
+                    buttonSize: 26,
+                    helpText: ClarityStrings.spacesQuickCreate,
+                    foreground: ClarityTokens.Colors.accent
+                ) {
                     if detail.can.createPost {
                         Button(ClarityStrings.spacesNewPost) {
                             store.beginNewPostDraft(
@@ -241,23 +248,32 @@ public struct SpaceWorkingListView: View {
                                 kind: .text
                             )
                         }
+                        Button(ClarityStrings.spacesCreateWhiteboard) {
+                            store.beginNewPostDraft(
+                                spaceId: detail.summary.id,
+                                parentId: detail.summary.id,
+                                parentIsPost: false,
+                                stageId: store.activeSpaceStageId,
+                                kind: .whiteboard
+                            )
+                        }
+                        Button(ClarityStrings.spacesCreateMemo) {
+                            store.beginNewPostDraft(
+                                spaceId: detail.summary.id,
+                                parentId: detail.summary.id,
+                                parentIsPost: false,
+                                stageId: store.activeSpaceStageId,
+                                kind: .memo
+                            )
+                        }
                     }
                     if detail.can.createDocument {
+                        if detail.can.createPost { Divider() }
                         Button(ClarityStrings.spacesCreateOfficeDoc) {
                             store.showStandaloneDocSheet = true
                         }
                     }
-                } label: {
-                    ClarityIconView(.actionPlus, size: 14, lineWidth: 1.9)
-                        .foregroundStyle(ClarityTokens.Colors.accent)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(ClarityStrings.spacesQuickCreate)
-                .accessibilityLabel(ClarityStrings.spacesQuickCreate)
             }
 
             if let space = store.activeSpaceSummary {

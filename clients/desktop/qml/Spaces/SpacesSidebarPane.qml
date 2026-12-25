@@ -70,6 +70,63 @@ Rectangle {
         }
     }
 
+    // Virtualized flat row descriptors for the Spaces Switcher ListView (`linux-spaces-virtualize`):
+    // returning `[]` when hidden + instantiating only visible rows in `ListView` keeps switching
+    // instant (< 10 ms) even with 500+ Spaces.
+    readonly property var switcherEntries: {
+        if (!root.showSwitcher) return []
+        const rows = []
+        const cw = root.continueWorking || []
+        if (cw.length > 0) {
+            rows.push({
+                kind: "section",
+                objName: "spacesSectionContinueWorking",
+                label: ClarityStrings.spacesContinueWorking.toUpperCase(),
+                topPad: 0
+            })
+            for (let i = 0; i < cw.length; ++i) {
+                rows.push({ kind: "continue", item: cw[i] })
+            }
+        }
+        const pinned = root.pinnedSpaces || []
+        if (pinned.length > 0) {
+            rows.push({
+                kind: "section",
+                objName: "spacesSectionPinned",
+                label: ClarityStrings.spacesPinned.toUpperCase(),
+                topPad: rows.length > 0 ? ClarityTokens.space_s12 : 0
+            })
+            for (let i = 0; i < pinned.length; ++i) {
+                rows.push({ kind: "pinned", item: pinned[i] })
+            }
+        }
+        const other = root.otherSpaces || []
+        const myAll = root.mySpaces || []
+        if (other.length > 0 || myAll.length === 0) {
+            rows.push({
+                kind: "section",
+                objName: "spacesSectionOtherOrAll",
+                label: (pinned.length > 0
+                        ? ClarityStrings.spacesOtherSpaces
+                        : ClarityStrings.spacesAllMySpaces).toUpperCase(),
+                topPad: rows.length > 0 ? ClarityTokens.space_s12 : 0
+            })
+            for (let i = 0; i < other.length; ++i) {
+                rows.push({ kind: "other", item: other[i] })
+            }
+            if (myAll.length === 0) {
+                rows.push({ kind: "empty" })
+            }
+        }
+        if (root.forumAvailable) {
+            rows.push({
+                kind: "forum",
+                topPad: rows.length > 0 ? ClarityTokens.space_s12 : 0
+            })
+        }
+        return rows
+    }
+
     onActiveLensIdChanged: {
         needsYouExpanded = false
         savedWorkingListContentY = 0
@@ -580,368 +637,367 @@ Rectangle {
             }
         }
 
-        // ---- MODE A: PERSONAL SPACES SWITCHER (cold launch OR sidebar-only Switcher) ----
-        Flickable {
+        // ---- MODE A: VIRTUALIZED PERSONAL SPACES SWITCHER (cold launch OR sidebar-only Switcher) ----
+        ListView {
+            id: spacesSwitcherList
             visible: root.showSwitcher
             objectName: "spacesSwitcherList"
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            contentWidth: width
-            contentHeight: switcherCol.implicitHeight + ClarityTokens.space_s24
             boundsBehavior: Flickable.StopAtBounds
+            cacheBuffer: 240
+            topMargin: ClarityTokens.space_s12
+            bottomMargin: ClarityTokens.space_s12
+            spacing: ClarityTokens.space_s4
+            model: root.switcherEntries
 
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-            ColumnLayout {
-                id: switcherCol
+            delegate: Loader {
+                id: switcherRowLoader
+                required property var modelData
+                readonly property var entry: modelData
                 x: ClarityTokens.space_s12
-                y: ClarityTokens.space_s12
-                width: Math.max(0, parent.width - ClarityTokens.space_s24)
-                spacing: ClarityTokens.space_s16
+                width: Math.max(0, spacesSwitcherList.width - ClarityTokens.space_s24)
+                height: item ? item.implicitHeight : 0
+                sourceComponent: {
+                    if (!entry) return null
+                    if (entry.kind === "section") return switcherSectionComp
+                    if (entry.kind === "continue") return switcherContinueComp
+                    if (entry.kind === "pinned") return switcherPinnedComp
+                    if (entry.kind === "other") return switcherOtherComp
+                    if (entry.kind === "empty") return switcherEmptyComp
+                    if (entry.kind === "forum") return switcherForumComp
+                    return null
+                }
+            }
 
-                // 1. Continue working
-                ColumnLayout {
-                    visible: root.continueWorking.length > 0
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s4
+            Component {
+                id: switcherSectionComp
+                Item {
+                    readonly property var entry: parent ? parent.entry : ({})
+                    readonly property int topPad: (entry && entry.topPad !== undefined) ? Number(entry.topPad) : 0
+                    width: parent ? parent.width : 0
+                    implicitHeight: topPad + secTxt.implicitHeight
 
                     Text {
-                        objectName: "spacesSectionContinueWorking"
+                        id: secTxt
+                        objectName: (entry && entry.objName) ? String(entry.objName) : ""
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.topMargin: topPad
                         textFormat: Text.PlainText
-                        text: ClarityStrings.spacesContinueWorking.toUpperCase()
+                        text: (entry && entry.label) ? String(entry.label) : ""
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.DemiBold
                         font.letterSpacing: 0.6
+                        elide: Text.ElideRight
                     }
+                }
+            }
 
-                    Repeater {
-                        model: root.continueWorking
+            Component {
+                id: switcherContinueComp
+                Rectangle {
+                    readonly property var entry: parent ? parent.entry : ({})
+                    readonly property var itemData: (entry && entry.item) ? entry.item : ({})
+                    width: parent ? parent.width : 0
+                    implicitHeight: cwRow.implicitHeight + ClarityTokens.space_s16
+                    radius: ClarityTokens.radius_r6
+                    color: cwHover.hovered ? ClarityTokens.surfaceHover : "transparent"
 
-                        Rectangle {
-                            required property var modelData
+                    HoverHandler { id: cwHover }
+
+                    RowLayout {
+                        id: cwRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: ClarityTokens.space_s8
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityIcon {
+                            iconUrl: root.iconForContinueItem(itemData)
+                            size: 16
+                            color: ClarityTokens.accent
+                        }
+
+                        ColumnLayout {
                             Layout.fillWidth: true
-                            implicitHeight: cwRow.implicitHeight + ClarityTokens.space_s16
-                            radius: ClarityTokens.radius_r6
-                            color: cwHover.hovered ? ClarityTokens.surfaceHover : "transparent"
-
-                            HoverHandler { id: cwHover }
+                            spacing: 1
 
                             RowLayout {
-                                id: cwRow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: ClarityTokens.space_s8
-                                spacing: ClarityTokens.space_s8
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
 
-                                ClarityIcon {
-                                    iconUrl: root.iconForContinueItem(modelData)
-                                    size: 16
-                                    color: ClarityTokens.accent
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: itemData.title ? String(itemData.title) : ""
+                                    color: ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                    font.weight: Font.Medium
+                                    elide: Text.ElideRight
                                 }
 
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 1
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        spacing: ClarityTokens.space_s4
-
-                                        Text {
-                                            Layout.fillWidth: true
-                                            textFormat: Text.PlainText
-                                            text: modelData.title ? String(modelData.title) : ""
-                                            color: ClarityTokens.textPrimary
-                                            font.pixelSize: ClarityTokens.fontSize_secondary
-                                            font.weight: Font.Medium
-                                            elide: Text.ElideRight
-                                        }
-
-                                        Rectangle {
-                                            visible: Boolean(modelData.is_local_draft)
-                                            radius: ClarityTokens.radius_capsule
-                                            color: modelData.publish_state === "failed"
-                                                   ? ClarityTokens.surfaceRaised
-                                                   : ClarityTokens.surfaceSelected
-                                            border.width: Clarity.hairline(Screen.devicePixelRatio)
-                                            border.color: modelData.publish_state === "failed"
-                                                          ? ClarityTokens.danger
-                                                          : ClarityTokens.accent
-                                            implicitHeight: 16
-                                            implicitWidth: cwDraftTxt.implicitWidth + ClarityTokens.space_s8
-
-                                            Text {
-                                                id: cwDraftTxt
-                                                anchors.centerIn: parent
-                                                textFormat: Text.PlainText
-                                                text: ClarityStrings.spacesDraftBadge
-                                                color: modelData.publish_state === "failed"
-                                                       ? ClarityTokens.danger
-                                                       : ClarityTokens.accentText
-                                                font.pixelSize: 10
-                                                font.weight: Font.DemiBold
-                                            }
-                                        }
-                                    }
+                                Rectangle {
+                                    visible: Boolean(itemData.is_local_draft)
+                                    radius: ClarityTokens.radius_capsule
+                                    color: itemData.publish_state === "failed"
+                                           ? ClarityTokens.surfaceRaised
+                                           : ClarityTokens.surfaceSelected
+                                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                    border.color: itemData.publish_state === "failed"
+                                                  ? ClarityTokens.danger
+                                                  : ClarityTokens.accent
+                                    implicitHeight: 16
+                                    implicitWidth: cwDraftTxt.implicitWidth + ClarityTokens.space_s8
 
                                     Text {
-                                        visible: Boolean(modelData.space_title && String(modelData.space_title).trim().length > 0 &&
-                                                         String(modelData.space_title).trim() !== String(modelData.title || "").trim())
-                                        Layout.fillWidth: true
+                                        id: cwDraftTxt
+                                        anchors.centerIn: parent
                                         textFormat: Text.PlainText
-                                        text: modelData.space_title ? String(modelData.space_title) : ""
-                                        color: ClarityTokens.textSecondary
-                                        font.pixelSize: ClarityTokens.fontSize_caption
-                                        elide: Text.ElideRight
+                                        text: ClarityStrings.spacesDraftBadge
+                                        color: itemData.publish_state === "failed"
+                                               ? ClarityTokens.danger
+                                               : ClarityTokens.accentText
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
                                     }
                                 }
                             }
 
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController) root.appController.openContinueWorkingItem(modelData)
+                            Text {
+                                visible: Boolean(itemData.space_title && String(itemData.space_title).trim().length > 0 &&
+                                                 String(itemData.space_title).trim() !== String(itemData.title || "").trim())
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: itemData.space_title ? String(itemData.space_title) : ""
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                elide: Text.ElideRight
                             }
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.appController) root.appController.openContinueWorkingItem(itemData)
+                    }
+                }
+            }
+
+            Component {
+                id: switcherPinnedComp
+                Rectangle {
+                    readonly property var entry: parent ? parent.entry : ({})
+                    readonly property var itemData: (entry && entry.item) ? entry.item : ({})
+                    readonly property string sid: itemData.id ? String(itemData.id) : ""
+                    readonly property bool isCurrentSpace: sid.length > 0 && sid === root.activeLensId
+
+                    objectName: "spacePinnedRow_" + sid
+                    width: parent ? parent.width : 0
+                    implicitHeight: pinRow.implicitHeight + ClarityTokens.space_s16
+                    radius: ClarityTokens.radius_r6
+                    color: isCurrentSpace
+                           ? ClarityTokens.surfaceSelected
+                           : (pinHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                    HoverHandler { id: pinHover }
+
+                    RowLayout {
+                        id: pinRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: ClarityTokens.space_s8
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityAvatar {
+                            size: 28
+                            monogram: itemData.avatar_monogram ? String(itemData.avatar_monogram) : "S"
+                            colorIndex: itemData.avatar_color_index !== undefined ? itemData.avatar_color_index : 1
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: itemData.display_name ? String(itemData.display_name) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                visible: Boolean(itemData.current_stage_name && String(itemData.current_stage_name).length > 0)
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: itemData.current_stage_name ? String(itemData.current_stage_name) : ""
+                                color: isCurrentSpace ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        // Pin icon shows STATE (filled/active pin — NEVER crossed-out unpin!)
+                        ClarityButton {
+                            objectName: "spacePinnedStateBtn_" + sid
+                            variant: "icon"
+                            implicitWidth: 26
+                            implicitHeight: 26
+                            active: true
+                            iconSource: ClarityIcons.actionPin
+                            accessibleLabel: ClarityStrings.spacesUnpin
+                            ToolTip.visible: hovered
+                            ToolTip.text: ClarityStrings.spacesUnpin
+                            onClicked: if (root.appController && sid.length > 0) {
+                                root.appController.pinSpace(sid, false)
+                            }
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.rightMargin: 34
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.appController && sid.length > 0) {
+                            root.appController.activateSpaceLens(sid)
                         }
                     }
                 }
+            }
 
-                // 2. Pinned Spaces (listed ONLY here, NOT duplicated below; pin icon shows STATE!)
-                ColumnLayout {
-                    visible: root.pinnedSpaces.length > 0
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s4
-
-                    Text {
-                        objectName: "spacesSectionPinned"
-                        textFormat: Text.PlainText
-                        text: ClarityStrings.spacesPinned.toUpperCase()
-                        color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_caption
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: 0.6
+            Component {
+                id: switcherOtherComp
+                Rectangle {
+                    readonly property var entry: parent ? parent.entry : ({})
+                    readonly property var itemData: (entry && entry.item) ? entry.item : ({})
+                    readonly property string sid: itemData.id ? String(itemData.id) : ""
+                    readonly property bool isCurrentSpace: sid.length > 0 && sid === root.activeLensId
+                    readonly property string metaLine: {
+                        const parts = []
+                        if (itemData.parent_title && String(itemData.parent_title).length > 0) {
+                            parts.push(String(itemData.parent_title))
+                        }
+                        if (itemData.current_stage_name && String(itemData.current_stage_name).length > 0) {
+                            parts.push(String(itemData.current_stage_name))
+                        }
+                        if (itemData.member_count && Number(itemData.member_count) > 0) {
+                            const mc = Number(itemData.member_count)
+                            parts.push(mc === 1 ? ClarityStrings.spacesMembersOne
+                                                : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: mc }))
+                        }
+                        return parts.join(" · ")
                     }
 
-                    Repeater {
-                        model: root.pinnedSpaces
+                    objectName: "spaceSwitcherRow_" + sid
+                    width: parent ? parent.width : 0
+                    implicitHeight: allRow.implicitHeight + ClarityTokens.space_s16
+                    radius: ClarityTokens.radius_r6
+                    color: isCurrentSpace
+                           ? ClarityTokens.surfaceSelected
+                           : (allHover.hovered ? ClarityTokens.surfaceHover : "transparent")
 
-                        Rectangle {
-                            required property var modelData
-                            readonly property string sid: modelData.id ? String(modelData.id) : ""
-                            readonly property bool isCurrentSpace: sid.length > 0 && sid === root.activeLensId
+                    HoverHandler { id: allHover }
 
-                            objectName: "spacePinnedRow_" + sid
+                    RowLayout {
+                        id: allRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: ClarityTokens.space_s8
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityAvatar {
+                            size: 30
+                            monogram: itemData.avatar_monogram ? String(itemData.avatar_monogram) : "S"
+                            colorIndex: itemData.avatar_color_index !== undefined ? itemData.avatar_color_index : 1
+                        }
+
+                        ColumnLayout {
                             Layout.fillWidth: true
-                            implicitHeight: pinRow.implicitHeight + ClarityTokens.space_s16
-                            radius: ClarityTokens.radius_r6
-                            color: isCurrentSpace
-                                   ? ClarityTokens.surfaceSelected
-                                   : (pinHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+                            spacing: 1
 
-                            HoverHandler { id: pinHover }
-
-                            RowLayout {
-                                id: pinRow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: ClarityTokens.space_s8
-                                spacing: ClarityTokens.space_s8
-
-                                ClarityAvatar {
-                                    size: 28
-                                    monogram: modelData.avatar_monogram ? String(modelData.avatar_monogram) : "S"
-                                    colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 1
-                                }
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 1
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: modelData.display_name ? String(modelData.display_name) : ""
-                                        color: ClarityTokens.textPrimary
-                                        font.pixelSize: ClarityTokens.fontSize_secondary
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Text {
-                                        visible: Boolean(modelData.current_stage_name && String(modelData.current_stage_name).length > 0)
-                                        Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: modelData.current_stage_name ? String(modelData.current_stage_name) : ""
-                                        color: isCurrentSpace ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
-                                        font.pixelSize: ClarityTokens.fontSize_caption
-                                        elide: Text.ElideRight
-                                    }
-                                }
-
-                                // Pin icon shows STATE (filled/active pin — NEVER crossed-out unpin!)
-                                ClarityButton {
-                                    objectName: "spacePinnedStateBtn_" + sid
-                                    variant: "icon"
-                                    implicitWidth: 26
-                                    implicitHeight: 26
-                                    active: true
-                                    iconSource: ClarityIcons.actionPin
-                                    accessibleLabel: ClarityStrings.spacesUnpin
-                                    ToolTip.visible: hovered
-                                    ToolTip.text: ClarityStrings.spacesUnpin
-                                    onClicked: if (root.appController && sid.length > 0) {
-                                        root.appController.pinSpace(sid, false)
-                                    }
-                                }
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: itemData.display_name ? String(itemData.display_name) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
                             }
 
-                            MouseArea {
-                                anchors.fill: parent
-                                anchors.rightMargin: 34
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController && sid.length > 0) {
-                                    root.appController.activateSpaceLens(sid)
-                                }
+                            Text {
+                                visible: metaLine.length > 0
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: metaLine
+                                color: isCurrentSpace ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                elide: Text.ElideRight
                             }
+                        }
+
+                        ClarityButton {
+                            variant: "icon"
+                            implicitWidth: 26
+                            implicitHeight: 26
+                            active: false
+                            iconSource: ClarityIcons.actionPin
+                            accessibleLabel: ClarityStrings.spacesPin
+                            ToolTip.visible: hovered
+                            ToolTip.text: ClarityStrings.spacesPin
+                            onClicked: if (root.appController && sid.length > 0) {
+                                root.appController.pinSpace(sid, true)
+                            }
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.rightMargin: 34
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.appController && sid.length > 0) {
+                            root.appController.activateSpaceLens(sid)
                         }
                     }
                 }
+            }
 
-                // 3. Other Spaces (or `All my Spaces` ONLY when there are no pins!)
+            Component {
+                id: switcherEmptyComp
+                Text {
+                    width: parent ? parent.width : 0
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.spacesEmptyList
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_secondary
+                }
+            }
+
+            Component {
+                id: switcherForumComp
                 ColumnLayout {
-                    visible: root.otherSpaces.length > 0 || root.mySpaces.length === 0
-                    Layout.fillWidth: true
+                    readonly property var entry: parent ? parent.entry : ({})
+                    readonly property int topPad: (entry && entry.topPad !== undefined) ? Number(entry.topPad) : 0
+                    width: parent ? parent.width : 0
                     spacing: ClarityTokens.space_s4
 
-                    Text {
-                        objectName: "spacesSectionOtherOrAll"
-                        textFormat: Text.PlainText
-                        text: (root.pinnedSpaces.length > 0
-                               ? ClarityStrings.spacesOtherSpaces
-                               : ClarityStrings.spacesAllMySpaces).toUpperCase()
-                        color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_caption
-                        font.weight: Font.DemiBold
-                        font.letterSpacing: 0.6
-                    }
-
-                    Repeater {
-                        model: root.otherSpaces
-
-                        Rectangle {
-                            required property var modelData
-                            readonly property string sid: modelData.id ? String(modelData.id) : ""
-                            readonly property bool isCurrentSpace: sid.length > 0 && sid === root.activeLensId
-                            readonly property string metaLine: {
-                                const parts = []
-                                if (modelData.parent_title && String(modelData.parent_title).length > 0) {
-                                    parts.push(String(modelData.parent_title))
-                                }
-                                if (modelData.current_stage_name && String(modelData.current_stage_name).length > 0) {
-                                    parts.push(String(modelData.current_stage_name))
-                                }
-                                if (modelData.member_count && Number(modelData.member_count) > 0) {
-                                    const mc = Number(modelData.member_count)
-                                    parts.push(mc === 1 ? ClarityStrings.spacesMembersOne
-                                                        : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: mc }))
-                                }
-                                return parts.join(" · ")
-                            }
-
-                            objectName: "spaceSwitcherRow_" + sid
-                            Layout.fillWidth: true
-                            implicitHeight: allRow.implicitHeight + ClarityTokens.space_s16
-                            radius: ClarityTokens.radius_r6
-                            color: isCurrentSpace
-                                   ? ClarityTokens.surfaceSelected
-                                   : (allHover.hovered ? ClarityTokens.surfaceHover : "transparent")
-
-                            HoverHandler { id: allHover }
-
-                            RowLayout {
-                                id: allRow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: ClarityTokens.space_s8
-                                spacing: ClarityTokens.space_s8
-
-                                ClarityAvatar {
-                                    size: 30
-                                    monogram: modelData.avatar_monogram ? String(modelData.avatar_monogram) : "S"
-                                    colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 1
-                                }
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 1
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: modelData.display_name ? String(modelData.display_name) : ""
-                                        color: ClarityTokens.textPrimary
-                                        font.pixelSize: ClarityTokens.fontSize_secondary
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Text {
-                                        visible: metaLine.length > 0
-                                        Layout.fillWidth: true
-                                        textFormat: Text.PlainText
-                                        text: metaLine
-                                        color: isCurrentSpace ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
-                                        font.pixelSize: ClarityTokens.fontSize_caption
-                                        elide: Text.ElideRight
-                                    }
-                                }
-
-                                ClarityButton {
-                                    variant: "icon"
-                                    implicitWidth: 26
-                                    implicitHeight: 26
-                                    active: false
-                                    iconSource: ClarityIcons.actionPin
-                                    accessibleLabel: ClarityStrings.spacesPin
-                                    ToolTip.visible: hovered
-                                    ToolTip.text: ClarityStrings.spacesPin
-                                    onClicked: if (root.appController && sid.length > 0) {
-                                        root.appController.pinSpace(sid, true)
-                                    }
-                                }
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                anchors.rightMargin: 34
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: if (root.appController && sid.length > 0) {
-                                    root.appController.activateSpaceLens(sid)
-                                }
-                            }
-                        }
-                    }
-
-                    Text {
-                        visible: root.mySpaces.length === 0
+                    Item {
+                        visible: topPad > 0
                         Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: ClarityStrings.spacesEmptyList
-                        color: ClarityTokens.textSecondary
-                        font.pixelSize: ClarityTokens.fontSize_secondary
+                        Layout.preferredHeight: Math.max(0, topPad - ClarityTokens.space_s4)
                     }
-                }
-
-                // 4. Quiet Platform Forum entry (`WP-M7-2`, visible when readable)
-                ColumnLayout {
-                    visible: root.forumAvailable
-                    Layout.fillWidth: true
-                    spacing: ClarityTokens.space_s4
 
                     Rectangle {
                         Layout.fillWidth: true

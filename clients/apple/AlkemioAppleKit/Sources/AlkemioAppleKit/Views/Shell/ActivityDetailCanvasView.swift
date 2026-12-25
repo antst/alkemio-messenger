@@ -512,7 +512,14 @@ public struct ActivityDetailCanvasView: View {
 
             // Secondary `⋯` menu: `Open in browser ↗` (never filled per SPACES-UX-CONCEPT.md §3.4)
             if let url = resolvedUrl(for: item) {
-                Menu {
+                ClarityIconMenu(
+                    icon: .actionMore,
+                    size: 15,
+                    lineWidth: 1.85,
+                    buttonSize: 30,
+                    helpText: "More actions",
+                    borderedSurface: true
+                ) {
                     Button {
                         Task { await store.markAlkemioNotificationRead(id: item.id) }
                         MessengerStore.openExternalURLInOS(url)
@@ -524,24 +531,7 @@ public struct ActivityDetailCanvasView: View {
                     } label: {
                         Label(ClarityStrings.feedCopyLink, systemImage: "link")
                     }
-                } label: {
-                    ClarityIconView(.actionMore, size: 15, lineWidth: 1.85)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            ClarityTokens.Colors.surfaceCanvas,
-                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                        )
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("More actions")
-                .accessibilityLabel("More actions")
             }
         }
     }
