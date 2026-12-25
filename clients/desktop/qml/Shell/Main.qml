@@ -670,7 +670,7 @@ ApplicationWindow {
             if (AlkemioApp) {
                 const isRo = (AlkemioInitialScene === "wopi-office-readonly")
                 const docId = isRo ? "doc-office-readonly" : "doc-office-budget"
-                const title = isRo ? "Municipal Grant Cap (Read Only)" : "Q3 Pilot Budget"
+                const title = isRo ? "Municipal Grant Cap" : "Q3 Pilot Budget"
                 AlkemioApp.openWopiDocument(
                     docId,
                     "office_sheet",

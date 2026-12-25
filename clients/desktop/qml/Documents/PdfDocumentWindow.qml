@@ -225,7 +225,9 @@ ApplicationWindow {
                     implicitWidth: 32
                     implicitHeight: 32
                     iconSource: ClarityIcons.actionMore
-                    accessibleLabel: ClarityStrings.activityFilterShow
+                    accessibleLabel: ClarityStrings.timelineMoreActions
+                    ToolTip.visible: hovered
+                    ToolTip.text: ClarityStrings.timelineMoreActions
                     onClicked: pdfOverflowMenu.popup(0, height + 2)
 
                     Menu {

@@ -3130,9 +3130,11 @@ Item {
                 compare(stageLbl.text, "THIS STAGE · EVALUATE SUBMISSIONS")
                 verify(postMeta !== null)
                 verify(postMeta.text.indexOf("Evaluate submissions") < 0)
-                // Switching to `All stages` shows the stage name on rows!
+                // Switching to `All stages` groups rows under authored stage headings!
                 spacesMock.setSpaceStageId("")
-                verify(postMeta.text.indexOf("Evaluate submissions") >= 0)
+                const stageHdr2 = findChild(sb, "spaceAllStagesGroupHeader_stage-2")
+                verify(stageHdr2 !== null && stageHdr2.visible)
+                compare(stageHdr2.text, "Evaluate submissions")
 
                 // Review Mode: `Review · Pilot location proposals` + non-eliding `· 2 / 3` + collapsed 1-line parent strip!
                 spacesMock.spaceReviewMode = true
@@ -3158,7 +3160,7 @@ Item {
                 spacesMock.destroy()
             }
 
-            // 2. Activity Queue Reader: `Needs you · 2 / 3` + ONE button (`Next` -> `Done` on last item!)
+            // 2. Activity Queue Reader: visible Back button + `Needs you · 2 / 3` + ONE button (`Next` -> `Done` on last item!)
             const qMock = Qt.createQmlObject(`
                 import QtQuick 6.8
                 QtObject {
@@ -3167,16 +3169,20 @@ Item {
                         notificationId: "n2", title: "Budget review", body: "Ready",
                         actorName: "Maya Lin", actorAvatarMonogram: "ML", actorAvatarColorIndex: 1,
                         isRead: false, targetType: "browser", targetSpaceId: "s1", targetSpaceName: "Coastal Resilience",
+                        targetRoomId: "room-1", targetMessageId: "msg-1",
                         hasInvitationAction: false
                     })
                     property var selectedActivityPoll: ({})
                     property int activityQueueIndex: 1
                     property int activityQueueTotal: 3
+                    property bool activityQueueActive: true
                     property int nextCalls: 0
                     property int doneCalls: 0
+                    property int clearCalls: 0
                     property var notifications: QtObject { property int unreadCount: 2; property int count: 3 }
                     function activityQueueNext() { nextCalls += 1 }
                     function activityQueueDone() { doneCalls += 1 }
+                    function clearNotificationSelection() { clearCalls += 1 }
                 }
             `, testRoot)
             const detComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/ActivityDetailPane.qml")
@@ -3184,12 +3190,16 @@ Item {
             verify(detPane !== null)
             try {
                 waitForRendering(detPane)
+                const backBtn = findChild(detPane, "activityQueueBackBtn")
                 const cntTxt = findChild(detPane, "activityQueueCounterText")
                 const actBtn = findChild(detPane, "activityQueueNextBtn")
-                verify(cntTxt !== null && actBtn !== null)
-                // Separate `Done` and `×` buttons removed!
+                const replyBtn = findChild(detPane, "activityDetailCommentDeepLinkBtn")
+                const openSpaceBtn = findChild(detPane, "activityDetailOpenSpaceBtn")
+                verify(backBtn !== null && cntTxt !== null && actBtn !== null && replyBtn !== null && openSpaceBtn !== null)
                 verify(findChild(detPane, "activityQueueDoneBtn") === null)
-                verify(findChild(detPane, "activityHeaderClearSelectionBtn") === null)
+                compare(replyBtn.text, ClarityStrings.timelineReply)
+                compare(openSpaceBtn.variant, "secondary")
+                compare(openSpaceBtn.active, true)
                 compare(cntTxt.text, "Needs you · 2 / 3")
                 compare(actBtn.text, ClarityStrings.activityQueueNext)
                 actBtn.clicked()
@@ -3201,9 +3211,203 @@ Item {
                 compare(actBtn.text, ClarityStrings.activityQueueDone)
                 actBtn.clicked()
                 compare(qMock.doneCalls, 1)
+
+                backBtn.clicked()
+                compare(qMock.clearCalls, 1)
             } finally {
                 detPane.destroy()
                 qMock.destroy()
+            }
+        }
+
+        function test_wp_m7_1e_round2_blockers_draft_isolation_poll_nulls_and_subject_first() {
+            // 1. Blocker #5: SpaceDiscussionDrawer isolates composer drafts strictly per roomId!
+            const discComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceDiscussionDrawer.qml")
+            compare(discComp.status, Component.Ready)
+            const disc = discComp.createObject(testRoot, {
+                roomId: "room-resp-1",
+                authState: "ready",
+                width: 340,
+                height: 500
+            })
+            verify(disc !== null)
+            try {
+                waitForRendering(disc)
+                const input = findChild(disc, "spaceDiscussionInput")
+                verify(input !== null)
+                input.text = "Draft for Response 1"
+                disc.roomId = "room-resp-2"
+                compare(input.text, "")
+                input.text = "Draft for Response 2"
+                disc.roomId = "room-resp-1"
+                compare(input.text, "Draft for Response 1")
+                disc.roomId = "room-resp-2"
+                compare(input.text, "Draft for Response 2")
+                disc.authState = "signed_out"
+                compare(input.text, "")
+            } finally {
+                disc.destroy()
+            }
+
+            // 2. Blocker #3 + V2: Group `· N new` uses `unreadCount` (hidden when 0) & invitation leads with Space name!
+            const feedMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string selectedNotificationId: ""
+                    property var notifications: QtObject {
+                        property string filter: "all"
+                        property string searchQuery: ""
+                        property bool earlierMode: false
+                        property int unreadCount: 1
+                        property int count: 2
+                        property int distinctSpaceCount: 2
+                        property bool loading: false
+                        property bool loadFailed: false
+                        property var earlierEntries: []
+                        property var briefingEntries: [
+                            {
+                                entryType: "group",
+                                groupId: "g-zero",
+                                targetTitle: "Evaluation criteria",
+                                targetSpaceName: "Coastal Resilience",
+                                totalCount: 3,
+                                unreadCount: 0,
+                                isRead: true,
+                                isExpanded: false,
+                                timestampText: "2m ago",
+                                reasonKind: "reply",
+                                reasonActor: "Maya Lin",
+                                reasonExcerpt: "Looks good",
+                                actorAvatars: [
+                                    { name: "Maya Lin", mxc: "", monogram: "ML", colorIndex: 1 },
+                                    { name: "Liam Patel", mxc: "", monogram: "LP", colorIndex: 2 }
+                                ],
+                                overflowActorCount: 0,
+                                primaryItemId: "n1",
+                                itemIds: ["n1", "n2", "n3"],
+                                children: []
+                            },
+                            {
+                                entryType: "item",
+                                notificationId: "inv-1",
+                                kind: "invitation_received",
+                                title: "Sofia Morales invited you to Community Energy Grid",
+                                body: "Join our microgrid working group.",
+                                actorName: "Sofia Morales",
+                                actorAvatarMonogram: "SM",
+                                actorAvatarColorIndex: 4,
+                                targetSpaceId: "space-energy",
+                                targetSpaceName: "Community Energy Grid",
+                                hasInvitationAction: true,
+                                invitationRequestId: "req-1",
+                                invitationSpaceId: "space-energy",
+                                invitationAcceptEvent: "ACCEPT",
+                                invitationRejectEvent: "REJECT",
+                                isRead: false,
+                                timestampText: "5m ago"
+                            }
+                        ]
+                    }
+                    function selectNotification(id) { selectedNotificationId = id }
+                }
+            `, testRoot)
+            const nfComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
+            const nf = nfComp.createObject(testRoot, { appController: feedMock, width: 320, height: 520 })
+            verify(nf !== null)
+            try {
+                waitForRendering(nf)
+                tryVerify(() => findChild(nf, "activityGroupCount_g-zero") !== null, 1000)
+                const grpCnt = findChild(nf, "activityGroupCount_g-zero")
+                compare(grpCnt.visible, false)
+                const invTitle = findChild(nf, "activityItemTitle_inv-1")
+                verify(invTitle !== null)
+                compare(invTitle.text, "Community Energy Grid")
+            } finally {
+                nf.destroy()
+                feedMock.destroy()
+            }
+
+            // 3. Opus #9 (null-safe poll results) + V4 (real 1-2 poll hint) + Review 0/0 counter!
+            const nullPollMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string activeSpaceLensId: "space-coastal"
+                    property bool spacesSwitcherOpen: false
+                    property string spaceScope: "all"
+                    property string activeSpaceStageId: "stage-2"
+                    property var spaceVisibleStages: [{ id: "stage-2", name: "Evaluate", is_current: true }]
+                    property bool spaceReviewMode: true
+                    property bool spaceOutlineVisible: false
+                    property bool spaceDiscussionVisible: false
+                    property bool hasDockedMemo: false
+                    property var activePostResponses: []
+                    property int activeResponseIndex: -1
+                    property var spaceNeedsYouItems: [{
+                        id: "p-range",
+                        title: "Choose a pilot location",
+                        content_kind: "poll",
+                        needs_you_is_open_poll: true,
+                        needs_you_new_count: 2,
+                        poll: { status: "open", allows_multiple: true, min_choices: 1, max_choices: 2, my_votes: [] }
+                    }]
+                    property var spaceWorkingListPosts: []
+                    property var activePostDetail: ({
+                        id: "p-range",
+                        title: "Choose a pilot location",
+                        content_kind: "poll",
+                        poll: {
+                            question: "Pick districts",
+                            status: "open",
+                            allows_multiple: true,
+                            min_choices: 1,
+                            max_choices: 2,
+                            results_visibility: "visible",
+                            total_votes: null,
+                            my_votes: [],
+                            options: [
+                                { id: "o1", value: "Rotterdam", votes: 7, percentage: null },
+                                { id: "o2", value: "Zeeland", votes: null, percentage: 50 }
+                            ]
+                        }
+                    })
+                    property var activeResponseDetail: activePostDetail
+                    function shouldShowPollResults(a, b, c) { return c }
+                    function shouldShowPollTotal(a, b, c) { return c }
+                    function evaluatePollSelection(minC, maxC, multi, sel) {
+                        return { canSubmit: sel >= minC, effectiveMin: minC, effectiveMax: maxC, hintKind: "range" }
+                    }
+                    function isReviewParentExpanded(cid) { return false }
+                }
+            `, testRoot)
+            const sbComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpacesSidebarPane.qml")
+            const sb = sbComp.createObject(testRoot, { appController: nullPollMock, width: 300, height: 500 })
+            const cvComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceWorkCanvas.qml")
+            const cv = cvComp.createObject(testRoot, { appController: nullPollMock, width: 760, height: 560 })
+            verify(sb !== null && cv !== null)
+            try {
+                waitForRendering(sb)
+                waitForRendering(cv)
+                // Review counter with 0 responses says `· 0 / 0`, NEVER `· 1 / 1`!
+                const revCnt = findChild(sb, "spacesReviewCounterText")
+                verify(revCnt !== null)
+                compare(revCnt.text, "· 0 / 0")
+                // Switch out of Review Mode to verify V4 real poll choice hint (`Choose 1–2`) & no leading dot on `2 new`!
+                nullPollMock.spaceReviewMode = false
+                const nySub = findChild(sb, "spaceNeedsYouSub_p-range")
+                const nyCnt = findChild(sb, "spaceNeedsYouCount_p-range")
+                verify(nySub !== null && nyCnt !== null)
+                compare(nySub.text, "Choose 1\u20132")
+                compare(nyCnt.text, "2 new")
+                // Opus #9: null percentage / null votes NEVER render `"0% (7)"` or `"50% (null)"`!
+                const r1 = findChild(cv, "spacePollOptionResult_o1")
+                const r2 = findChild(cv, "spacePollOptionResult_o2")
+                verify(r1 !== null && r2 !== null)
+                compare(r1.text, "(7)")
+                compare(r2.text, "50%")
+            } finally {
+                cv.destroy()
+                sb.destroy()
+                nullPollMock.destroy()
             }
         }
     }

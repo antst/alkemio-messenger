@@ -100,7 +100,7 @@ Rectangle {
         const poll = post.poll
         const hasVoted = Boolean(poll.my_votes && poll.my_votes.length > 0)
         const vis = poll.results_visibility ? String(poll.results_visibility) : "visible"
-        const hasTotal = poll.total_votes !== undefined
+        const hasTotal = poll.total_votes !== undefined && poll.total_votes !== null
         const canShowTotal = (root.appController && typeof root.appController.shouldShowPollTotal === "function")
                              ? root.appController.shouldShowPollTotal(hasVoted, vis, hasTotal)
                              : (hasTotal && (hasVoted || vis !== "hidden"))
@@ -109,6 +109,108 @@ Rectangle {
         return vc === 1
                ? ClarityStrings.spacesPollVotesOne
                : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: vc })
+    }
+
+    // V4 / Opus #16: Compute the exact choice hint from Rust `evaluatePollSelection` (NEVER hard-code "Choose 1"!)
+    function pollChoicesHintForPost(post) {
+        if (!post || !post.poll) return ""
+        const poll = post.poll
+        if (poll.status === "closed") return ClarityStrings.spacesPollClosed
+        const minC = (poll.min_choices !== undefined && poll.min_choices !== null) ? Number(poll.min_choices) : 1
+        const maxC = (poll.max_choices !== undefined && poll.max_choices !== null) ? Number(poll.max_choices) : 0
+        const allowsMulti = Boolean(poll.allows_multiple)
+        let ev = { effectiveMin: Math.max(1, minC), effectiveMax: allowsMulti ? maxC : 1, hintKind: "exact_one" }
+        if (root.appController && typeof root.appController.evaluatePollSelection === "function") {
+            ev = root.appController.evaluatePollSelection(minC, maxC, allowsMulti, 0)
+        } else {
+            if (!allowsMulti || ev.effectiveMax === 1) ev.hintKind = "exact_one"
+            else if (ev.effectiveMax === 0) ev.hintKind = "at_least"
+            else if (ev.effectiveMax === ev.effectiveMin) ev.hintKind = "exact_count"
+            else ev.hintKind = "range"
+        }
+        if (ev.hintKind === "exact_one") return ClarityStrings.spacesPollChooseOne
+        if (ev.hintKind === "exact_count") {
+            return ClarityStrings.format(ClarityStrings.spacesPollChooseExact, { count: ev.effectiveMin })
+        }
+        if (ev.hintKind === "range") {
+            return ClarityStrings.format(ClarityStrings.spacesPollChooseRange, {
+                min: ev.effectiveMin, max: ev.effectiveMax
+            })
+        }
+        return ClarityStrings.format(ClarityStrings.spacesPollChooseAtLeast, { min: ev.effectiveMin })
+    }
+
+    // Group working-list posts under stage headings in authored stage order when `All stages` is selected (`§3`).
+    readonly property var groupedWorkingEntries: {
+        const list = root.workingPosts || []
+        if (root.activeStageId.length > 0) {
+            const flat = []
+            for (let i = 0; i < list.length; ++i) {
+                flat.push({ entryType: "post", post: list[i] })
+            }
+            return flat
+        }
+        const stageIdByName = ({})
+        const stages = root.visibleStages || []
+        for (let s = 0; s < stages.length; ++s) {
+            const st = stages[s]
+            const sid = st && st.id ? String(st.id) : ""
+            const sname = st && st.name ? String(st.name) : ""
+            if (sid.length > 0 && sname.length > 0) {
+                stageIdByName[sname] = sid
+            }
+        }
+        const byStageId = ({})
+        const ungrouped = []
+        for (let i = 0; i < list.length; ++i) {
+            const p = list[i]
+            let sid = p && p.stage_id ? String(p.stage_id) : ""
+            if (sid.length === 0 && p && p.stage_name) {
+                sid = stageIdByName[String(p.stage_name)] || ""
+            }
+            if (sid.length > 0) {
+                if (!byStageId[sid]) byStageId[sid] = []
+                byStageId[sid].push(p)
+            } else {
+                ungrouped.push(p)
+            }
+        }
+        const out = []
+        const seenStageIds = ({})
+        for (let s = 0; s < stages.length; ++s) {
+            const st = stages[s]
+            const sid = st && st.id ? String(st.id) : ""
+            const sname = st && st.name ? String(st.name) : ""
+            const bucket = sid.length > 0 ? byStageId[sid] : null
+            if (bucket && bucket.length > 0) {
+                seenStageIds[sid] = true
+                if (sname.length > 0) {
+                    out.push({ entryType: "stage_header", stageId: sid, stageName: sname })
+                }
+                for (let j = 0; j < bucket.length; ++j) {
+                    out.push({ entryType: "post", post: bucket[j] })
+                }
+            }
+        }
+        for (let i = 0; i < list.length; ++i) {
+            const p = list[i]
+            const sid = p && p.stage_id ? String(p.stage_id) : ""
+            if (sid.length > 0 && !seenStageIds[sid]) {
+                seenStageIds[sid] = true
+                const sname = p.stage_name ? String(p.stage_name) : ""
+                if (sname.length > 0) {
+                    out.push({ entryType: "stage_header", stageId: sid, stageName: sname })
+                }
+                const bucket = byStageId[sid] || []
+                for (let j = 0; j < bucket.length; ++j) {
+                    out.push({ entryType: "post", post: bucket[j] })
+                }
+            }
+        }
+        for (let k = 0; k < ungrouped.length; ++k) {
+            out.push({ entryType: "post", post: ungrouped[k] })
+        }
+        return out
     }
 
     function subMetaForPost(post, includeStageName) {
@@ -358,7 +460,8 @@ Rectangle {
                                     }
 
                                     Text {
-                                        visible: modelData.space_title && String(modelData.space_title).length > 0
+                                        visible: Boolean(modelData.space_title && String(modelData.space_title).trim().length > 0 &&
+                                                         String(modelData.space_title).trim() !== String(modelData.title || "").trim())
                                         Layout.fillWidth: true
                                         textFormat: Text.PlainText
                                         text: modelData.space_title ? String(modelData.space_title) : ""
@@ -685,11 +788,11 @@ Rectangle {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         textFormat: Text.PlainText
-                        text: ClarityStrings.format(ClarityStrings.spacesReviewHeader, {
-                            title: root.activeCalloutTitle.length > 0 ? root.activeCalloutTitle : ClarityStrings.spacesResponses,
-                            current: "",
-                            total: ""
-                        }).replace(" ·  / ", "").trim()
+                        text: {
+                            const prefix = ClarityStrings.spacesReviewHeader.split("{title}")[0]
+                            const title = root.activeCalloutTitle.length > 0 ? root.activeCalloutTitle : ClarityStrings.spacesResponses
+                            return prefix + title
+                        }
                         color: ClarityTokens.accentText
                         font.pixelSize: ClarityTokens.fontSize_secondary
                         font.weight: Font.DemiBold
@@ -699,9 +802,12 @@ Rectangle {
                     Text {
                         objectName: "spacesReviewCounterText"
                         textFormat: Text.PlainText
-                        text: "· " + ((root.appController && root.appController.activeResponseIndex >= 0)
-                                      ? (root.appController.activeResponseIndex + 1) : 1) +
-                              " / " + Math.max(1, root.responses.length)
+                        text: {
+                            const total = root.responses.length
+                            const cur = (total > 0 && root.appController && root.appController.activeResponseIndex >= 0)
+                                        ? (root.appController.activeResponseIndex + 1) : 0
+                            return "· " + cur + " / " + total
+                        }
                         color: ClarityTokens.accentText
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.DemiBold
@@ -746,7 +852,7 @@ Rectangle {
                         anchors.centerIn: parent
                         variant: "secondary"
                         implicitHeight: 30
-                        text: qsTr("Load more")
+                        text: ClarityStrings.feedLoadMore
                         onClicked: if (root.appController) root.appController.loadMorePostResponses()
                     }
                 }
@@ -782,7 +888,7 @@ Rectangle {
                             Text {
                                 Layout.fillWidth: true
                                 textFormat: Text.PlainText
-                                text: modelData.title ? String(modelData.title) : ("Response #" + (index + 1))
+                                text: modelData.title ? String(modelData.title) : (ClarityStrings.spacesResponses + " " + (index + 1))
                                 color: ClarityTokens.textPrimary
                                 font.pixelSize: ClarityTokens.fontSize_secondary
                                 font.weight: Font.DemiBold
@@ -868,6 +974,9 @@ Rectangle {
                                 Rectangle {
                                     id: nyCard
                                     objectName: "spaceNeedsYouRow_" + pid
+                                    Accessible.role: Accessible.ListItem
+                                    Accessible.name: modelData.title ? String(modelData.title) : ""
+                                    Accessible.selected: selected
                                     x: ClarityTokens.space_s8
                                     width: Math.max(0, parent.width - ClarityTokens.space_s16)
                                     implicitHeight: nyRow.implicitHeight + ClarityTokens.space_s16
@@ -890,7 +999,7 @@ Rectangle {
                                             Layout.topMargin: 2
                                             iconUrl: root.iconForPost(modelData)
                                             size: 16
-                                            color: ClarityTokens.accent
+                                            color: selected ? ClarityTokens.accentText : ClarityTokens.accent
                                         }
 
                                         ColumnLayout {
@@ -914,24 +1023,27 @@ Rectangle {
                                                 }
 
                                                 Text {
+                                                    objectName: "spaceNeedsYouCount_" + pid
                                                     visible: newCnt > 0
                                                     textFormat: Text.PlainText
                                                     text: ClarityStrings.format(ClarityStrings.activityGroupNewCount, {
                                                         title: "", count: newCnt
-                                                    }).trim()
-                                                    color: ClarityTokens.accent
+                                                    }).replace(/^\s*·\s*/, "").trim()
+                                                    color: selected ? ClarityTokens.accentText : ClarityTokens.accent
                                                     font.pixelSize: ClarityTokens.fontSize_caption
                                                     font.weight: Font.DemiBold
                                                 }
                                             }
 
                                             Text {
-                                                visible: Boolean(modelData.needs_you_is_open_poll || (modelData.needs_you_excerpt && String(modelData.needs_you_excerpt).length > 0))
+                                                objectName: "spaceNeedsYouSub_" + pid
+                                                readonly property string subTxt: modelData.needs_you_is_open_poll
+                                                      ? root.pollChoicesHintForPost(modelData)
+                                                      : (modelData.needs_you_excerpt ? String(modelData.needs_you_excerpt) : "")
+                                                visible: subTxt.length > 0
                                                 Layout.fillWidth: true
                                                 textFormat: Text.PlainText
-                                                text: modelData.needs_you_is_open_poll
-                                                      ? ClarityStrings.spacesPollChooseOne
-                                                      : (modelData.needs_you_excerpt ? String(modelData.needs_you_excerpt) : "")
+                                                text: subTxt
                                                 color: selected ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                                 font.pixelSize: ClarityTokens.fontSize_caption
                                                 elide: Text.ElideRight
@@ -952,6 +1064,10 @@ Rectangle {
                         Rectangle {
                             visible: !root.needsYouExpanded && root.needsYouItems.length > 3
                             objectName: "spacesNeedsYouMoreBtn"
+                            Accessible.role: Accessible.Button
+                            Accessible.name: ClarityStrings.format(ClarityStrings.spacesNeedsYouMore, {
+                                count: Math.max(0, root.needsYouItems.length - 3)
+                            })
                             Layout.fillWidth: true
                             Layout.leftMargin: ClarityTokens.space_s12
                             Layout.rightMargin: ClarityTokens.space_s12
@@ -1061,23 +1177,44 @@ Rectangle {
                         }
                     }
 
-                    // 3. Working List rows in authored order (omit stage label unless `All stages` selected!)
+                    // 3. Working List rows in authored order (`All stages` groups under authored stage headings!)
                     Repeater {
-                        model: root.workingPosts
+                        model: root.groupedWorkingEntries
 
                         Item {
                             required property var modelData
-                            readonly property string pid: modelData.id ? String(modelData.id) : ""
-                            readonly property bool selected: root.appController && root.appController.activePostId === pid
-                            readonly property bool showingAllStages: root.activeStageId.length === 0
-                            readonly property string subMeta: root.subMetaForPost(modelData, showingAllStages)
+                            readonly property string entryType: modelData && modelData.entryType ? String(modelData.entryType) : "post"
+                            readonly property var postObj: (entryType === "post" && modelData.post) ? modelData.post : ({})
+                            readonly property string pid: postObj.id ? String(postObj.id) : ""
+                            readonly property bool selected: entryType === "post" && root.appController && root.appController.activePostId === pid
+                            readonly property string subMeta: entryType === "post" ? root.subMetaForPost(postObj, false) : ""
 
                             Layout.fillWidth: true
-                            implicitHeight: postRowCard.implicitHeight
+                            implicitHeight: entryType === "stage_header" ? 26 : postRowCard.implicitHeight
+
+                            Text {
+                                visible: entryType === "stage_header"
+                                objectName: "spaceAllStagesGroupHeader_" + (modelData && modelData.stageId ? String(modelData.stageId) : "")
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: ClarityTokens.space_s16
+                                anchors.rightMargin: ClarityTokens.space_s16
+                                textFormat: Text.PlainText
+                                text: modelData && modelData.stageName ? String(modelData.stageName) : ""
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
 
                             Rectangle {
                                 id: postRowCard
+                                visible: entryType === "post"
                                 objectName: "spacePostRow_" + pid
+                                Accessible.role: Accessible.ListItem
+                                Accessible.name: postObj.title ? String(postObj.title) : ""
+                                Accessible.selected: selected
                                 x: ClarityTokens.space_s8
                                 width: Math.max(0, parent.width - ClarityTokens.space_s16)
                                 implicitHeight: postRowLayout.implicitHeight + ClarityTokens.space_s16
@@ -1098,7 +1235,7 @@ Rectangle {
                                     ClarityIcon {
                                         Layout.alignment: Qt.AlignTop
                                         Layout.topMargin: 2
-                                        iconUrl: root.iconForPost(modelData)
+                                        iconUrl: root.iconForPost(postObj)
                                         size: 16
                                         color: selected
                                                ? ClarityTokens.accentText
@@ -1112,7 +1249,7 @@ Rectangle {
                                         Text {
                                             Layout.fillWidth: true
                                             textFormat: Text.PlainText
-                                            text: modelData.title ? String(modelData.title) : ""
+                                            text: postObj.title ? String(postObj.title) : ""
                                             color: ClarityTokens.textPrimary
                                             font.pixelSize: ClarityTokens.fontSize_secondary
                                             font.weight: Font.DemiBold
@@ -1151,7 +1288,7 @@ Rectangle {
                             anchors.centerIn: parent
                             variant: "secondary"
                             implicitHeight: 30
-                            text: qsTr("Load more")
+                            text: ClarityStrings.feedLoadMore
                             onClicked: if (root.appController) root.appController.loadMoreSpacePosts()
                         }
                     }

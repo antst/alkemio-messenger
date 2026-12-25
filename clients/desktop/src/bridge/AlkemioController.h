@@ -206,8 +206,12 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool hasReturnTarget READ hasReturnTarget NOTIFY returnTargetChanged)
     Q_PROPERTY(int activityQueueIndex READ activityQueueIndex NOTIFY selectedNotificationChanged)
     Q_PROPERTY(int activityQueueTotal READ activityQueueTotal NOTIFY selectedNotificationChanged)
+    Q_PROPERTY(bool activityQueueActive READ activityQueueActive NOTIFY selectedNotificationChanged)
     Q_PROPERTY(QString dockedMemoId READ dockedMemoId NOTIFY dockedMemoChanged)
     Q_PROPERTY(QString dockedMemoTitle READ dockedMemoTitle NOTIFY dockedMemoChanged)
+    Q_PROPERTY(QString dockedMemoDiscussionRoomId READ dockedMemoDiscussionRoomId NOTIFY dockedMemoChanged)
+    Q_PROPERTY(QString dockedMemoOwnerTitle READ dockedMemoOwnerTitle NOTIFY dockedMemoChanged)
+    Q_PROPERTY(int dockedMemoDiscussionCount READ dockedMemoDiscussionCount NOTIFY dockedMemoChanged)
     Q_PROPERTY(QObject *dockedMemoController READ dockedMemoController NOTIFY dockedMemoChanged)
     Q_PROPERTY(bool hasDockedMemo READ hasDockedMemo NOTIFY dockedMemoChanged)
 
@@ -603,9 +607,13 @@ public:
     bool hasReturnTarget() const { return !m_returnTarget.isEmpty(); }
     int activityQueueIndex() const;
     int activityQueueTotal() const;
+    bool activityQueueActive() const;
 
     QString dockedMemoId() const { return m_dockedMemoId; }
     QString dockedMemoTitle() const { return m_dockedMemoTitle; }
+    QString dockedMemoDiscussionRoomId() const { return m_dockedMemoDiscussionRoomId; }
+    QString dockedMemoOwnerTitle() const { return m_dockedMemoOwnerTitle; }
+    int dockedMemoDiscussionCount() const;
     QObject *dockedMemoController() const;
     bool hasDockedMemo() const { return !m_dockedMemoId.isEmpty() && m_dockedMemoController != nullptr; }
 
@@ -641,6 +649,7 @@ public:
     Q_INVOKABLE void closeDockedMemo();
     Q_INVOKABLE void popOutDockedMemo();
     Q_INVOKABLE void toggleDockedMemoForActivePost();
+    Q_INVOKABLE void toggleDockedMemoDiscussion();
     Q_INVOKABLE void selectSpaceResponse(const QString &responseId);
     Q_INVOKABLE void stepSpaceResponse(int delta);
     Q_INVOKABLE void submitPollVote(const QString &postId, const QStringList &optionIds);
@@ -865,6 +874,7 @@ private:
     std::uint64_t m_threadOpenGen = 0;
     QHash<QString, PresenceState> m_actorPresenceById;
     QString m_selectedNotificationId;
+    QStringList m_activityQueueSnapshotIds;
     QString m_dwellNotificationId;
     QTimer m_activityDwellTimer;
     AppPreferencesDto m_preferences;
@@ -1000,6 +1010,8 @@ private:
     QString m_dockedMemoTitle;
     QString m_dockedMemoWebUrl;
     QString m_dockedMemoDiscussionRoomId;
+    QString m_dockedMemoOwnerTitle;
+    int m_dockedMemoDiscussionCount = 0;
     MemoDocumentController *m_dockedMemoController = nullptr;
 };
 

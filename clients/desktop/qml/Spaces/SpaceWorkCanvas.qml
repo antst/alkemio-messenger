@@ -53,6 +53,12 @@ Rectangle {
     readonly property bool hasDockedMemo: Boolean(appController && appController.hasDockedMemo)
     readonly property string dockedMemoId: (appController && appController.dockedMemoId) ? String(appController.dockedMemoId) : ""
     readonly property string dockedMemoTitle: (appController && appController.dockedMemoTitle) ? String(appController.dockedMemoTitle) : ClarityStrings.docKindMemo
+    readonly property string dockedMemoDiscRoomId: (appController && appController.dockedMemoDiscussionRoomId)
+                                                   ? String(appController.dockedMemoDiscussionRoomId) : ""
+    readonly property string dockedMemoOwnerTitle: (appController && appController.dockedMemoOwnerTitle && String(appController.dockedMemoOwnerTitle).length > 0)
+                                                   ? String(appController.dockedMemoOwnerTitle) : dockedMemoTitle
+    readonly property int dockedMemoDiscCount: (appController && appController.dockedMemoDiscussionCount !== undefined)
+                                               ? Number(appController.dockedMemoDiscussionCount) : 0
     readonly property var dockedMemoCtrl: (appController && appController.dockedMemoController) ? appController.dockedMemoController : null
     readonly property bool isCurrentMemoDocked: Boolean(isMemoDoc && doc && doc.id && dockedMemoId === String(doc.id))
     readonly property bool useCompactReferenceStrip:
@@ -118,7 +124,11 @@ Rectangle {
     readonly property bool pollHasAnyOptionCounts: {
         if (!poll || !poll.options) return false
         for (let i = 0; i < poll.options.length; ++i) {
-            if (poll.options[i] && poll.options[i].votes !== undefined) return true
+            const o = poll.options[i]
+            if (o && ((o.votes !== undefined && o.votes !== null) ||
+                      (o.percentage !== undefined && o.percentage !== null))) {
+                return true
+            }
         }
         return false
     }
@@ -126,10 +136,11 @@ Rectangle {
         Boolean(poll && root.appController && typeof root.appController.shouldShowPollResults === "function"
                 ? root.appController.shouldShowPollResults(pollHasVoted, pollResultsVisibility, pollHasAnyOptionCounts)
                 : (pollHasAnyOptionCounts && (pollHasVoted || pollResultsVisibility === "visible")))
+    readonly property bool pollHasTotal: Boolean(poll && poll.total_votes !== undefined && poll.total_votes !== null)
     readonly property bool pollShowTotal:
         Boolean(poll && root.appController && typeof root.appController.shouldShowPollTotal === "function"
-                ? root.appController.shouldShowPollTotal(pollHasVoted, pollResultsVisibility, poll.total_votes !== undefined)
-                : (poll && poll.total_votes !== undefined && (pollHasVoted || pollResultsVisibility !== "hidden")))
+                ? root.appController.shouldShowPollTotal(pollHasVoted, pollResultsVisibility, pollHasTotal)
+                : (pollHasTotal && (pollHasVoted || pollResultsVisibility !== "hidden")))
 
     function togglePollOption(optId) {
         if (!poll || poll.status === "closed") return
@@ -1037,9 +1048,20 @@ Rectangle {
                                         required property var modelData
                                         readonly property string optId: modelData.id ? String(modelData.id) : ""
                                         readonly property bool isChosen: root.selectedPollOptionIds.indexOf(optId) >= 0
-                                        readonly property int pct: modelData.percentage !== undefined ? Number(modelData.percentage) : 0
+                                        readonly property bool hasPct: modelData.percentage !== undefined && modelData.percentage !== null
+                                        readonly property bool hasVotes: modelData.votes !== undefined && modelData.votes !== null
+                                        readonly property int pct: hasPct ? Number(modelData.percentage) : 0
+                                        readonly property string resultLabel: {
+                                            if (hasPct && hasVotes) return String(pct) + "% (" + String(modelData.votes) + ")"
+                                            if (hasPct) return String(pct) + "%"
+                                            if (hasVotes) return "(" + String(modelData.votes) + ")"
+                                            return ""
+                                        }
 
                                         objectName: "spacePollOption_" + optId
+                                        Accessible.role: Accessible.CheckBox
+                                        Accessible.name: modelData.value ? String(modelData.value) : ""
+                                        Accessible.checked: isChosen
                                         Layout.fillWidth: true
                                         implicitHeight: 44
                                         radius: ClarityTokens.radius_r6
@@ -1050,7 +1072,7 @@ Rectangle {
 
                                         // Percentage bar strictly gated by Rust `shouldShowPollResults`!
                                         Rectangle {
-                                            visible: root.pollShowResults && pct > 0
+                                            visible: root.pollShowResults && hasPct && pct > 0
                                             anchors.left: parent.left
                                             anchors.top: parent.top
                                             anchors.bottom: parent.bottom
@@ -1093,9 +1115,9 @@ Rectangle {
 
                                             Text {
                                                 objectName: "spacePollOptionResult_" + optId
-                                                visible: root.pollShowResults && modelData.votes !== undefined
+                                                visible: root.pollShowResults && resultLabel.length > 0
                                                 textFormat: Text.PlainText
-                                                text: String(pct) + "% (" + String(modelData.votes) + ")"
+                                                text: resultLabel
                                                 color: isChosen ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                                 font.pixelSize: ClarityTokens.fontSize_caption
                                                 font.weight: isChosen ? Font.Medium : Font.Normal
@@ -1127,7 +1149,7 @@ Rectangle {
                                             if (!root.pollShowResults && !root.pollHasVoted) {
                                                 parts.push(ClarityStrings.spacesPollResultsHidden)
                                             }
-                                            if (root.pollShowTotal && root.poll.total_votes !== undefined) {
+                                            if (root.pollShowTotal && root.pollHasTotal) {
                                                 const voteCount = Number(root.poll.total_votes)
                                                 parts.push(voteCount === 1
                                                            ? ClarityStrings.spacesPollVotesOne
@@ -1161,7 +1183,7 @@ Rectangle {
                             visible: !root.inReviewMode && root.responseCount > 0
                             objectName: "spaceCalloutResponsesCard"
                             Layout.fillWidth: true
-                            implicitHeight: calloutRow.implicitHeight + ClarityTokens.space_s24
+                            implicitHeight: calloutRow.implicitHeight + ClarityTokens.space_s32
                             radius: ClarityTokens.radius_r10
                             color: ClarityTokens.surfaceRaised
                             border.width: Clarity.hairline(Screen.devicePixelRatio)
@@ -1171,15 +1193,18 @@ Rectangle {
                                 id: calloutRow
                                 anchors.left: parent.left
                                 anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: ClarityTokens.space_s16
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: ClarityTokens.space_s16
+                                anchors.rightMargin: ClarityTokens.space_s16
                                 spacing: ClarityTokens.space_s12
 
                                 ColumnLayout {
                                     Layout.fillWidth: true
+                                    Layout.alignment: Qt.AlignVCenter
                                     spacing: 2
 
                                     Text {
+                                        Layout.fillWidth: true
                                         textFormat: Text.PlainText
                                         text: ClarityStrings.spacesResponses
                                         color: ClarityTokens.textPrimary
@@ -1188,6 +1213,7 @@ Rectangle {
                                     }
 
                                     Text {
+                                        Layout.fillWidth: true
                                         textFormat: Text.PlainText
                                         text: root.responseCount === 1
                                               ? ClarityStrings.spacesResponsesOne
@@ -1199,6 +1225,7 @@ Rectangle {
 
                                 ClarityButton {
                                     objectName: "spaceEnterReviewModeBtn"
+                                    Layout.alignment: Qt.AlignVCenter
                                     variant: "primary"
                                     implicitHeight: 34
                                     text: ClarityStrings.spacesReviewMode
@@ -1577,22 +1604,40 @@ Rectangle {
                                     elide: Text.ElideRight
                                 }
 
-                                // Up to 3 collaborator avatars
+                                // Up to 3 active collaborator avatars (`MemoDocumentController.collaborators`, Blocker #1!)
                                 Row {
-                                    visible: Boolean(root.dockedMemoCtrl && root.dockedMemoCtrl.peers && root.dockedMemoCtrl.peers.length > 0)
-                                    spacing: -6
+                                    objectName: "spaceDockedMemoCollaborators"
+                                    visible: Boolean(root.dockedMemoCtrl && root.dockedMemoCtrl.collaborators && root.dockedMemoCtrl.collaborators.length > 0)
+                                    spacing: 2
 
                                     Repeater {
-                                        model: (root.dockedMemoCtrl && root.dockedMemoCtrl.peers)
-                                               ? root.dockedMemoCtrl.peers.slice(0, 3) : []
+                                        model: (root.dockedMemoCtrl && root.dockedMemoCtrl.collaborators)
+                                               ? root.dockedMemoCtrl.collaborators.slice(0, 3) : []
 
-                                        ClarityAvatar {
+                                        Rectangle {
                                             required property var modelData
-                                            size: 22
-                                            monogram: (modelData && modelData.name && String(modelData.name).length > 0)
-                                                      ? String(modelData.name).substring(0, 2).toUpperCase() : "AL"
-                                            colorIndex: 1
-                                            ringColor: ClarityTokens.surfaceSidebar
+                                            width: 22
+                                            height: 22
+                                            radius: 11
+                                            color: (modelData && modelData.color) ? String(modelData.color) : ClarityTokens.accent
+                                            border.width: 1.5
+                                            border.color: ClarityTokens.surfaceSidebar
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                textFormat: Text.PlainText
+                                                text: {
+                                                    const raw = (modelData && modelData.name) ? String(modelData.name).trim() : "?"
+                                                    const parts = raw.split(/\s+/)
+                                                    if (parts.length >= 2) {
+                                                        return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase()
+                                                    }
+                                                    return raw.slice(0, 2).toUpperCase()
+                                                }
+                                                color: "#FFFFFF"
+                                                font.pixelSize: 9
+                                                font.weight: Font.DemiBold
+                                            }
                                         }
                                     }
                                 }
@@ -1619,28 +1664,20 @@ Rectangle {
                                     }
                                 }
 
-                                // Discussion (n) toggle right in the 1-row Memo header (NEVER closed by docking/resizing!)
+                                // Discussion (n) toggle ALWAYS bound to the docked Memo's own owner room (Blocker #1!)
                                 ClarityButton {
                                     objectName: "spaceDockedMemoDiscussionBtn"
-                                    visible: root.hasCommentsRoom || Boolean(root.appController && root.appController.spaceDiscussionRoomId && String(root.appController.spaceDiscussionRoomId).length > 0)
+                                    visible: root.dockedMemoDiscRoomId.length > 0
                                     variant: "secondary"
-                                    active: Boolean(root.appController && root.appController.spaceDiscussionVisible)
+                                    active: Boolean(root.appController && root.appController.spaceDiscussionVisible &&
+                                                    String(root.appController.spaceDiscussionRoomId || "") === root.dockedMemoDiscRoomId)
                                     implicitHeight: 28
                                     iconSource: ClarityIcons.spacesDiscussion
-                                    text: root.commentsCount > 0
-                                          ? (ClarityStrings.spacesDiscussion + " (" + root.commentsCount + ")")
+                                    text: root.dockedMemoDiscCount > 0
+                                          ? (ClarityStrings.spacesDiscussion + " (" + root.dockedMemoDiscCount + ")")
                                           : ClarityStrings.spacesDiscussion
-                                    onClicked: if (root.appController) {
-                                        if (root.appController.spaceDiscussionVisible) {
-                                            root.appController.closeSpaceDiscussion()
-                                        } else {
-                                            const rid = root.commentsRoomId.length > 0
-                                                        ? root.commentsRoomId
-                                                        : String(root.appController.spaceDiscussionRoomId || "")
-                                            if (rid.length > 0) {
-                                                root.appController.openSpaceDiscussion(rid, root.dockedMemoTitle, "comments")
-                                            }
-                                        }
+                                    onClicked: if (root.appController && typeof root.appController.toggleDockedMemoDiscussion === "function") {
+                                        root.appController.toggleDockedMemoDiscussion()
                                     }
                                 }
 
@@ -1667,7 +1704,9 @@ Rectangle {
                                     implicitWidth: 28
                                     implicitHeight: 28
                                     iconSource: ClarityIcons.actionMore
-                                    accessibleLabel: ClarityStrings.activityFilterShow
+                                    accessibleLabel: ClarityStrings.timelineMoreActions
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: ClarityStrings.timelineMoreActions
                                     onClicked: dockedMemoOverflowMenu.popup(0, height + 2)
 
                                     Menu {
@@ -1679,11 +1718,11 @@ Rectangle {
                                         }
 
                                         MenuItem {
-                                            visible: Boolean(root.dockedMemoCtrl && root.dockedMemoCtrl.url && String(root.dockedMemoCtrl.url).length > 0)
+                                            visible: Boolean(root.dockedMemoCtrl && root.dockedMemoCtrl.browserUrl && String(root.dockedMemoCtrl.browserUrl).length > 0)
                                             height: visible ? implicitHeight : 0
                                             text: ClarityStrings.spacesOpenInBrowser + " ↗"
                                             onTriggered: if (root.appController && root.dockedMemoCtrl) {
-                                                root.appController.openExternalUrl(String(root.dockedMemoCtrl.url))
+                                                root.appController.openExternalUrl(String(root.dockedMemoCtrl.browserUrl))
                                             }
                                         }
                                     }

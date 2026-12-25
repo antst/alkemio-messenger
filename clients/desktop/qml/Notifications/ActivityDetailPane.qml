@@ -79,9 +79,14 @@ Rectangle {
     readonly property string declineEventVerb: (hasNotifSelection && item.invitationRejectEvent && String(item.invitationRejectEvent).length > 0)
                                                ? String(item.invitationRejectEvent) : "REJECT"
     readonly property bool hasCommentDeepLink: targetRoomId.length > 0 && targetMessageId.length > 0
+    readonly property bool hasInlineItemAction: Boolean(isSpaceInvitation || hasCommentDeepLink)
     readonly property int queueIndex: (appController && appController.activityQueueIndex !== undefined) ? appController.activityQueueIndex : -1
     readonly property int queueTotal: (appController && appController.activityQueueTotal !== undefined) ? appController.activityQueueTotal : 0
-    readonly property bool queueAtLastItem: queueTotal > 0 && queueIndex >= 0 && (queueIndex + 1 >= queueTotal)
+    readonly property bool queueActive: Boolean(
+        appController && appController.activityQueueActive !== undefined
+        ? appController.activityQueueActive
+        : (queueIndex >= 0 && queueTotal > 0))
+    readonly property bool queueAtLastItem: queueActive && (queueIndex + 1 >= queueTotal)
 
     // Poll ballot state (live ballot rendered ONLY here in detail pane!)
     property var selectedPollOptionIds: []
@@ -120,7 +125,11 @@ Rectangle {
     readonly property bool pollHasAnyOptionCounts: {
         if (!pollObj || !pollObj.options) return false
         for (let i = 0; i < pollObj.options.length; ++i) {
-            if (pollObj.options[i] && pollObj.options[i].votes !== undefined) return true
+            const o = pollObj.options[i]
+            if (o && ((o.votes !== undefined && o.votes !== null) ||
+                      (o.percentage !== undefined && o.percentage !== null))) {
+                return true
+            }
         }
         return false
     }
@@ -128,10 +137,11 @@ Rectangle {
         Boolean(pollObj && root.appController && typeof root.appController.shouldShowPollResults === "function"
                 ? root.appController.shouldShowPollResults(pollHasVoted, pollResultsVisibility, pollHasAnyOptionCounts)
                 : (pollHasAnyOptionCounts && (pollHasVoted || pollResultsVisibility === "visible")))
+    readonly property bool pollHasTotal: Boolean(pollObj && pollObj.total_votes !== undefined && pollObj.total_votes !== null)
     readonly property bool pollShowTotal:
         Boolean(pollObj && root.appController && typeof root.appController.shouldShowPollTotal === "function"
-                ? root.appController.shouldShowPollTotal(pollHasVoted, pollResultsVisibility, pollObj.total_votes !== undefined)
-                : (pollObj && pollObj.total_votes !== undefined && (pollHasVoted || pollResultsVisibility !== "hidden")))
+                ? root.appController.shouldShowPollTotal(pollHasVoted, pollResultsVisibility, pollHasTotal)
+                : (pollHasTotal && (pollHasVoted || pollResultsVisibility !== "hidden")))
     readonly property bool pollCanSubmit:
         Boolean(pollObj && pollObj.status !== "closed" && !pollSubmitting && pollEval.canSubmit)
 
@@ -181,7 +191,7 @@ Rectangle {
 
     readonly property string kindBadgeLabel: {
         if (!hasSelection) return ""
-        if (hasPollSelection) return qsTr("Poll")
+        if (hasPollSelection) return pollHasVoted ? ClarityStrings.spacesPollVoted : ClarityStrings.activityNeedsYou
         if (targetType === "memo") return ClarityStrings.feedKindMemo
         if (targetType === "whiteboard") return ClarityStrings.feedKindWhiteboard
         if (targetType === "office_sheet") return ClarityStrings.officeTypeSheet
@@ -284,21 +294,32 @@ Rectangle {
 
                 Item { Layout.fillWidth: true }
 
-                // Calm Queue Reader: `Needs you · 2 / 3` + ONE button (`Next`, becomes `Done` on last item)
+                // Calm Queue Reader (`§3.4` + Blocker #4): visible ONLY when current item is in the active
+                // queue snapshot; includes Back button + `Needs you · k / N` + single `Next` / `Done` button!
                 RowLayout {
-                    visible: root.queueTotal > 0
+                    visible: root.queueActive
                     objectName: "activityQueueReaderBar"
                     spacing: ClarityTokens.space_s8
+
+                    ClarityButton {
+                        objectName: "activityQueueBackBtn"
+                        variant: "icon"
+                        implicitWidth: 28
+                        implicitHeight: 28
+                        iconSource: ClarityIcons.actionChevronLeft
+                        accessibleLabel: ClarityStrings.spacesCmdJourneyBack
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.spacesCmdJourneyBack + " (Esc)"
+                        onClicked: if (root.appController) root.appController.clearNotificationSelection()
+                    }
 
                     Text {
                         objectName: "activityQueueCounterText"
                         textFormat: Text.PlainText
-                        text: root.queueIndex >= 0
-                              ? ClarityStrings.format(ClarityStrings.activityQueueHeader, {
-                                    current: root.queueIndex + 1,
-                                    total: root.queueTotal
-                                })
-                              : (ClarityStrings.activityNeedsYou + " (" + root.queueTotal + ")")
+                        text: ClarityStrings.format(ClarityStrings.activityQueueHeader, {
+                            current: root.queueIndex + 1,
+                            total: root.queueTotal
+                        })
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.Medium
@@ -331,7 +352,9 @@ Rectangle {
                     visible: root.hasNotifSelection
                     variant: "icon"
                     iconSource: ClarityIcons.actionMore
-                    accessibleLabel: ClarityStrings.activityFilterShow
+                    accessibleLabel: ClarityStrings.timelineMoreActions
+                    ToolTip.visible: hovered
+                    ToolTip.text: ClarityStrings.timelineMoreActions
                     onClicked: detailOverflowMenu.popup(0, height + 2)
 
                     Menu {
@@ -529,9 +552,20 @@ Rectangle {
                                         required property var modelData
                                         readonly property string optId: modelData.id ? String(modelData.id) : ""
                                         readonly property bool isChosen: root.selectedPollOptionIds.indexOf(optId) >= 0
-                                        readonly property int pct: modelData.percentage !== undefined ? Number(modelData.percentage) : 0
+                                        readonly property bool hasPct: modelData.percentage !== undefined && modelData.percentage !== null
+                                        readonly property bool hasVotes: modelData.votes !== undefined && modelData.votes !== null
+                                        readonly property int pct: hasPct ? Number(modelData.percentage) : 0
+                                        readonly property string resultLabel: {
+                                            if (hasPct && hasVotes) return String(pct) + "% (" + String(modelData.votes) + ")"
+                                            if (hasPct) return String(pct) + "%"
+                                            if (hasVotes) return "(" + String(modelData.votes) + ")"
+                                            return ""
+                                        }
 
                                         objectName: "activityDetailPollOpt_" + optId
+                                        Accessible.role: Accessible.CheckBox
+                                        Accessible.name: modelData.value ? String(modelData.value) : ""
+                                        Accessible.checked: isChosen
                                         Layout.fillWidth: true
                                         implicitHeight: 44
                                         radius: ClarityTokens.radius_r6
@@ -541,7 +575,7 @@ Rectangle {
                                         clip: true
 
                                         Rectangle {
-                                            visible: root.pollShowResults && pct > 0
+                                            visible: root.pollShowResults && hasPct && pct > 0
                                             anchors.left: parent.left
                                             anchors.top: parent.top
                                             anchors.bottom: parent.bottom
@@ -583,9 +617,9 @@ Rectangle {
                                             }
 
                                             Text {
-                                                visible: root.pollShowResults && modelData.votes !== undefined
+                                                visible: root.pollShowResults && resultLabel.length > 0
                                                 textFormat: Text.PlainText
-                                                text: String(pct) + "% (" + String(modelData.votes) + ")"
+                                                text: resultLabel
                                                 color: isChosen ? ClarityTokens.textPrimary : ClarityTokens.textSecondary
                                                 font.pixelSize: ClarityTokens.fontSize_caption
                                                 font.weight: isChosen ? Font.Medium : Font.Normal
@@ -614,7 +648,7 @@ Rectangle {
                                     if (!root.pollShowResults && !root.pollHasVoted) {
                                         parts.push(ClarityStrings.spacesPollResultsHidden)
                                     }
-                                    if (root.pollShowTotal && root.pollObj.total_votes !== undefined) {
+                                    if (root.pollShowTotal && root.pollHasTotal) {
                                         const vc = Number(root.pollObj.total_votes)
                                         parts.push(vc === 1
                                                    ? ClarityStrings.spacesPollVotesOne
@@ -649,6 +683,7 @@ Rectangle {
                                     objectName: "activityDetailPollOpenSpaceBtn"
                                     visible: root.hasSpaceTarget
                                     variant: "secondary"
+                                    active: true
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.navSpaces
                                     text: root.openInSpaceLabel
@@ -867,7 +902,7 @@ Rectangle {
                                     }
                                 }
 
-                                // 1b. Native Document / Chat item action
+                                // 1b. Native Document / Chat item action (tonal when paired with `Open in <Space>` primary, or primary when no Space target)
                                 ClarityButton {
                                     objectName: "activityDetailPrimaryBtn"
                                     visible: !root.isSpaceInvitation && root.nativeItemActionLabel.length > 0
@@ -878,14 +913,15 @@ Rectangle {
                                     onClicked: if (root.appController) root.appController.openSelectedNotification(false)
                                 }
 
-                                // 1c. Exact Comment Deep-Link (`Reply` / Comments)
+                                // 1c. Exact Comment Deep-Link (`Reply` per `§3.4` & Opus #15)
                                 ClarityButton {
                                     objectName: "activityDetailCommentDeepLinkBtn"
                                     visible: root.hasCommentDeepLink
                                     variant: root.hasNativeItemAction ? "secondary" : "primary"
+                                    active: root.hasNativeItemAction
                                     implicitHeight: 38
-                                    iconSource: ClarityIcons.spacesDiscussion
-                                    text: ClarityStrings.spacesComments
+                                    iconSource: ClarityIcons.messageReply
+                                    text: ClarityStrings.timelineReply
                                     onClicked: if (root.appController && typeof root.appController.openCommentDeepLink === "function") {
                                         root.appController.openCommentDeepLink(
                                             root.targetRoomId, root.targetMessageId,
@@ -894,11 +930,12 @@ Rectangle {
                                     }
                                 }
 
-                                // 2. `Open in <Space>` — filled if no item action, tonal/secondary otherwise!
+                                // 2. `Open in <Space>` — filled if no inline item action; tonal (`secondary` + `active: true`) when demoted!
                                 ClarityButton {
                                     objectName: "activityDetailOpenSpaceBtn"
                                     visible: root.hasSpaceTarget && !root.isSpaceInvitation
-                                    variant: (root.hasNativeItemAction || root.hasCommentDeepLink) ? "secondary" : "primary"
+                                    variant: (root.hasInlineItemAction || root.hasNativeItemAction) ? "secondary" : "primary"
+                                    active: root.hasInlineItemAction || root.hasNativeItemAction
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.navSpaces
                                     text: root.openInSpaceLabel

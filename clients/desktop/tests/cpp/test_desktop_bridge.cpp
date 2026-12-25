@@ -6441,6 +6441,89 @@ private slots:
 
         ctrl.signOut();
     }
+
+    void wpM71eRound2BlockersAndRegressions() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. V3 + Blocker #4: Queue count matches badge 1:1 AND queue snapshot survives 1s dwell mark-read!
+        ctrl.setActiveNavSection(QStringLiteral("notifications"));
+        ctrl.seedActivityStillOpenForDemo();
+        ctrl.seedGroupedActivityRepliesForDemo();
+        QCOMPARE(ctrl.notifications()->needsYouCount(), ctrl.activityBadgeCount());
+        QCOMPARE(ctrl.activityBadgeCount(), 6);
+
+        // Selecting a `Needs you` item snapshots the queue (6 items)
+        ctrl.selectNotification(QStringLiteral("notif-1"));
+        QCOMPARE(ctrl.activityQueueActive(), true);
+        QCOMPARE(ctrl.activityQueueTotal(), 6);
+        const int idxBeforeRead = ctrl.activityQueueIndex();
+        QVERIFY(idxBeforeRead >= 0);
+
+        // Blocker #7: Marking a personal mention read clears its attention (-> `earlier`, NOT stuck in `still_open`!)
+        // AND Blocker #4: Queue reader stays anchored at `idxBeforeRead / 6` instead of collapsing!
+        ctrl.markNotificationRead(QStringLiteral("notif-1"));
+        const auto m1 = ctrl.notifications()->notificationById(QStringLiteral("notif-1"));
+        QVERIFY(m1.has_value());
+        QCOMPARE(ctrl.notifications()->classifyBucketForItem(*m1), QStringLiteral("earlier"));
+        QCOMPARE(ctrl.activityQueueActive(), true);
+        QCOMPARE(ctrl.activityQueueTotal(), 6);
+        QCOMPARE(ctrl.activityQueueIndex(), idxBeforeRead);
+
+        // Failed mark-read on personal mention rolls back both `isRead` AND completed attention!
+        mock->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        ctrl.markNotificationRead(QStringLiteral("notif-reply-group-2"));
+        const auto m2 = ctrl.notifications()->notificationById(QStringLiteral("notif-reply-group-2"));
+        QVERIFY(m2.has_value());
+        QCOMPARE(m2->isRead, false);
+        QCOMPARE(ctrl.notifications()->classifyBucketForItem(*m2), QStringLiteral("needs_you"));
+
+        // Selecting a non-queue item (`Moved`) hides the queue bar!
+        ctrl.selectNotification(QStringLiteral("notif-2"));
+        QCOMPARE(ctrl.activityQueueActive(), false);
+
+        // 2. Blocker #2: `Done` on an unvoted Poll ONLY closes the queue — NEVER erases the poll!
+        ctrl.selectNotification(QStringLiteral("poll:post-coastal-poll"));
+        QCOMPARE(ctrl.activityQueueActive(), true);
+        ctrl.activityQueueDone();
+        QVERIFY(ctrl.selectedNotificationId().isEmpty());
+        QCOMPARE(ctrl.activityQueueActive(), false);
+        QVERIFY2(ctrl.notifications()->needsYouIds().contains(QStringLiteral("poll:post-coastal-poll")),
+                 "Done MUST NOT erase an unvoted poll from Needs you!");
+
+        // 3. Blocker #1: Docked Memo `Discussion (n)` ALWAYS opens/counts the Memo's owner room even
+        //    after selecting another post in the Space!
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-criteria"));
+        ctrl.toggleDockedMemoForActivePost();
+        QCOMPARE(ctrl.hasDockedMemo(), true);
+        QCOMPARE(ctrl.dockedMemoDiscussionRoomId(), QStringLiteral("room-post-callout-comments"));
+        QCOMPARE(ctrl.dockedMemoDiscussionCount(), 3);
+
+        // Switch to another post with a DIFFERENT room -> docked Memo Discussion STILL opens its own owner room!
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-office"));
+        ctrl.toggleDockedMemoDiscussion();
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QCOMPARE(ctrl.spaceDiscussionRoomId(), QStringLiteral("room-post-callout-comments"));
+        ctrl.closeDockedMemo();
+
+        // 4. Blocker #6: `toggleSpaceDiscussionForActivePost` targets the active Review response in Review mode!
+        ctrl.closeSpaceDiscussion();
+        ctrl.enterReviewMode(QStringLiteral("post-coastal-callout"));
+        ctrl.stepSpaceResponse(1); // Response 2 (`resp-coastal-2`)
+        const QString resp2Room =
+            ctrl.activeResponseDetail().value(QStringLiteral("room")).toMap().value(QStringLiteral("id")).toString();
+        QVERIFY(!resp2Room.isEmpty());
+        ctrl.toggleSpaceDiscussionForActivePost();
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QCOMPARE(ctrl.spaceDiscussionRoomId(), resp2Room);
+
+        ctrl.signOut();
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

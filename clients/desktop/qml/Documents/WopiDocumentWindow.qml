@@ -145,7 +145,7 @@ Window {
                             anchors.verticalCenter: parent.verticalCenter
                             textFormat: Text.PlainText
                             text: ClarityStrings.officeViewOnly
-                            color: ClarityTokens.warning
+                            color: ClarityTokens.textPrimary
                             font.pixelSize: ClarityTokens.fontSize_caption
                             font.weight: Font.DemiBold
                         }
@@ -204,7 +204,9 @@ Window {
                     implicitWidth: 30
                     implicitHeight: 30
                     iconSource: ClarityIcons.actionMore
-                    accessibleLabel: ClarityStrings.activityFilterShow
+                    accessibleLabel: ClarityStrings.timelineMoreActions
+                    ToolTip.visible: hovered
+                    ToolTip.text: ClarityStrings.timelineMoreActions
                     onClicked: wopiOverflowMenu.popup(0, height + 2)
 
                     Menu {

@@ -59,6 +59,13 @@ Rectangle {
         discussionInput.cursorPosition = discussionInput.text.length
     }
 
+    property var draftsByRoomId: ({})
+    property string activeDraftRoomId: ""
+
+    Component.onCompleted: {
+        activeDraftRoomId = roomId
+    }
+
     function notifySendFinished(ok) {
         if (!composerRow.pendingSend) return
         const expected = composerRow.submittedText
@@ -68,18 +75,46 @@ Rectangle {
             if (discussionInput.text === expected) {
                 discussionInput.text = ""
             }
+            if (activeDraftRoomId.length > 0 && draftsByRoomId[activeDraftRoomId] !== undefined) {
+                const next = Object.assign({}, draftsByRoomId)
+                delete next[activeDraftRoomId]
+                draftsByRoomId = next
+            }
             discussionListView.pinnedToBottom = true
             Qt.callLater(discussionListView.scrollToTargetOrBottom)
         }
     }
 
+    // Isolate composer drafts strictly per roomId so switching Review responses or posts
+    // NEVER leaks an unsent draft from Response 1 into Response 2 (`WP-M7-1e` R2 #5)!
     onRoomIdChanged: {
         composerRow.pendingSend = false
         composerRow.submittedText = ""
+        const prevRoom = activeDraftRoomId
+        if (prevRoom.length > 0 && prevRoom !== roomId) {
+            const next = Object.assign({}, draftsByRoomId)
+            if (discussionInput.text.length > 0) {
+                next[prevRoom] = discussionInput.text
+            } else {
+                delete next[prevRoom]
+            }
+            draftsByRoomId = next
+        }
+        activeDraftRoomId = roomId
+        const restored = (roomId.length > 0 && draftsByRoomId[roomId] !== undefined)
+                         ? String(draftsByRoomId[roomId]) : ""
+        if (discussionInput.text !== restored) {
+            discussionInput.text = restored
+        }
     }
     onAuthStateChanged: {
         composerRow.pendingSend = false
         composerRow.submittedText = ""
+        if (authState !== "ready") {
+            draftsByRoomId = ({})
+            activeDraftRoomId = ""
+            discussionInput.text = ""
+        }
     }
 
     color: ClarityTokens.surfaceCanvas

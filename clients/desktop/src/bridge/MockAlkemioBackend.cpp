@@ -1373,6 +1373,15 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("author"), actorMaya},
         {QStringLiteral("created_at_ms"), now - 16 * hr},
         {QStringLiteral("updated_at_ms"), now - 2 * hr},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-post-callout-comments")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 3},
+             {QStringLiteral("last_message_at_ms"), now - 15 * min},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
         {QStringLiteral("document"),
          QVariantMap{
              {QStringLiteral("id"), QStringLiteral("doc-memo-policy")},
@@ -1495,6 +1504,15 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("author"), actorSofia},
         {QStringLiteral("created_at_ms"), now - 16 * hr},
         {QStringLiteral("updated_at_ms"), now - 2 * hr},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-post-callout-comments")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 3},
+             {QStringLiteral("last_message_at_ms"), now - 15 * min},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
         {QStringLiteral("document"),
          QVariantMap{
              {QStringLiteral("id"), QStringLiteral("doc-pdf-brief")},
@@ -3233,7 +3251,7 @@ public:
         if (m_hasTable) {
             out.append(QStringLiteral("\n| Milestone | Owner | Status |\n| --- | --- | --- |\n"
                                       "| Accessibility audit | Maya Lin | Ready |\n"
-                                      "| Native Memo editor | Anton | In review |\n"));
+                                      "| Native Memo editor | Elena Novak | In review |\n"));
         }
         return BackendResult<QString>::ok(out);
     }
@@ -3284,7 +3302,7 @@ private:
         const QString p8 = QStringLiteral("Capture post-commit Visual QA baselines in Light and Dark");
         const QString p9 = QStringLiteral("Notes & verification");
         const QString p10 = QStringLiteral("Shared decisions stay grounded in real community workflows.");
-        const QString p11 = QStringLiteral("alkemio-telemetry export --basin north-sea --format geojson");
+        const QString p11 = QStringLiteral("All three shortlisted basins now share a common tidal baseline and quarterly dike-inspection schedule.");
         m_flowText = QStringList{p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11}.join(QLatin1Char('\n'));
 
         int pos = 0;
@@ -3317,13 +3335,13 @@ private:
              {QVariantMap{{QStringLiteral("kind"), QStringLiteral("orderedList")}, {QStringLiteral("index"), 2}, {QStringLiteral("start"), 1}}});
         addP(9, QStringLiteral("heading"), p9, {makeMockRun(p9)}, {{QStringLiteral("level"), 4}});
         addP(10, QStringLiteral("paragraph"), p10, {makeMockRun(p10, {makeMockMark(QStringLiteral("italic"))})}, {}, {}, 1);
-        addP(11, QStringLiteral("codeBlock"), p11, {makeMockRun(p11)}, {{QStringLiteral("language"), QStringLiteral("bash")}});
+        addP(11, QStringLiteral("paragraph"), p11, {makeMockRun(p11)});
 
         m_hasTable = true;
         m_tableCells = {
             QStringLiteral("Milestone"), QStringLiteral("Owner"), QStringLiteral("Status"),
             QStringLiteral("Accessibility audit"), QStringLiteral("Maya Lin"), QStringLiteral("Ready"),
-            QStringLiteral("Native Memo editor"), QStringLiteral("Anton"), QStringLiteral("In review"),
+            QStringLiteral("Native Memo editor"), QStringLiteral("Elena Novak"), QStringLiteral("In review"),
         };
     }
 
@@ -5081,7 +5099,7 @@ void MockAlkemioBackend::openWopiDocument(
                           : (documentId == QLatin1String("doc-office-text")
                                  ? QStringLiteral("office_text")
                                  : QStringLiteral("office_sheet"));
-    session.title = readOnly ? QStringLiteral("Municipal Grant Cap (Read Only)")
+    session.title = readOnly ? QStringLiteral("Municipal Grant Cap")
                              : QStringLiteral("Q3 Pilot Budget");
     session.editorUrl = QStringLiteral("https://office.alkem.io/browser/dist/cool.html?WOPISrc=https%3A%2F%2Falkem.io%2Fwopi%2Ffiles%2F%1&access_token=mock-token-%2")
                             .arg(documentId)
@@ -5348,7 +5366,7 @@ void MockAlkemioBackend::resolveDocumentTargetJson(const QString &documentId,
             {QStringLiteral("id"), documentId},
             {QStringLiteral("kind"), QStringLiteral("office_sheet")},
             {QStringLiteral("title"), documentId == QLatin1String("doc-office-readonly")
-                                          ? QStringLiteral("Municipal Grant Cap (Read Only)")
+                                          ? QStringLiteral("Municipal Grant Cap")
                                           : QStringLiteral("Q3 Pilot Budget.ods")},
             {QStringLiteral("url"), documentId == QLatin1String("doc-office-readonly")
                                         ? QVariant()

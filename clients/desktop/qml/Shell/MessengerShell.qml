@@ -725,7 +725,10 @@ Item {
                 return "reference_strip_overlay_drawer"
             }
             readonly property bool sidebarEffectiveVisible:
-                !dockedMemoActive || dockedMemoLayoutMode === "full_workbench" || dockedSidebarOverrideOpen
+                !dockedMemoActive ||
+                dockedMemoLayoutMode === "full_workbench" ||
+                dockedSidebarOverrideOpen ||
+                Boolean(root.appController && (root.appController.spacesSwitcherOpen || root.appController.spaceReviewMode))
             readonly property bool discussionOverlayMode:
                 dockedMemoActive && dockedMemoLayoutMode === "reference_strip_overlay_drawer"
             readonly property bool discussionVisible:

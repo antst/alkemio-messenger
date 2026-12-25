@@ -334,6 +334,14 @@ void NotificationFeedModel::markQueueItemCompletedLocally(const QString &notific
     rebuildVisible();
 }
 
+void NotificationFeedModel::clearQueueItemCompletedLocally(const QString &notificationId) {
+    const QString nid = notificationId.trimmed();
+    if (nid.isEmpty() || !m_completedQueueItemIds.remove(nid)) {
+        return;
+    }
+    rebuildVisible();
+}
+
 void NotificationFeedModel::toggleGroupExpanded(const QString &groupId) {
     const QString gid = groupId.trimmed();
     if (gid.isEmpty()) {
@@ -681,16 +689,23 @@ void NotificationFeedModel::rebuildBriefing() {
     }
 
     QStringList queueIds;
-    queueIds.reserve(visibleOpenPolls.size() + needsYou.size());
+    queueIds.reserve(visibleOpenPolls.size() + m_needsYouBadgeCount);
     for (const auto &pm : visibleOpenPolls) {
         const QString pid = pm.value(QStringLiteral("id")).toString().trimmed();
         if (!pid.isEmpty()) {
             queueIds.append(QStringLiteral("poll:") + pid);
         }
     }
+    // Count EVERY individual item in `Needs you` (mention-first `primaryItemId` first per group)
+    // so the Queue Reader total matches the `NEEDS YOU` count & Activity rail badge 1:1 (`§3.4`)!
     for (const auto &g : needsYou) {
-        if (!g.primaryItemId.isEmpty()) {
+        if (!g.primaryItemId.isEmpty() && !queueIds.contains(g.primaryItemId)) {
             queueIds.append(g.primaryItemId);
+        }
+        for (const QString &cid : g.itemIds) {
+            if (!cid.isEmpty() && !queueIds.contains(cid)) {
+                queueIds.append(cid);
+            }
         }
     }
 

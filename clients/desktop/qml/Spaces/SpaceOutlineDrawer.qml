@@ -26,6 +26,28 @@ Rectangle {
     readonly property var spaceLinks: (detail && detail.links) ? detail.links : []
     readonly property var leads: (detail && detail.leads) ? detail.leads : []
     readonly property var members: (appController && appController.spaceMembers) ? appController.spaceMembers : []
+    // ui-qa #12: Deduplicate Leads out of the Members list so leads aren't listed twice!
+    readonly property var nonLeadMembers: {
+        const leadIds = ({})
+        const leadNames = ({})
+        for (let i = 0; i < leads.length; ++i) {
+            const l = leads[i]
+            if (l && l.id) leadIds[String(l.id)] = true
+            if (l && l.display_name) leadNames[String(l.display_name).trim().toLowerCase()] = true
+        }
+        const out = []
+        for (let j = 0; j < members.length; ++j) {
+            const m = members[j]
+            const a = (m && m.actor) ? m.actor : ({})
+            const aid = a.id ? String(a.id) : ""
+            const aname = a.display_name ? String(a.display_name).trim().toLowerCase() : ""
+            if ((aid.length > 0 && leadIds[aid]) || (aname.length > 0 && leadNames[aname])) {
+                continue
+            }
+            out.push(m)
+        }
+        return out
+    }
     readonly property var membership: (detail && detail.membership) ? detail.membership : ({})
     readonly property var canMap: (detail && detail.can) ? detail.can : ({})
     readonly property bool canJoinSpace: Boolean(canMap && canMap.join)
@@ -322,7 +344,7 @@ Rectangle {
                                             anchors.centerIn: parent
                                             textFormat: Text.PlainText
                                             text: ClarityStrings.spacesCurrentStage
-                                            color: ClarityTokens.accent
+                                            color: ClarityTokens.accentText
                                             font.pixelSize: 10
                                             font.weight: Font.DemiBold
                                         }
@@ -393,17 +415,17 @@ Rectangle {
                     }
                 }
 
-                // 5. Members
+                // 5. Members (deduplicated against Leads per ui-qa #12!)
                 ColumnLayout {
-                    visible: root.members.length > 0
+                    visible: root.nonLeadMembers.length > 0
                     Layout.fillWidth: true
                     spacing: ClarityTokens.space_s8
 
                     Text {
                         textFormat: Text.PlainText
-                        text: (root.members.length === 1
+                        text: (root.nonLeadMembers.length === 1
                                ? ClarityStrings.spacesMembersOne
-                               : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: root.members.length })).toUpperCase()
+                               : ClarityStrings.format(ClarityStrings.spacesMembersMany, { count: root.nonLeadMembers.length })).toUpperCase()
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_caption
                         font.weight: Font.DemiBold
@@ -411,7 +433,7 @@ Rectangle {
                     }
 
                     Repeater {
-                        model: root.members
+                        model: root.nonLeadMembers
 
                         RowLayout {
                             required property var modelData
@@ -451,7 +473,7 @@ Rectangle {
                         Layout.fillWidth: true
                         variant: "secondary"
                         implicitHeight: 32
-                        text: qsTr("Load more")
+                        text: ClarityStrings.feedLoadMore
                         onClicked: if (root.appController) root.appController.loadMoreSpaceMembers()
                     }
                 }
