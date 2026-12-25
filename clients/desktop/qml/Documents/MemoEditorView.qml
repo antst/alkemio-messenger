@@ -546,6 +546,21 @@ Item {
                                 Accessible.role: Accessible.EditableText
                                 Accessible.name: root.docController ? root.docController.title : ClarityStrings.docKindMemo
 
+                                ClaritySpellCheck {
+                                    objectName: "memoFlowSpellCheck_" + segDelegate.index
+                                    target: flowEdit
+                                    enabled: !flowEdit.readOnly
+                                    replaceHandler: function(start, end, replacement) {
+                                        if (!root.docController || flowEdit.readOnly) return
+                                        flowEdit.forceActiveFocus()
+                                        if (root.docController.applyTextEdit(segDelegate.index, -1, start, end, replacement)) {
+                                            const remapped = root.docController.lastRemappedCaret()
+                                            const finalCaret = remapped >= 0 ? remapped : (start + replacement.length)
+                                            flowEdit.cursorPosition = Math.min(finalCaret, flowEdit.length)
+                                        }
+                                    }
+                                }
+
                                 onInputMethodComposingChanged: {
                                     if (root.docController) {
                                         root.docController.setComposing(inputMethodComposing)
@@ -767,6 +782,26 @@ Item {
                                                 color: ClarityTokens.textPrimary
                                                 font.pixelSize: ClarityTokens.fontSize_docBody
                                                 font.weight: cellBox.isHeader ? Font.DemiBold : Font.Normal
+
+                                                ClaritySpellCheck {
+                                                    objectName: "memoCellSpellCheck_" + segDelegate.index + "_" + cellBox.index
+                                                    target: cellEdit
+                                                    enabled: !cellEdit.readOnly
+                                                    replaceHandler: function(start, end, replacement) {
+                                                        if (!root.docController || cellEdit.readOnly) return
+                                                        cellEdit.forceActiveFocus()
+                                                        cellEdit.cellHasPendingEdit = true
+                                                        const accepted = root.docController.applyTextEdit(
+                                                            segDelegate.index, cellBox.index, start, end, replacement)
+                                                        cellEdit.cellHasPendingEdit = false
+                                                        cellEdit.syncCell()
+                                                        if (accepted) {
+                                                            const remapped = root.docController.lastRemappedCaret()
+                                                            const finalCaret = remapped >= 0 ? remapped : (start + replacement.length)
+                                                            cellEdit.cursorPosition = Math.min(finalCaret, cellEdit.length)
+                                                        }
+                                                    }
+                                                }
 
                                                 property bool syncingCell: false
                                                 property bool cellHasPendingEdit: false

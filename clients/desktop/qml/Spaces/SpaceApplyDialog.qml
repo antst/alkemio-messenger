@@ -302,6 +302,12 @@ Rectangle {
                                         wrapMode: TextArea.Wrap
                                         background: null
                                         onTextChanged: root.setValueForIndex(index, text)
+
+                                        ClaritySpellCheck {
+                                            objectName: "spaceApplySpellCheck_" + index
+                                            target: answerArea
+                                            enabled: !root.submitting
+                                        }
                                     }
                                 }
                             }

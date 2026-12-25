@@ -311,6 +311,11 @@ Rectangle {
                             Accessible.role: Accessible.EditableText
                             Accessible.name: ClarityStrings.a11yMessageComposer
 
+                            ClaritySpellCheck {
+                                objectName: "composerSpellCheck"
+                                target: composerField
+                            }
+
                             onTextChanged: {
                                 if (root.appController && typeof root.appController.composerText !== "undefined" &&
                                     root.appController.composerText !== text) {

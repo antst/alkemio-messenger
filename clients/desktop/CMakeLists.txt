@@ -113,6 +113,8 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/RustCoreHelpers.cpp
     src/bridge/SoundPlayer.h
     src/bridge/SoundPlayer.cpp
+    src/bridge/SpellCheckHighlighter.h
+    src/bridge/SpellCheckHighlighter.cpp
     src/bridge/TimelineModel.h
     src/bridge/TimelineModel.cpp
     src/bridge/MemberListModel.h
@@ -174,6 +176,7 @@ elseif(WIN32)
     target_link_libraries(alkemio_desktop_core PUBLIC
         advapi32
         dwmapi
+        ole32
         shell32
     )
 endif()
@@ -278,6 +281,7 @@ qt_add_qml_module(alkemio_clarity_qml
         qml/Clarity/ClarityFlyout.qml
         qml/Clarity/ClarityDialog.qml
         qml/Clarity/ClarityLinkText.qml
+        qml/Clarity/ClaritySpellCheck.qml
     RESOURCES
         resources/branding/alkemio-icon-512.png
         resources/branding/clarity-preview-card.svg

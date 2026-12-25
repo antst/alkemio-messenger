@@ -3,6 +3,7 @@
 #include "bridge/LucideIconProvider.h"
 #include "bridge/MockAlkemioBackend.h"
 #include "bridge/PdfPageImageProvider.h"
+#include "bridge/SpellCheckHighlighter.h"
 #include "platform/PlatformShim.h"
 
 #include <QGuiApplication>
@@ -238,6 +239,7 @@ public slots:
 
     void qmlEngineAvailable(QQmlEngine *engine) {
         alkemio::board::registerBoardQmlTypes();
+        alkemio::bridge::registerSpellCheckQmlTypes();
         engine->addImageProvider(QStringLiteral("alkemio-icon"),
                                  new alkemio::bridge::LucideIconProvider());
         engine->addImageProvider(QStringLiteral("alkemio-media"),

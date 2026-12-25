@@ -5,6 +5,7 @@
 #include "bridge/MockAlkemioBackend.h"
 #include "bridge/RoomListModel.h"
 #include "bridge/RustCoreHelpers.h"
+#include "bridge/SpellCheckHighlighter.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/UserFacingError.h"
 #include "bridge/WopiOriginPolicy.h"
@@ -29,6 +30,9 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QTextLayout>
 #include <QThread>
 #include <QVideoFrame>
 #include <QVideoSink>
@@ -6824,6 +6828,124 @@ private slots:
         QCOMPARE(ctrl.postNeedsUserAttention(votedPoll), false);
 
         ctrl.signOut();
+    }
+
+    void spellCheckTokenizerNoOpAndOsBackend() {
+        // 1. Tokenizer: skips URLs, emails, @mentions, Matrix IDs, :shortcodes:, inline/fenced code,
+        //    single-char tokens, numeric/digit-containing tokens, and underscore identifiers.
+        {
+            bool inFence = false;
+            const QString line = QStringLiteral(
+                "Check https://alkem.io/speling www.test.org/teh mailto:a@b.org "
+                "user@example.org @mayalin @alice:alkem.io !room1:alkem.io #alias:alkem.io "
+                ":thumbsup: `badcode` ``more_bad`` a I 40k Q3 2026 v2 snake_case don't it\u2019s flood-srge");
+            const QVector<SpellWordToken> toks = tokenizeProseBlock(line, false, &inFence);
+            QCOMPARE(inFence, false);
+            QStringList words;
+            for (const auto &t : toks) {
+                QCOMPARE(line.mid(t.start, t.length), t.word);
+                words.append(t.word);
+            }
+            QCOMPARE(words, QStringList({
+                QStringLiteral("Check"),
+                QStringLiteral("don't"),
+                QStringLiteral("it\u2019s"),
+                QStringLiteral("flood"),
+                QStringLiteral("srge"),
+            }));
+
+            // Multi-line fenced code block skipping
+            bool fenceState = false;
+            QVERIFY(tokenizeProseBlock(QStringLiteral("```rust"), fenceState, &fenceState).isEmpty());
+            QCOMPARE(fenceState, true);
+            QVERIFY(tokenizeProseBlock(QStringLiteral("let speling = wrold;"), fenceState, &fenceState).isEmpty());
+            QCOMPARE(fenceState, true);
+            QVERIFY(tokenizeProseBlock(QStringLiteral("```"), fenceState, &fenceState).isEmpty());
+            QCOMPARE(fenceState, false);
+            const auto afterFence = tokenizeProseBlock(QStringLiteral("Helo wrold"), fenceState, &fenceState);
+            QCOMPARE(afterFence.size(), 2);
+            QCOMPARE(afterFence.at(0).word, QStringLiteral("Helo"));
+            QCOMPARE(afterFence.at(1).word, QStringLiteral("wrold"));
+        }
+
+        // 2. Graceful no-op when dictionary/backend is absent
+        {
+            SpellCheckEngine disabled(SpellCheckEngine::BackendMode::Disabled);
+            QCOMPARE(disabled.isAvailable(), false);
+            QCOMPARE(disabled.backendName(), QStringLiteral("none"));
+            QCOMPARE(disabled.isWordCorrect(QStringLiteral("speling")), true);
+            QVERIFY(disabled.suggestions(QStringLiteral("speling"), 5).isEmpty());
+            QCOMPARE(disabled.addToDictionary(QStringLiteral("alkemiotest"), false), false);
+
+            QTextDocument doc;
+            doc.setPlainText(QStringLiteral("speling wrold"));
+            SpellCheckHighlighter hl(&doc, &disabled);
+            hl.rehighlight();
+            QCOMPARE(doc.toPlainText(), QStringLiteral("speling wrold"));
+            QVERIFY(doc.firstBlock().layout()->formats().isEmpty());
+        }
+
+        // 3. Real OS backend (Linux Enchant 2 + Hunspell fallback, or Windows ISpellChecker)
+        {
+            SpellCheckEngine engine(SpellCheckEngine::BackendMode::Auto);
+#if defined(Q_OS_LINUX)
+            // Host CI/dev machine has libenchant-2 + hunspell-en-us installed.
+            QVERIFY2(engine.isAvailable(), "Expected Enchant or Hunspell dictionary on Linux host");
+            QVERIFY(engine.backendName() == QLatin1String("enchant") ||
+                    engine.backendName() == QLatin1String("hunspell"));
+#endif
+            if (engine.isAvailable()) {
+                QCOMPARE(engine.isWordCorrect(QStringLiteral("hello")), true);
+                QCOMPARE(engine.isWordCorrect(QStringLiteral("world")), true);
+                QCOMPARE(engine.isWordCorrect(QStringLiteral("don't")), true);
+                QCOMPARE(engine.isWordCorrect(QStringLiteral("it\u2019s")), true);
+                QCOMPARE(engine.isWordCorrect(QStringLiteral("speling")), false);
+
+                const QStringList suggs = engine.suggestions(QStringLiteral("speling"), 5);
+                QVERIFY(!suggs.isEmpty());
+                QVERIFY(suggs.size() <= 5);
+                QVERIFY2(suggs.contains(QStringLiteral("spelling")),
+                         qPrintable(QStringLiteral("Unexpected suggestions: %1").arg(suggs.join(QLatin1String(", ")))));
+
+                // Session-only addToDictionary (persist=false so ~/.config/enchant is untouched!)
+                const QString customWord = QStringLiteral("xyzkalemioword");
+                QCOMPARE(engine.isWordCorrect(customWord), false);
+                QSignalSpy dictSpy(&engine, &SpellCheckEngine::dictionaryChanged);
+                QCOMPARE(engine.addToDictionary(customWord, false), true);
+                QCOMPARE(dictSpy.count(), 1);
+                QCOMPARE(engine.isWordCorrect(customWord), true);
+
+                // Non-mutating QSyntaxHighlighter underlines ONLY the misspelled prose word,
+                // skipping URLs, @mentions, and inline code while leaving document text untouched.
+                QTextDocument doc;
+                const QString sample = QStringLiteral("Check https://alkem.io/speling @mayalin `badcode` speling");
+                doc.setPlainText(sample);
+                SpellCheckHighlighter hl(&doc, &engine, QColor(QStringLiteral("#D92D20")));
+                hl.rehighlight();
+                QCOMPARE(doc.toPlainText(), sample);
+                const auto ranges = doc.firstBlock().layout()->formats();
+                QCOMPARE(ranges.size(), 1);
+                QCOMPARE(ranges.first().start, sample.lastIndexOf(QStringLiteral("speling")));
+                QCOMPARE(ranges.first().length, 7);
+                QCOMPARE(ranges.first().format.underlineStyle(), QTextCharFormat::SpellCheckUnderline);
+            }
+        }
+
+#if defined(Q_OS_LINUX)
+        // 4. Verify Hunspell dynamic fallback independently on Linux
+        {
+            SpellCheckEngine hunspell(SpellCheckEngine::BackendMode::HunspellOnly);
+            if (hunspell.isAvailable()) {
+                QCOMPARE(hunspell.backendName(), QStringLiteral("hunspell"));
+                QCOMPARE(hunspell.isWordCorrect(QStringLiteral("hello")), true);
+                QCOMPARE(hunspell.isWordCorrect(QStringLiteral("speling")), false);
+                const QStringList suggs = hunspell.suggestions(QStringLiteral("speling"), 5);
+                QVERIFY(suggs.contains(QStringLiteral("spelling")));
+                QCOMPARE(hunspell.addToDictionary(QStringLiteral("xyzhunspellword"), false), true);
+                QCOMPARE(hunspell.isWordCorrect(QStringLiteral("xyzhunspellword")), true);
+            }
+        }
+#endif
     }
 };
 

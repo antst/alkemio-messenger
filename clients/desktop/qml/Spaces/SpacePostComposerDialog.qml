@@ -416,6 +416,12 @@ Rectangle {
                                 wrapMode: TextArea.Wrap
                                 background: null
                                 onTextChanged: if (activeFocus) root.scheduleAutosave()
+
+                                ClaritySpellCheck {
+                                    objectName: "postComposerBodySpellCheck"
+                                    target: bodyInput
+                                    enabled: !root.isPublishing
+                                }
                             }
                         }
                     }
